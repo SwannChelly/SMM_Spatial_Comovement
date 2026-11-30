@@ -498,8 +498,10 @@ function buyer_import_targets(omega_sr::AbstractMatrix, PhiF_sr::AbstractMatrix,
     total_share = [total_purchases_r[dr] > 0 ? imports_r[dr] / total_purchases_r[dr] : 0.0 for dr in 1:R_downstream]
     # 2) The logit shift that makes the buyers' imports add up to the sectors' imports.
     sector_imports = sum(purchases_s .* import_share_s)
-    log_odds = log.(customs_share ./ (1 .- customs_share))
-    root = import_logit_shift(log_odds, importable_r, sector_imports)
+    # Without usable customs shares (ψ off and the file absent or outside (0, 1)) there is no target.
+    customs_usable = all(x -> 0 < x < 1, customs_share)
+    log_odds = customs_usable ? log.(customs_share ./ (1 .- customs_share)) : fill(NaN, R_downstream)
+    root = customs_usable ? import_logit_shift(log_odds, importable_r, sector_imports) : (shift = NaN, converged = false)
     target = logistic.(log_odds .+ root.shift)
     adding_up_gap = abs(sum(importable_r .* target) - sector_imports) / max(sector_imports, eps())
     # 3) The floor: what of each sector's imports the other buyers cannot absorb even if
@@ -621,7 +623,8 @@ customs import shares, in (0, 1), of which only the odds ratios are used: the ta
 always in (0, 1); a pass at which b or the foreign block cannot be solved (targets that the
 buyers' and the sectors' import shares cannot satisfy jointly) stops the profile as not converged.
 A is computed once at the end.
-`PSI_CALIBRATED[] = false` holds ψ at `psi_init` (a test device: the model without ψ).
+`PSI_CALIBRATED[] = false` (`import_access = false`) holds ψ at `psi_init` (ones: the model without ψ,
+the paper's common foreign competitor); the customs shares then only feed the reported targets.
 
 Returns `T` (S × T_COL_DIM, area level with Φ^F_s in FOREIGN_COL), `psi` (R_d), the
 aggregates, the final aggregate coordinates, the number of Sinkhorn passes, the largest

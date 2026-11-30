@@ -342,11 +342,12 @@ MU_DIRS = {1: ("step1", "step2"), 2: ("step3", "step3")}
 
 def reporting_folder(industry, base="..", profile_T=True, ca_level="aa",
                      granular=True, relax_n_lo=False, optimizer="pso",
-                     kappa=True):
+                     kappa=True, import_access=False):
     """Reproduce main.jl's output_folder naming exactly.
 
     The current Julia code estimates one specification and names its tree
-    `reporting_<ind>_profiled_aa_gran_kappa[_nlo1]_pso`. `kappa=False`
+    `reporting_<ind>_profiled_aa_gran_kappa[_nlo1][_psi]_pso` (`_psi`: run with
+    `--import_access=true`, psi_r profiled on the customs shares; default psi_r = 1). `kappa=False`
     rebuilds the pre-kappa name (`..._gran[_nlo1]_pso`), whose parameter and moment
     layouts this loader no longer reads -- it is kept only so the error is a clear
     layout mismatch rather than a missing folder.
@@ -357,6 +358,7 @@ def reporting_folder(industry, base="..", profile_T=True, ca_level="aa",
     name += "_gran" if granular else ""
     name += "_kappa" if (kappa and granular) else ""
     name += "_nlo1" if (relax_n_lo and granular) else ""
+    name += "_psi" if import_access else ""
     name += f"_{optimizer}"
     return Path(base) / name
 
@@ -574,7 +576,7 @@ def resolve_parts(parts):
 
 def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
                        granular=True, relax_n_lo=False, optimizer="pso", K=-1,
-                       k_max=None, parts=None, kappa=True):
+                       k_max=None, parts=None, kappa=True, import_access=False):
     """
     Load everything the granular / attraction-area reporting needs.
 
@@ -642,13 +644,13 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     input_folder = Path(base) / f"baseline_{industry}"
     folder = reporting_folder(industry, base=base, profile_T=profile_T, ca_level=ca_level,
                               granular=granular, relax_n_lo=relax_n_lo, optimizer=optimizer,
-                              kappa=kappa)
+                              kappa=kappa, import_access=import_access)
     if not folder.exists():
         found = sorted(file_path.name for file_path in Path(base).glob(f"reporting_{industry}_*") if file_path.is_dir())
         hint = ("existing trees for this industry: " + ", ".join(found)) if found else \
                f"no reporting_{industry}_* tree under {Path(base).resolve()}"
         raise FileNotFoundError(f"run folder {folder} not found — {hint}. Set relax_n_lo "
-                                "(_nlo1) / profile_head (_profhead) to the flags the run was "
+                                "(_nlo1) / import_access (True: _psi) to the flags the run was "
                                 "launched with; a tree without _kappa is pre-kappa and not readable.")
 
     # n_reg_coef.npy holds the block-4 SPECIFICATION, which also names the input files

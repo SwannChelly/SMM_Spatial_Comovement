@@ -77,10 +77,10 @@ end
 The Jacobian's parameter axis: (label, kind, index) with `kind ∈ (:aggregate, :alpha,
 :kappa, :T, :N, :psi)`; `index` is the position in θ, or the sector for `:N`. The ψ_r
 columns (every buyer but the reference, ψ_ref = 1) are partial, like T's: ψ_r moves with
-T, the aggregates and N held fixed.
+T, the aggregates and N held fixed. They are left out when ψ is not profiled (`import_access = false`).
 """
 function sens_columns(theta::AbstractVector; include_T::Bool = true, include_aggregates::Bool = true,
-                      include_psi::Bool = include_T)
+                      include_psi::Bool = include_T && PSI_CALIBRATED[])
     columns = NamedTuple{(:label, :kind, :index), Tuple{String, Symbol, Int}}[]
     if include_aggregates
         push!(columns, (label = PARAM_LABELS[1], kind = :aggregate, index = 1))

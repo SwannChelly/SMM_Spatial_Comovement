@@ -108,7 +108,8 @@ with `stats.csv` (`epsilon`, `labor_share`), `distances.npy`, `filter_N_upstream
 `G_K.csv`, `cells_ls.csv`, `beta_d_<n>.npy`, `beta_kappa_<n>.npy` (and `beta_d_1.npy`,
 the α prior) and `import_share_customs_per_region.npy` (raw customs import share of each
 downstream zone, imports over raw-material purchases, strictly inside (0, 1) on the downstream
-zones and zero elsewhere; the model reads only these raw shares and sets their level itself). No data covariance is needed: Steps 2–4 draw their uncertainty from fake
+zones and zero elsewhere; the model reads only these raw shares and sets their level itself;
+required with `--import_access=true`, optional and only reported otherwise). No data covariance is needed: Steps 2–4 draw their uncertainty from fake
 worlds simulated by the model.
 
 ---
@@ -121,6 +122,7 @@ From the directory containing the repository and the `baseline_<industry>/` fold
 ./SMM_Spatial_Comovement/run.sh aero                                   # n_coef=4, n_tau=4 (one α per segment)
 ./SMM_Spatial_Comovement/run.sh aero --n_coef=1 --n_rho_inf=20000
 ./SMM_Spatial_Comovement/run.sh aero --relax_n_lo=true                 # diagnostic
+./SMM_Spatial_Comovement/run.sh aero --import_access=true              # ψ_r on the customs shares
 ./SMM_Spatial_Comovement/run.sh both
 ```
 
@@ -131,8 +133,9 @@ From the directory containing the repository and the `baseline_<industry>/` fold
 | `--n_tau` | `1` or `n_coef` | `n_coef` | trade costs (`1` = τ = d^α; `n_coef` = one distance elasticity per segment between the category knots, 3 α's, increasing, nesting d^α) |
 | `--n_rho_inf` | integer | `10000` | unused (inference now from fake worlds, at the estimation's `N_rho`); kept so old calls parse |
 | `--relax_n_lo` | `true`, `false` | `false` | DIAGNOSTIC: N_LO forced to 1 (drops the model's bound) |
+| `--import_access` | `true`, `false` | `false` | `false`: ψ ≡ 1, one foreign competitor common to all buyers (the paper's model); the buyers' import shares are a prediction of the domestic supplier pool, compared with the customs shares (untargeted). `true`: ψ_r profiled on the customs shares; outputs in `..._psi_pso/` |
 
-Outputs go to `reporting_<industry>_profiled_aa_gran_kappa[_nlo1]_pso/` (log in `logs.log`;
+Outputs go to `reporting_<industry>_profiled_aa_gran_kappa[_nlo1][_psi]_pso/` (log in `logs.log`;
 stop with `pkill -f 'julia.*main'`). Worker count: `N_WORKERS` (default 50), heap per
 worker: `WORKER_HEAP_HINT` (default 2G).
 
@@ -148,7 +151,11 @@ of the N_s bisection becomes `N^obs_s / q_s` (q_s = share of varieties France wi
 least one buyer), and the draw count is sized by `N^obs_s / (1 − f̂_s)` (capped by
 `N_RHO_MAX`, 2000). A sector with `domestic_share = 1` has no foreign competitor.
 
-**Buyers' access to foreign suppliers.** Buyer r sees the foreign competitor at scale
+**Buyers' access to foreign suppliers (`--import_access=true`; default off, ψ ≡ 1).** With
+ψ ≡ 1 only Φ^F_s is calibrated (on f̂_s, always solvable) and a buyer's import odds are
+`log Φ^F_s − log Φ^dom_rs`: a buyer close to good French suppliers imports less and has a
+larger D_r; the customs shares are then an untargeted moment (`report.txt`, `granular_diagnostics`:
+correlation and slope of the log-odds). With ψ on, buyer r sees the foreign competitor at scale
 `ψ_r Φ^F_s` (its delivered price is `ψ_r^{−1/θ}` times the common foreign bid, from the same
 draws), so `Φ_rs = Φ^dom_rs + ψ_r Φ^F_s` and `f_rs = ψ_r Φ^F_s / Φ_rs`. ψ (R_d, last block of
 the parameter vector, ψ = 1 for the buyer with the largest sales share) is profiled with

@@ -128,7 +128,9 @@ function generate_report(folder::String, params::Vector{Float64}; variable::Stri
             @printf(io, "%-10s Empirical: %8.3f | Simulated: %8.3f | Φ^F_s %10.4g\n", SECTOR_NAMES[s],
                     FOREIGN_SHARE[s], simulated[5][FOREIGN_COL, s], foreign_phi(unpack_T_area(params))[s])
         end
-        println(io, "\n>> Buyers' import shares (ψ_r profiled with T on the logit-shifted customs shares; not in the criterion):")
+        println(io, PSI_CALIBRATED[] ?
+                "\n>> Buyers' import shares (ψ_r profiled with T on the logit-shifted customs shares; not in the criterion):" :
+                "\n>> Buyers' import shares (ψ ≡ 1: predicted by the domestic supplier pool; customs shares untargeted):")
         print(io, buyer_import_table(params; simulated_share = granular === nothing ? nothing : granular.buyer_import_share))
         println(io, "\n>> Block 4 — cell-level cloglog:")
         for (i, lab) in enumerate(REG_COEF_LABELS)
@@ -270,7 +272,8 @@ end
     buyer_import_table(params; simulated_share = nothing) -> String
 
 One row per buyer ZE: the raw customs import share IS_customs, the target
-Λ(logit IS_customs + b) at the model's weights, the model's import share g_r within the
+Λ(logit IS_customs + b) at the model's weights (with ψ ≡ 1, `import_access = false`, what the
+customs shares would imply, untargeted, with their log-odds correlation and slope against the model), the model's import share g_r within the
 purchases from importing sectors in closed form (and on the estimation draws when
 `simulated_share` is given), the floor below which no ψ can bring it, the import share f_r
 in total purchases, ψ_r and the closed-form amplification coefficient D_r (sales of domestic
@@ -291,6 +294,15 @@ function buyer_import_table(params::AbstractVector; simulated_share = nothing)
     end
     @printf(io, "  g_r = imports / purchases from importing sectors; logit shift b = %.4f (g_target = Λ(logit IS_customs + b); odds × %.4f); max |g_r − g_target| = %.2e\n",
             fit.logit_shift, exp(fit.logit_shift), maximum(abs.(fit.model .- fit.target)))
+    if !PSI_CALIBRATED[] && all(isfinite, CUSTOMS_SHARE) && all(x -> 0 < x < 1, fit.model)
+        # Without ψ the buyers' import shares are a prediction of the domestic supplier pool
+        # (odds = Φ^F_s / Φ^dom_rs): their log-odds against the customs log-odds is an untargeted test.
+        logit(x) = log(x / (1 - x))
+        logit_model, logit_customs = logit.(fit.model), logit.(CUSTOMS_SHARE)
+        slope = cov(logit_model, logit_customs) / var(logit_customs)
+        @printf(io, "  ψ ≡ 1 (untargeted): corr(logit g_r model, logit IS_customs) = %.3f; slope of logit g_r on logit IS_customs = %.3f; sd logit g_r = %.3f vs customs %.3f\n",
+                cor(logit_model, logit_customs), slope, std(logit_model), std(logit_customs))
+    end
     return String(take!(io))
 end
 

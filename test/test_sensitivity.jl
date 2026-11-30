@@ -29,6 +29,7 @@ n_rho_inference = 1000
 relax_n_lo      = false
 input_folder    = get(ENV, "INPUT_FOLDER", "./baseline_$industry")
 output_folder   = mktempdir()
+import_access = get(ENV, "IMPORT_ACCESS", "false") == "true"   # ψ ≡ 1 (the default) unless IMPORT_ACCESS=true
 include(joinpath(REPO, "load_parameters.jl"))
 
 pass = true
