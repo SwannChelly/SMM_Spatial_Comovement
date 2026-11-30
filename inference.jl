@@ -36,7 +36,8 @@
 # in the world plays the customs share, and the profile re-solves ψ on it. Those shares
 # come from the same flows as the sectors' import shares, so the logit shift b of the
 # profile is ≈ 0 (it differs from zero by the Monte-Carlo gap between the realised and the
-# expected weights) and is reported. The counterfactuals hold each
+# expected weights) and is reported. With `import_access = false` ψ stays at one in every
+# world and the buyers' shares are only reported. The counterfactuals hold each
 # buyer's import share at the world's estimate.
 
 # ── Areas that come out empty ────────────────────────────────────────────────
@@ -45,7 +46,8 @@
 # the same: its T is set to `EMPTY_T` and held there by `profile_ge`. Such draws are
 # reported as EMPTY rather than as a log T of −69. A world whose REFERENCE area is empty
 # cannot be normalised and is excluded (`:empty_ref`). A world in which a buyer imports
-# nothing gives ψ_r no finite target and is excluded too (`:buyer_without_imports`).
+# nothing gives ψ_r no finite target and is excluded too (`:buyer_without_imports`), when ψ is
+# profiled (`import_access = true`); with ψ ≡ 1 (the default) such a world is kept.
 #
 # ── Seeds ────────────────────────────────────────────────────────────────────
 # World b uses seed_world + b for its network and seed_sim + b for its simulator (Sobol
@@ -204,15 +206,17 @@ function world_theta(ref, alpha, kappa, world_profile)
 end
 
 """
-    world_simulator(seed) -> (u, w, perms)
+    world_simulator(seed) -> (u, w, perms, frechet)
 
 The simulator of one world: `N_rho` Sobol draws (the estimation's m and design)
-randomised by the world's seed, and the world's own block-4 network permutations.
+randomised by the world's seed, the world's own block-4 network permutations, and the
+parameter-free part of the Fréchet draws (`frechet_draws(u)`), computed once because the
+local search solves the network on the same draws at every evaluation.
 """
 function world_simulator(seed::Integer)
     rng = MersenneTwister(seed)
     u, w = generate_draws(N_rho, n_good, :sobol; randomise = true, rng = rng)
-    return (u = u, w = w, perms = draw_cell_perms(N_rho, rng))
+    return (u = u, w = w, perms = draw_cell_perms(N_rho, rng), frechet = frechet_draws(u))
 end
 
 """
@@ -223,7 +227,8 @@ the world's empty-cell shares `G_target`, then the cell cloglog averaged over th
 simulator's networks.
 """
 function simulate_beta(params::AbstractVector, G_target::AbstractVector, sim)
-    network = solve_network(params; u_draws = sim.u, sample_weights = sim.w)
+    network = solve_network(params; u_draws = sim.u, sample_weights = sim.w,
+                           frechet = get(sim, :frechet, nothing))
     linkages = network.linkages_flat
     n_draws = size(linkages, 1)
     N_hat, _ = concentrate_N_s(vec(sum(linkages; dims = 1)), n_draws; target = G_target,
@@ -251,7 +256,7 @@ function _world_residual(theta_hat, N_hat, ref, seed_w::Int, seed_s::Int)
         world = draw_world(theta_hat, N_hat, seed_w)
         world.ok        || return (ok = false, reason = :world_fit)
         world.ref_empty && return (ok = false, reason = :empty_ref)
-        all(>(0), world.buyer_import_share) || return (ok = false, reason = :buyer_without_imports)
+        (!PSI_CALIBRATED[] || all(>(0), world.buyer_import_share)) || return (ok = false, reason = :buyer_without_imports)
         world_profile = profile_world(ref, ref.alpha, ref.kappa, world)
         world_profile.converged   || return (ok = false, reason = :T_inversion)
         beta_sim, N_world, n_fail_sim = simulate_beta(world_theta(ref, ref.alpha, ref.kappa, world_profile),
@@ -486,7 +491,7 @@ function _world_estimate(theta_hat, N_hat, ref, W, seed_w::Int, seed_s::Int, max
         world = draw_world(theta_hat, N_hat, seed_w)
         world.ok        || return (ok = false, reason = :world_fit)
         world.ref_empty && return (ok = false, reason = :empty_ref)
-        all(>(0), world.buyer_import_share) || return (ok = false, reason = :buyer_without_imports)
+        (!PSI_CALIBRATED[] || all(>(0), world.buyer_import_share)) || return (ok = false, reason = :buyer_without_imports)
         estimate = estimate_world(world, ref, W, world_simulator(seed_s); max_iter = max_iter)
         estimate.ok || return (ok = false, reason = :estimation)
         counterfactuals = try counterfactual_row(estimate.theta_vec) catch; fill(NaN, length(counterfactual_labels())) end

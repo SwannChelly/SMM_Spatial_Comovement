@@ -38,6 +38,7 @@ n_rho_inference = 1000
 relax_n_lo      = false
 input_folder    = get(ENV, "INPUT_FOLDER", "./baseline_$industry")
 output_folder   = mktempdir()
+import_access = get(ENV, "IMPORT_ACCESS", "true") == "true"   # ψ_r mode by default here (planted ψ)
 include(joinpath(REPO, "load_parameters.jl"))
 
 pass = true
@@ -72,6 +73,7 @@ for s in 1:S
     T0[s, :] ./= T0[s, T_REF_REGION[s]]
 end
 psi0 = exp.(0.4 .* randn(MersenneTwister(5), R_downstream)); psi0 ./= psi0[PSI_REF_BUYER]
+PSI_CALIBRATED[] || (psi0 .= 1.0)   # ψ ≡ 1 mode: the profile holds ψ at one
 tau0 = build_tau(alpha0)
 gamma0   = gamma_T_analytical(chi_L0, chi_s0, A0, T0, kappa0, tau0; psi = psi0)
 x_planted = vcat(chi_L0, chi_s0, A0, alpha0, kappa0, vec(permutedims(T0))[T_MASK], psi0)

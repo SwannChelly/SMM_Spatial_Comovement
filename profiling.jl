@@ -39,23 +39,44 @@ using LinearAlgebra
 using Printf
 
 """
-    compute_Phi(T_ls, tau; PhiF = nothing) -> Φ (S × R_downstream),
+    cell_cost_power(tau) -> Matrix (R_downstream × n_good)
+
+`(w_l τ_lr)^{−θ}` for every cell g (origin l = `GOOD_R[g]`, wage `W_RS_FLAT[g]`) and buyer r:
+the cost term of the EK index, which depends on τ (hence α) only. `profile_ge` computes it
+once per call instead of twice per Sinkhorn pass (same values: the same expression).
+"""
+function cell_cost_power(tau::AbstractMatrix{FT}) where {FT}
+    cost_power = Matrix{FT}(undef, R_downstream, n_good)
+    @inbounds for g in 1:n_good
+        l = GOOD_R[g]; w_cell = W_RS_FLAT[g]
+        for dr in 1:R_downstream
+            cost_power[dr, g] = (w_cell * tau[l, dr])^(-theta)
+        end
+    end
+    return cost_power
+end
+
+"""
+    compute_Phi(T_ls, tau; PhiF = nothing, cost_power = nothing) -> Φ (S × R_downstream),
     Φ_{s,r} = Σ_l T_ls (w_l τ_lr)^{−θ} + ψ_r Φ^F_s
 
 `T_ls` (S × R) is the cell-level Fréchet scale and `tau` (R × R_downstream) the iceberg cost
 from origin cell to buyer. `PhiF` is a vector (S), a foreign scale common to every buyer,
 or a matrix (S × R_downstream), the foreign scale as each buyer sees it: ψ_r Φ^F_s at the
 estimate (`foreign_scale_by_buyer`), rescaled in the counterfactuals of `incidence_stats`,
-which hold each buyer's import share at its estimate.
+which hold each buyer's import share at its estimate. `cost_power` is
+`cell_cost_power(tau)` when the caller has it (computed here otherwise).
 """
-function compute_Phi(T_ls::AbstractMatrix{FT}, tau::AbstractMatrix{FT}; PhiF = nothing) where {FT}
+function compute_Phi(T_ls::AbstractMatrix{FT}, tau::AbstractMatrix{FT}; PhiF = nothing,
+                     cost_power::Union{Nothing, AbstractMatrix} = nothing) where {FT}
+    cost_power === nothing && (cost_power = cell_cost_power(tau))
     Phi = zeros(FT, S, R_downstream)
     # Each active cell adds its cost-adjusted productivity to every buyer's sector index.
-    for g in 1:n_good
+    @inbounds for g in 1:n_good
         s = GOOD_S[g]; l = GOOD_R[g]
-        T_cell = T_ls[s, l]; w_cell = W_RS_FLAT[g]
+        T_cell = T_ls[s, l]
         for dr in 1:R_downstream
-            Phi[s, dr] += T_cell * (w_cell * tau[l, dr])^(-theta)
+            Phi[s, dr] += T_cell * cost_power[dr, g]
         end
     end
     # The foreign competitor enters every buyer's index of an importing sector.
@@ -138,24 +159,27 @@ function gamma_T_analytical(chi_L::Real, chi_s, A, T_area::AbstractMatrix, kappa
 end
 
 """
-    gamma_T_from_weights(T_ls, PhiF_sr, tau, Phi, omega_sr) -> γ (T_COL_DIM × S)
+    gamma_T_from_weights(T_ls, PhiF_sr, tau, Phi, omega_sr; cost_power = nothing) -> γ (T_COL_DIM × S)
 
 The flows `X_ls = Σ_r T_ls (w τ)^{−θ}/Φ_sr ω_sr` (R × S) and `X_F = Σ_r ψ_r Φ^F_s/Φ_sr ω_sr` (S),
 with the sector expenditure `omega_sr` (S × R_d) and the foreign scale by buyer
 `PhiF_sr = ψ_r Φ^F_s` (S × R_d, `foreign_scale_by_buyer`) supplied, as shares of total
 purchases. Each origin's flow is the buyer's spending times its EK probability of winning.
+`cost_power` as in `compute_Phi`.
 """
 function gamma_T_from_weights(T_ls::AbstractMatrix, PhiF::AbstractMatrix, tau::AbstractMatrix,
-                              Phi::AbstractMatrix, omega_sr::AbstractMatrix)
+                              Phi::AbstractMatrix, omega_sr::AbstractMatrix;
+                              cost_power::Union{Nothing, AbstractMatrix} = nothing)
+    cost_power === nothing && (cost_power = cell_cost_power(tau))
     FT = promote_type(eltype(T_ls), eltype(omega_sr))
     # 1) Domestic flows: each cell sells to a buyer in proportion to its share of Φ_sr.
     X_ls = zeros(FT, R, S)
     @inbounds for g in 1:n_good
         s = GOOD_S[g]; l = GOOD_R[g]
-        T_cell = T_ls[s, l]; w_cell = W_RS_FLAT[g]
+        T_cell = T_ls[s, l]
         for dr in 1:R_downstream
             Phi[s, dr] < 1e-300 && continue
-            X_ls[l, s] += T_cell * (w_cell * tau[l, dr])^(-theta) / Phi[s, dr] * omega_sr[s, dr]
+            X_ls[l, s] += T_cell * cost_power[dr, g] / Phi[s, dr] * omega_sr[s, dr]
         end
     end
     # 2) Imports: the foreign competitor's share of Φ_sr, buyer by buyer.
@@ -216,12 +240,13 @@ end
 # Sinkhorn pass and the T map stays a map of T alone.
 
 """
-    expected_sector_prices(T_ls, tau; PhiF = nothing) -> (P_sr (S × R_d), Φ (S × R_d))
+    expected_sector_prices(T_ls, tau; PhiF = nothing, cost_power = nothing) -> (P_sr (S × R_d), Φ (S × R_d))
 
 The expected EK sector price indices `P_sr = Γ_s Φ_sr^{−1/θ}`, which depend on T and τ only.
 """
-function expected_sector_prices(T_ls::AbstractMatrix, tau::AbstractMatrix; PhiF = nothing)
-    Phi  = compute_Phi(T_ls, tau; PhiF = PhiF)
+function expected_sector_prices(T_ls::AbstractMatrix, tau::AbstractMatrix; PhiF = nothing,
+                                cost_power::Union{Nothing, AbstractMatrix} = nothing)
+    Phi  = compute_Phi(T_ls, tau; PhiF = PhiF, cost_power = cost_power)
     P_sr = similar(Phi)
     @inbounds for s in 1:S, dr in 1:R_downstream
         P_sr[s, dr] = GAMMA_FACTOR[s] * Phi[s, dr]^(-1/theta)
@@ -424,44 +449,152 @@ end
 
 """
     buyer_import_targets(omega_sr, PhiF_sr, Phi, import_share_s, customs_share)
-        -> (model (R_d), target (R_d), logit_shift, purchases (R_d), adding_up_gap, feasible)
+        -> (model (R_d), target (R_d), total_share (R_d), logit_shift, purchases (R_d),
+            adding_up_gap, floor (R_d), feasible)
 
 The buyers' import shares in the model and their targets at the expenditure weights
-`omega_sr` (S × R_d, total spending of buyer r on sector s, imports included). With
-X_r = Σ_s ω_sr, X_s = Σ_r ω_sr and f_sr = ψ_r Φ^F_s / Φ_sr:
+`omega_sr` (S × R_d, total spending of buyer r on sector s, imports included). The buyer's
+import share is measured within its purchases from IMPORTING sectors 𝓘 = {s : f̂_s > 0}:
+with X_r^𝓘 = Σ_{s∈𝓘} ω_sr, X_s = Σ_r ω_sr and f_sr = ψ_r Φ^F_s / Φ_sr,
 
-  * `model[r]  = Σ_s ω_sr f_sr / X_r`, buyer r's import share;
+  * `model[r] = g_r = Σ_{s∈𝓘} ω_sr f_sr / X_r^𝓘`, buyer r's import share within its
+    importable purchases, a weighted mean of its f_sr. Why not over its total purchases:
+    with ν < 1 (complements across sectors) a higher ψ_r makes the importing sectors cheaper
+    and moves spending towards the sectors that do not import (∝ P_sr^{1−ν}), so the total
+    share f_r = (X_r^𝓘 / X_r) g_r is hump-shaped in ψ_r (it tends to 0 as ψ_r → ∞) and a high
+    target can be out of reach; g_r goes from 0 to 1 as ψ_r goes from 0 to ∞, so every
+    target in (0, 1) is reachable. It also matches the customs ratio, imports of goods over
+    purchases of raw materials;
   * `target[r] = Λ(logit IS_r^customs + b)`, b = `logit_shift` (`import_logit_shift`): one
     common shift of the log-odds of the RAW customs shares, set so that the buyers' imports
-    add up to the sectors' imports at the current weights, Σ_r X_r target_r = Σ_s X_s f̂_s.
+    add up to the sectors' imports at the current weights, Σ_r X_r^𝓘 target_r = Σ_s X_s f̂_s
+    (always solvable: the right-hand side is below Σ_r X_r^𝓘 since every f̂_s < 1).
     The customs data enter through their odds ratios only, odds(target_r)/odds(target_r') =
     odds(IS_r)/odds(IS_r'); for small shares the rule is ≈ the multiplicative c · IS_r
     (c = e^b), near one it rescales the domestic share 1 − IS_r, and every target stays in
-    (0, 1). In the model odds(f_r) is proportional to ψ_r (exactly with one importing sector),
-    so b acts as a common factor e^b on the buyers' access;
-  * `purchases` = X_r, the weights of the adding-up;
+    (0, 1). In the model odds(f_sr) is proportional to ψ_r, so b acts as a common factor e^b
+    on the buyers' access;
+  * `total_share[r] = f_r`, the import share in the buyer's total purchases (reported);
+  * `purchases` = X_r^𝓘, the weights of the adding-up;
   * `adding_up_gap` = |Σ_r X_r target_r − Σ_s X_s f̂_s| relative to the latter (0 up to the
     root's tolerance);
-  * `feasible` = the shift was found (always, for shares in (0, 1) and an aggregate import
-    share in (0, 1)).
+  * `floor[r]`: the share of its importable purchases that buyer r must import whatever ψ
+    and Φ^F, because the other buyers cannot absorb a sector's imports even by importing all
+    their purchases of it; a target below it cannot be met (the profile then fails);
+  * `feasible` = the shift was found.
 """
 function buyer_import_targets(omega_sr::AbstractMatrix, PhiF_sr::AbstractMatrix, Phi::AbstractMatrix,
                               import_share_s::AbstractVector, customs_share::AbstractVector)
-    purchases_r = vec(sum(omega_sr; dims = 1))
+    total_purchases_r = vec(sum(omega_sr; dims = 1))
     purchases_s = vec(sum(omega_sr; dims = 2))
+    # 1) Each buyer's purchases from the importing sectors, and its imports.
+    importable_r = importable_purchases(omega_sr, import_share_s)
     imports_r = zeros(R_downstream)
     @inbounds for dr in 1:R_downstream, s in 1:S
         (PhiF_sr[s, dr] > 0 && Phi[s, dr] >= 1e-300) || continue
         imports_r[dr] += omega_sr[s, dr] * PhiF_sr[s, dr] / Phi[s, dr]
     end
-    model = [purchases_r[dr] > 0 ? imports_r[dr] / purchases_r[dr] : 0.0 for dr in 1:R_downstream]
+    model = [importable_r[dr] > 0 ? imports_r[dr] / importable_r[dr] : 0.0 for dr in 1:R_downstream]
+    total_share = [total_purchases_r[dr] > 0 ? imports_r[dr] / total_purchases_r[dr] : 0.0 for dr in 1:R_downstream]
+    # 2) The logit shift that makes the buyers' imports add up to the sectors' imports.
     sector_imports = sum(purchases_s .* import_share_s)
-    log_odds = log.(customs_share ./ (1 .- customs_share))
-    root = import_logit_shift(log_odds, purchases_r, sector_imports)
+    # Without usable customs shares (ψ off and the file absent or outside (0, 1)) there is no target.
+    customs_usable = all(x -> 0 < x < 1, customs_share)
+    log_odds = customs_usable ? log.(customs_share ./ (1 .- customs_share)) : fill(NaN, R_downstream)
+    root = customs_usable ? import_logit_shift(log_odds, importable_r, sector_imports) : (shift = NaN, converged = false)
     target = logistic.(log_odds .+ root.shift)
-    adding_up_gap = abs(sum(purchases_r .* target) - sector_imports) / max(sector_imports, eps())
-    return (model = model, target = target, logit_shift = root.shift, purchases = purchases_r, adding_up_gap = adding_up_gap,
+    adding_up_gap = abs(sum(importable_r .* target) - sector_imports) / max(sector_imports, eps())
+    # 3) The floor: what of each sector's imports the other buyers cannot absorb even if
+    #    they imported all their purchases of it, as a share of the buyer's importable purchases.
+    floor_share = [importable_r[dr] > 0 ?
+                   sum(max(0.0, purchases_s[s] * import_share_s[s] - (purchases_s[s] - omega_sr[s, dr])) for s in 1:S) / importable_r[dr] : 0.0
+                   for dr in 1:R_downstream]
+    return (model = model, target = target, total_share = total_share, logit_shift = root.shift,
+            purchases = importable_r, adding_up_gap = adding_up_gap, floor = floor_share,
             feasible = root.converged && all(isfinite, target))
+end
+
+"""
+    importable_purchases(omega_sr, import_share_s) -> X_r^𝓘 (R_d)
+
+Each buyer's purchases from the importing sectors, Σ_{s : f̂_s > 0} ω_sr: the denominator of
+its import share and the weight of the adding-up (`buyer_import_targets`).
+"""
+function importable_purchases(omega_sr::AbstractMatrix, import_share_s::AbstractVector)
+    return [sum(omega_sr[s, dr] for s in 1:S if import_share_s[s] > 0; init = zero(eltype(omega_sr)))
+            for dr in 1:R_downstream]
+end
+
+"""
+    solve_foreign_block(omega_sr, Phi_dom, PhiF_init, psi_init, import_share_s, target_r;
+                        tol = 1e-12, max_iter = 1000) -> (PhiF (S), psi (R_d), converged, iterations)
+
+The foreign scales Φ^F_s and the buyers' access ψ_r that give, at the spending `omega_sr`
+(S × R_d) and the domestic indices `Phi_dom` (S × R_d) held fixed, EXACTLY the sectors' import
+shares `import_share_s` and the buyers' targets `target_r` (shares of their importable
+purchases X_r^𝓘, `importable_purchases`):
+
+  Σ_r ω_sr f_sr = X_s f̂_s  (each importing s),   Σ_s ω_sr f_sr = X_r^𝓘 g_r^target  (each r),
+
+with f_sr = Λ(log ψ_r + log Φ^F_s − log Φ^dom_sr), Λ the logistic. This is a matrix-scaling
+(iterative proportional fitting) problem on the odds: each sweep solves every sector's
+Φ^F_s given ψ, then every buyer's ψ_r given Φ^F, each a one-dimensional monotone root
+(`import_logit_shift`), and stops when every sector margin holds to `tol` (the buyer margins
+hold exactly after their own step). A solution exists, and the sweeps converge to it, when the
+two margins are jointly feasible; otherwise ψ_r or Φ^F_s run off and `converged = false`.
+Sectors with a zero target keep their Φ^F (held, as `profile_ge` holds zero-target columns).
+ψ is returned with ψ_ref = 1 (`PSI_REF_BUYER`), Φ^F absorbing ψ_ref.
+"""
+function solve_foreign_block(omega_sr::AbstractMatrix, Phi_dom::AbstractMatrix, PhiF_init::AbstractVector,
+                             psi_init::AbstractVector, import_share_s::AbstractVector, target_r::AbstractVector;
+                             tol::Float64 = 1e-12, max_iter::Int = 1000)
+    log_PhiF = [PhiF_init[s] > 0 ? log(PhiF_init[s]) : -Inf for s in 1:S]
+    log_psi  = log.(collect(Float64, psi_init))
+    log_Phi_dom = log.(max.(Phi_dom, 1e-300))
+    solved_sectors = [s for s in 1:S if import_share_s[s] > 0 && PhiF_init[s] > 0]
+    sector_imports = [sum(view(omega_sr, s, :)) * import_share_s[s] for s in 1:S]
+    buyer_imports  = importable_purchases(omega_sr, import_share_s) .* target_r
+    importing_sectors = [s for s in 1:S if PhiF_init[s] > 0]
+    log_odds_sector = zeros(R_downstream); log_odds_buyer = zeros(length(importing_sectors))
+    iterations = 0
+    for it in 1:max_iter
+        iterations = it
+        # 1) Each sector's foreign scale, given the buyers' access: its imports from all buyers.
+        for s in solved_sectors
+            for dr in 1:R_downstream
+                log_odds_sector[dr] = log_psi[dr] + log_PhiF[s] - log_Phi_dom[s, dr]
+            end
+            root = import_logit_shift(log_odds_sector, view(omega_sr, s, :), sector_imports[s])
+            root.converged || return (PhiF = exp.(log_PhiF), psi = exp.(log_psi), converged = false, iterations = it)
+            log_PhiF[s] += root.shift
+        end
+        # 2) Each buyer's access, given the foreign scales: its imports from all sectors.
+        for dr in 1:R_downstream
+            for (k, s) in enumerate(importing_sectors)
+                log_odds_buyer[k] = log_psi[dr] + log_PhiF[s] - log_Phi_dom[s, dr]
+            end
+            root = import_logit_shift(log_odds_buyer, [omega_sr[s, dr] for s in importing_sectors], buyer_imports[dr])
+            root.converged || return (PhiF = exp.(log_PhiF), psi = exp.(log_psi), converged = false, iterations = it)
+            log_psi[dr] += root.shift
+        end
+        # 3) Stop when the sector margins still hold after the buyers' step.
+        worst = 0.0
+        for s in solved_sectors
+            imports_s = sum(omega_sr[s, dr] * logistic(log_psi[dr] + log_PhiF[s] - log_Phi_dom[s, dr]) for dr in 1:R_downstream)
+            worst = max(worst, abs(imports_s - sector_imports[s]) / sector_imports[s])
+        end
+        all(isfinite, log_psi) && all(s -> isfinite(log_PhiF[s]), solved_sectors) ||
+            return (PhiF = exp.(log_PhiF), psi = exp.(log_psi), converged = false, iterations = it)
+        worst < tol && break
+    end
+    # 4) The gauge: ψ_ref = 1, Φ^F absorbing it.
+    log_psi_reference = log_psi[PSI_REF_BUYER]
+    log_psi .-= log_psi_reference
+    for s in importing_sectors
+        log_PhiF[s] += log_psi_reference
+    end
+    PhiF = [PhiF_init[s] > 0 ? exp(log_PhiF[s]) : 0.0 for s in 1:S]
+    return (PhiF = PhiF, psi = exp.(log_psi), converged = iterations < max_iter, iterations = iterations)
 end
 
 """
@@ -476,19 +609,22 @@ Joint profile of T, ψ and the aggregates at (α, κ), by a damped Sinkhorn iter
 Each pass: P_sr from the current (T, ψ) → (χ^L, χ^s) solved at those prices (warm-started from
 the previous pass) → ω_sr = π_r (1−ℓ_r) s_rs → closed-form γ and buyer import shares f_r →
 the multiplicative updates
-`T⁺[s,a] = T[s,a] (γ_target[a,s] / γ_model[a,s])^damping`, renormalised to `T[s,ref] = 1`, and
-`ψ⁺_r = ψ_r (odds(IS_r^target) / odds(f_r))^damping`, odds(p) = p/(1 − p) (`buyer_import_targets`),
-renormalised to ψ_ref = 1
-with Φ^F_s multiplied by the same ψ_ref, so the products ψ_r Φ^F_s and every f_rs are unchanged.
+`T⁺[s,a] = T[s,a] (γ_target[a,s] / γ_model[a,s])^damping` on the domestic areas, renormalised to
+`T[s,ref] = 1`; the foreign block (Φ^F_s, ψ_r) is then solved exactly at this pass's prices and
+spending on the sectors' import shares and the buyers' targets (`solve_foreign_block`), with
+ψ_ref = 1 (Φ^F absorbing ψ_ref, so the products ψ_r Φ^F_s and every f_rs are unchanged). Without
+ψ (`PSI_CALIBRATED[] = false`) Φ^F_s takes the damped ratio update of the areas.
 `gamma_target` is T_COL_DIM × S (areas then the foreign row, per sector); only its
 per-sector profile matters (the reference gauge absorbs the scale). A ZERO-target column
 (a fake world in which an area active in the data wins nothing) is held fixed relative to
 the reference and left out of the stopping rule. `customs_share` (R_d) are the buyers' RAW
 customs import shares, in (0, 1), of which only the odds ratios are used: the targets are
 Λ(logit IS_r^customs + b), b re-solved at every pass (`buyer_import_targets`), so they are
-always in (0, 1); a pass at which b cannot be solved stops the profile as not converged.
+always in (0, 1); a pass at which b or the foreign block cannot be solved (targets that the
+buyers' and the sectors' import shares cannot satisfy jointly) stops the profile as not converged.
 A is computed once at the end.
-`PSI_CALIBRATED[] = false` holds ψ at `psi_init` (a test device: the model without ψ).
+`PSI_CALIBRATED[] = false` (`import_access = false`) holds ψ at `psi_init` (ones: the model without ψ,
+the paper's common foreign competitor); the customs shares then only feed the reported targets.
 
 Returns `T` (S × T_COL_DIM, area level with Φ^F_s in FOREIGN_COL), `psi` (R_d), the
 aggregates, the final aggregate coordinates, the number of Sinkhorn passes, the largest
@@ -508,6 +644,7 @@ function profile_ge(alpha; kappa::Real,
                           max_iter::Int = 2000, tol::Float64 = 1e-9, damping::Float64 = 0.3)
     # 1) Start from T_init in the reference gauge, T[s, ref] = 1, and ψ_ref = 1.
     tau   = build_tau(alpha)
+    cost_power = cell_cost_power(tau)   # (w τ)^{−θ}, fixed across the passes
     # T_area (S × T_COL_DIM): the Fréchet scales at the AREA level, T_a,s for every attraction
     # area a and, in column FOREIGN_COL, the foreign scale Φ^F_s.
     # The cell-level T_ls = T_{a(l)s} n_ls^κ is rebuilt from it at every pass.
@@ -525,14 +662,14 @@ function profile_ge(alpha; kappa::Real,
     max_log_step = Inf; max_log_step_psi = 0.0; iterations = 0
     max_adding_up_gap = 0.0; feasible = true
     T_area_new = similar(T_area)
-    psi_new = similar(psi)
+    row_scale = ones(S)
     omega_sr = zeros(S, R_downstream)
     for it in 1:max_iter
         iterations = it
         # 2) Solve the aggregates (χ^L, χ^s) at the prices implied by the current (T, ψ).
         T_ls = gather_T_to_ze(T_area, kappa)  # cell level, S × R: T_ls = T_{a(l)s} · n_ls^κ (density term)
         PhiF_sr = foreign_scale_by_buyer(foreign_phi(T_area), psi)   # ψ_r Φ^F_s; 0 where s does not import
-        P_sr, Phi = expected_sector_prices(T_ls, tau; PhiF = PhiF_sr)
+        P_sr, Phi = expected_sector_prices(T_ls, tau; PhiF = PhiF_sr, cost_power = cost_power)
         coordinates = solve_aggregates(P_sr; aggregate_coordinates_init = coordinates,
                                        targets = targets).aggregate_coordinates
         # 3) Compute the model γ with the expenditure weights pinned at the target sales shares.
@@ -540,7 +677,7 @@ function profile_ge(alpha; kappa::Real,
         @inbounds for dr in 1:R_downstream, s in 1:S
             omega_sr[s, dr] = targets.sales_shares[dr] * (1 - ell_r[dr]) * s_rs[s, dr]
         end
-        gamma_model = gamma_T_from_weights(T_ls, PhiF_sr, tau, Phi, omega_sr)
+        gamma_model = gamma_T_from_weights(T_ls, PhiF_sr, tau, Phi, omega_sr; cost_power = cost_power)
         # 4) Move T towards the target γ: an area that the model under-supplies relative to
         #    the data gets a higher productivity, and conversely. Then renormalise each
         #    sector to its reference area, and hold the zero-target columns where they are.
@@ -555,37 +692,39 @@ function profile_ge(alpha; kappa::Real,
             end
             reference_value = T_area_new[s, T_REF_REGION[s]]
             reference_value > 0 && (T_area_new[s, sector_columns] ./= reference_value)
+            row_scale[s] = reference_value > 0 ? reference_value : 1.0
             for a in sector_columns
                 gamma_target[a, s] > 0 || (T_area_new[s, a] = T_area[s, a])
             end
         end
-        # 5) Move ψ towards the buyers' import-share targets: a buyer that imports less in
-        #    the model than its (logit-shifted) customs share gets a better access to foreign
-        #    suppliers, and conversely. The shift is set at the current weights, so the
-        #    buyers' imports and the sectors' imports have the same total.
+        # 5) The foreign block: given the domestic prices and the spending of this pass, the
+        #    foreign scales Φ^F_s and the buyers' access ψ_r are solved EXACTLY on the sectors'
+        #    import shares and the buyers' targets (`solve_foreign_block`), as the aggregates
+        #    are solved exactly at every pass. A damped joint update was unstable when sectors
+        #    import much: Φ^F moved on share ratios (elasticity 1 − f_s, small when f_s is
+        #    large) while ψ ran ahead on the odds. The targets keep the odds ratios of the raw
+        #    customs shares, shifted so that buyers' and sectors' imports add up.
         pass_max_log_step_psi = 0.0
         if calibrate_psi
             buyer_imports = buyer_import_targets(omega_sr, PhiF_sr, Phi, import_share_s, customs_share)
             max_adding_up_gap = max(max_adding_up_gap, buyer_imports.adding_up_gap)
-            if !buyer_imports.feasible
+            foreign_block = buyer_imports.feasible ?
+                solve_foreign_block(omega_sr, Phi .- PhiF_sr, foreign_phi(T_area), psi, import_share_s, buyer_imports.target) :
+                (converged = false,)
+            if !foreign_block.converged
                 feasible = false
                 break
             end
-            # The update moves the ODDS of the buyer's import share: odds(f_r) is proportional
-            # to ψ_r (exactly with one importing sector), so its elasticity is one at any level,
-            # whereas a share ratio would stall as f_r nears one (d log f_r / d log ψ_r = 1 − f_r).
-            for dr in 1:R_downstream
-                model_share, target_share = buyer_imports.model[dr], buyer_imports.target[dr]
-                odds_ratio = 0 < model_share < 1 ?
-                             (target_share / (1 - target_share)) / (model_share / (1 - model_share)) : 1.0
-                psi_new[dr] = exp(log(psi[dr]) + damping * log(odds_ratio))
+            # The domestic update above rescaled each sector's row by its reference area; the
+            # foreign scale, solved against the domestic indices before that rescaling, follows.
+            for s in 1:S
+                FOREIGN_ACTIVE[s] && (T_area_new[s, FOREIGN_COL] = foreign_block.PhiF[s] / row_scale[s])
             end
-            rescale_psi_gauge!(T_area_new, psi_new)
             for dr in 1:R_downstream
-                log_step = abs(log(psi_new[dr]) - log(psi[dr]))
+                log_step = abs(log(foreign_block.psi[dr]) - log(psi[dr]))
                 log_step > pass_max_log_step_psi && (pass_max_log_step_psi = log_step)
             end
-            psi .= psi_new
+            psi .= foreign_block.psi
         end
         # 6) Stop when no T entry with a positive target and no ψ_r moves by more than `tol` in logs.
         pass_max_log_step = 0.0
@@ -601,7 +740,8 @@ function profile_ge(alpha; kappa::Real,
     end
     # 7) Solve the aggregates at the final (T, ψ), and A in closed form from the sales shares.
     PhiF_sr = foreign_scale_by_buyer(foreign_phi(T_area), psi)
-    P_sr, Phi = expected_sector_prices(gather_T_to_ze(T_area, kappa), tau; PhiF = PhiF_sr)
+    P_sr, Phi = expected_sector_prices(gather_T_to_ze(T_area, kappa), tau; PhiF = PhiF_sr,
+                                       cost_power = cost_power)
     aggregate_solution = solve_aggregates(P_sr; aggregate_coordinates_init = coordinates, targets = targets)
     chi_L, chi_s, ell_r, s_rs, _, c_r = aggregate_shares(aggregate_solution.aggregate_coordinates, P_sr)
     A = profile_A(c_r, targets.sales_shares)
@@ -709,7 +849,8 @@ end
 
 """
     buyer_import_fit(theta_vec; customs_share = CUSTOMS_SHARE)
-        -> (model, target, logit_shift, purchases, psi, amplification)  (each R_d but `logit_shift`)
+        -> (model, target, total_share, logit_shift, purchases, floor, psi, amplification)
+           (each R_d but `logit_shift`)
 
 The buyers' import shares in closed form at a level vector (expected prices, the spending
 weights of the full price solve), their targets Λ(logit IS_r^customs + b) and the shift b
@@ -730,8 +871,8 @@ function buyer_import_fit(theta_vec::AbstractVector; customs_share::AbstractVect
     fit = buyer_import_targets(omega_sr, PhiF_sr, prices.Phi, import_share_s, customs_share)
     f_sr = [PhiF_sr[s, dr] > 0 ? PhiF_sr[s, dr] / prices.Phi[s, dr] : 0.0 for s in 1:S, dr in 1:R_downstream]
     amplification = 1 .+ intermediate_share_r .* vec(sum(s_rs .* (1 .- f_sr); dims = 1))
-    return (model = fit.model, target = fit.target, logit_shift = fit.logit_shift, purchases = fit.purchases, psi = collect(psi),
-            amplification = amplification)
+    return (model = fit.model, target = fit.target, total_share = fit.total_share, logit_shift = fit.logit_shift,
+            purchases = fit.purchases, floor = fit.floor, psi = collect(psi), amplification = amplification)
 end
 
 """

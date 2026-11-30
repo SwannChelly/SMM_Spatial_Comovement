@@ -49,12 +49,15 @@ n_coef          = length(ARGS) >= 2 ? parse(Int, ARGS[2]) : 4
 n_tau           = length(ARGS) >= 3 && !isempty(strip(ARGS[3])) ? parse(Int, ARGS[3]) : n_coef
 n_rho_inference = length(ARGS) >= 4 ? parse(Int, ARGS[4]) : 10_000   # unused since the fake-world inference
 relax_n_lo      = length(ARGS) >= 5 ? lowercase(strip(ARGS[5])) in ("true", "1", "yes") : true
+# false (default): ψ ≡ 1, the common foreign competitor; true: buyers' access ψ_r profiled on the
+# customs import shares (outputs in ..._psi_pso/)
+import_access   = length(ARGS) >= 6 ? lowercase(strip(ARGS[6])) in ("true", "1", "yes") : false
 # n_coef names the block-4 specification and its input files: 1 = ln d, 4 = the distance
 # categories against the downstream ZE (3 coefficients). n_tau = n_coef: one α per segment.
 n_coef in (1, 4) || error("n_coef must be 1 or 4, got $n_coef")
 n_tau in (1, n_coef) || error("n_tau must be 1 (τ = d^α) or n_coef (one α per distance segment), got $n_tau")
 n_rho_inference >= 1 || error("n_rho_inf must be ≥ 1")
-println("Industry: $industry | n_coef: $n_coef | n_tau: $n_tau | n_rho_inf: $n_rho_inference | relax_n_lo: $relax_n_lo")
+println("Industry: $industry | n_coef: $n_coef | n_tau: $n_tau | n_rho_inf: $n_rho_inference | relax_n_lo: $relax_n_lo | import_access (ψ_r): $import_access")
 
 run_step1 = true
 run_step2 = true
@@ -70,7 +73,8 @@ sens_K   = parse(Int, get(ENV, "SENS_K", "10"))     # independent draw sets
 sens_G   = parse(Int, get(ENV, "SENS_G", "15"))     # profile grid points
 
 input_folder  = "./baseline_$industry"
-output_folder = "./reporting_$(industry)_profiled_aa_gran_kappa" * (relax_n_lo ? "_nlo1" : "") * "_pso"
+output_folder = "./reporting_$(industry)_profiled_aa_gran_kappa" * (relax_n_lo ? "_nlo1" : "") *
+                (import_access ? "_psi" : "") * "_pso"
 mkpath(output_folder)
 
 include("load_parameters.jl")

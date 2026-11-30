@@ -4,8 +4,9 @@
 # aggregates (χ^L, χ^s, A) profiled, (α, κ) searched.
 #
 # Expects in the calling scope: input_folder, output_folder, n_coef, n_tau,
-# n_rho_inference, relax_n_lo. Everything is broadcast to the workers with
-# `@everywhere const`.
+# n_rho_inference, relax_n_lo, and optionally import_access (Bool, default false: ψ ≡ 1, the
+# common foreign competitor of the paper; true: ψ_r profiled on the customs shares).
+# Everything is broadcast to the workers with `@everywhere const`.
 #
 # Parameter vector: [χ^L(1) | χ^s(S) | A(R_downstream) | α(N_TAU) | κ(1) | T(sum(T_MASK)) | ψ(R_downstream)]
 # Moment vector   : [labor | industry(S) | π_r(R_d) | [β_d ; β_κ] | γ_{s,a} | Ḡ_s(0)(S)]
@@ -59,7 +60,7 @@ R_down_    = count(!=(0), N_downstream_per_region_local)
 @everywhere const agg_industry_share  = $(agg_industry_share_local)
 @everywhere const agg_labor_share     = $(_require_stat(stats_df, "labor_share"))
 @everywhere const domestic_share      = $(domestic_share_local)
-@everywhere regional_wages            = $(regional_wages_local)
+@everywhere const regional_wages      = $(regional_wages_local)
 @everywhere const distances           = $(distances_local)
 @everywhere const N_downstream_per_region = $(N_downstream_per_region_local)
 @everywhere const epsilon             = $(_require_stat(stats_df, "epsilon"))
@@ -395,26 +396,51 @@ emp_pi_r_local = X_dr_local ./ sum(X_dr_local)
 # raw share strictly inside (0, 1). The notebook's rescaled targets (`import_share_per_region.npy`)
 # and `import_share_per_group.csv` are not read. ψ = 1 for the buyer with the largest
 # downstream sales share π̂_r (X_dr.csv); ψ and Φ^F enter only as a product.
-customs_full_local = vec(Float64.(NPZ.npzread(joinpath(input_folder, "import_share_customs_per_region.npy"))))
-length(customs_full_local) == R_full ||
-    error("import_share_customs_per_region.npy has $(length(customs_full_local)) zones, expected R = $R_full")
+# With import_access = false (the DEFAULT), ψ ≡ 1 (the paper's common foreign competitor): only Φ^F_s is
+# calibrated, on f̂_s; the customs file is then optional and only reported, as an untargeted
+# moment, when its shares are strictly inside (0, 1) on the downstream zones.
+import_access_local = @isdefined(import_access) ? Bool(import_access) : false
+customs_path = joinpath(input_folder, "import_share_customs_per_region.npy")
 _is_buyer_zone = N_downstream_per_region_local .> 0
-all((customs_full_local .> 0) .== _is_buyer_zone) ||
-    error("the customs import shares must be strictly positive exactly on the downstream zones " *
-          "(N_downstream_per_region > 0): $(count((customs_full_local .> 0) .!= _is_buyer_zone)) zones disagree")
-customs_share_local = customs_full_local[_is_buyer_zone]
-all(<(1), customs_share_local) ||
-    error("a raw customs import share is ≥ 1 (zones $(downstream_regions_local[findall(>=(1), customs_share_local)])): " *
-          "its log-odds are not defined")
-any(foreign_active_local) || error("no sector imports (domestic_share ≡ 1): the customs import shares cannot be matched")
+if isfile(customs_path)
+    customs_full_local = vec(Float64.(NPZ.npzread(customs_path)))
+    length(customs_full_local) == R_full ||
+        error("import_share_customs_per_region.npy has $(length(customs_full_local)) zones, expected R = $R_full")
+    customs_share_local = customs_full_local[_is_buyer_zone]
+    customs_valid = all((customs_full_local .> 0) .== _is_buyer_zone) && all(<(1), customs_share_local)
+elseif import_access_local
+    error("import_share_customs_per_region.npy not found: it is required with import_access = true " *
+          "(run with import_access = false for ψ ≡ 1)")
+else
+    customs_share_local = fill(NaN, count(_is_buyer_zone)); customs_valid = false
+end
+if import_access_local
+    all((customs_full_local .> 0) .== _is_buyer_zone) ||
+        error("the customs import shares must be strictly positive exactly on the downstream zones " *
+              "(N_downstream_per_region > 0): $(count((customs_full_local .> 0) .!= _is_buyer_zone)) zones disagree")
+    all(<(1), customs_share_local) ||
+        error("a raw customs import share is ≥ 1 (zones $(downstream_regions_local[findall(>=(1), customs_share_local)])): " *
+              "its log-odds are not defined")
+    any(foreign_active_local) || error("no sector imports (domestic_share ≡ 1): the customs import shares cannot be matched")
+elseif !customs_valid
+    # Without ψ the customs shares are only reported (untargeted); outside (0, 1) they are dropped.
+    customs_share_local = fill(NaN, count(_is_buyer_zone))
+end
 psi_ref_buyer_local = argmax(emp_pi_r_local)
 @everywhere const CUSTOMS_SHARE         = $customs_share_local
 @everywhere const PSI_REF_BUYER         = $psi_ref_buyer_local
-# Test device: `false` holds ψ at its starting value in `profile_ge` (the model without ψ).
-@everywhere const PSI_CALIBRATED = Ref(true)
-@printf(" customs import shares of the %d buyers: range [%.3f, %.3f]; ψ reference buyer = downstream zone %d (π̂ = %.3f)\n",
-        length(customs_share_local), minimum(customs_share_local), maximum(customs_share_local),
-        downstream_regions_local[psi_ref_buyer_local], emp_pi_r_local[psi_ref_buyer_local])
+# true: ψ_r profiled with T on the buyers' customs import shares; false: ψ ≡ 1 (the common
+# foreign competitor of the paper; the customs shares, when read, are an untargeted moment).
+# A Ref so the tests can switch it; set from `import_access`.
+@everywhere const PSI_CALIBRATED = Ref($import_access_local)
+if import_access_local
+    @printf(" import access ψ_r ON: customs import shares of the %d buyers in [%.3f, %.3f]; ψ reference buyer = downstream zone %d (π̂ = %.3f)\n",
+            length(customs_share_local), minimum(customs_share_local), maximum(customs_share_local),
+            downstream_regions_local[psi_ref_buyer_local], emp_pi_r_local[psi_ref_buyer_local])
+else
+    @printf(" import access ψ_r OFF (ψ ≡ 1, Φ^F_s calibrated on f̂_s alone); customs shares %s\n",
+            all(isfinite, customs_share_local) ? "read as an untargeted moment" : "not available (not reported)")
+end
 
 # n_coef names the specification and the files (`beta_d_<n_coef>.npy`): 1 = ln d, 4 = the
 # distance categories against the downstream ZE, i.e. 3 distance coefficients (N_REG).
@@ -485,6 +511,9 @@ end
 u_draws_local, sample_weights_local = generate_draws(N_rho, n_good_local, :sobol)
 @everywhere const U_DRAWS        = $u_draws_local
 @everywhere const SAMPLE_WEIGHTS = $sample_weights_local
+# The parameter-free part of the cells' Fréchet draws on U_DRAWS, computed once per process
+# (`frechet_draws`): `solve_network` reads it whenever it is called on U_DRAWS.
+@everywhere const FRECHET_U_DRAWS = frechet_draws(U_DRAWS)
 
 # ═══════════════════════════════════════════════════════════════════════════
 # 9 — GEOGRAPHY BROADCASTS
