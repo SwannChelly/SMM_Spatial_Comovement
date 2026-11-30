@@ -1239,7 +1239,7 @@ function granular_report(params; u_draws=U_DRAWS, sample_weights=SAMPLE_WEIGHTS,
     return (N_hat = moments.N_hat, clamped = moments.clamped, q_hat = moments.q_hat, reg_coef = moments.reg_coef,
             reg_fail = moments.reg_fail, reg_sd = reg_sd, beta_expected = beta_expected,
             G0 = moments.G0, N_count = N_count, EK = expected_suppliers, G_curve = moments.G_curve,
-            k_counts = moments.k_counts, n_draw = moments.n_draw,
+            k_counts = moments.k_counts, k_foreign = moments.k_foreign, n_draw = moments.n_draw,
             q_french = moments.q_french, N_lo = N_lo, N_hi = N_hi, foreign_share = moments.foreign_share,
             buyer_import_share = moments.buyer_import_share)
 end

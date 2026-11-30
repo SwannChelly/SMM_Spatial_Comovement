@@ -231,8 +231,19 @@ def _build_industry(ROOT, industry, sectors):
         return out
 
     _cell_s = np.flatnonzero(CELL_MASK.ravel(order="F")) % S
-    sim_G0 = np.array([_gbar0(K_COUNTS[_cell_s == s], int(N_HAT[s])).mean()
-                       for s in range(S)])
+    sim_G0_france = np.array([_gbar0(K_COUNTS[_cell_s == s], int(N_HAT[s])).mean()
+                              for s in range(S)])
+    # Block 6 counts the rest of the world as region L_s + 1 in importing sectors
+    # (load_parameters.jl / model_CP.jl `gbar_sector(...; k_foreign)`): plant its win
+    # counts so its empty probability (1 - q^F)^N is not negligible, from an own stream
+    # so every other planted number is unchanged.
+    ROW_IN_G = FOREIGN_ACTIVE.copy()
+    N_CELLS_S = CELL_MASK.sum(axis=1)
+    K_FOREIGN = np.random.default_rng(4242).integers(0, 12, S)
+    row_empty = _gbar0(K_FOREIGN, N_HAT)
+    sim_G0 = np.where(ROW_IN_G, (N_CELLS_S * sim_G0_france + row_empty) / (N_CELLS_S + 1.0),
+                      sim_G0_france)
+    G_target_row = np.where(ROW_IN_G, N_CELLS_S / (N_CELLS_S + 1.0) * G_target, G_target)
 
     final = np.concatenate([sim_labor, sim_industry, sim_pi, sim_reg,
                             np.hstack([sim_gamma_aa, sim_foreign[:, None]]).ravel(), sim_G0])
@@ -261,7 +272,9 @@ def _build_industry(ROOT, industry, sectors):
                  N_LO=np.array([14.0, 9.0, 17.0, 6.0]),
                  N_HI=N_sup.astype(float),
                  clamped=np.array([0.0, 0.0, 0.0, -1.0]),
-                 G0_fit=sim_G0, G0_target=G_target,
+                 G0_fit=sim_G0, G0_target=G_target_row, G0_target_france=G_target,
+                 row_in_G=ROW_IN_G.astype(float), k_foreign=K_FOREIGN.astype(float),
+                 n_draw=np.array([float(N_RHO)]),
                  N_count=np.array([690.0, 120.0, 55.0, 33.0]),
                  q_hat=q_hat_plant, EK=RNG.uniform(0.1, 3, S),
                  reg_coef_model=sim_reg, reg_coef_sd_reps=np.abs(sim_reg) * 0.1,
@@ -276,7 +289,7 @@ def _build_industry(ROOT, industry, sectors):
     np.savez(f"{RUN}/step2/world_residuals.npz", e=e, beta_world=beta_sim_w + e,
              beta_sim=beta_sim_w, N_hat_world=np.tile(N_HAT, (B_W, 1)).astype(float),
              N_hat=N_HAT.astype(float), e_data=reg_coef_emp - sim_reg * 0.95,
-             G_world=np.clip(G_target[None, :] + RNG.normal(0, 0.03, (B_W, S)), 0, 1))
+             G_world=np.clip(G_target_row[None, :] + RNG.normal(0, 0.03, (B_W, S)), 0, 1))
     np.save(f"{RUN}/step2/Omega_world.npy", Omega_w)
     np.save(f"{RUN}/step2/W_world.npy", np.linalg.inv(Omega_w))
 
@@ -365,7 +378,9 @@ def _build_industry(ROOT, industry, sectors):
         "sim_gamma_aa": sim_gamma_aa.tolist(),
         "emp_pi_r": emp_pi_r.tolist(),
         "reg_coef": reg_coef_emp.tolist(),
-        "G_target": G_target.tolist(),
+        "G_target": G_target_row.tolist(), "G_target_france": G_target.tolist(),
+        "row_in_G": ROW_IN_G.tolist(), "n_cells_s": N_CELLS_S.tolist(),
+        "sim_G0_france": sim_G0_france.tolist(),
         "N_supplier_s": N_sup.astype(float).tolist(),
         "sim_final": {"labor": sim_labor.tolist(), "industry": sim_industry.tolist(),
                       "pi": sim_pi.tolist(), "reg": sim_reg.tolist(), "G0": sim_G0.tolist()},
@@ -409,8 +424,14 @@ def run_checks(ns, ROOT, exp):
           close(np.array(exp["emp_gamma_aa"]).sum(1), exp["domestic_share"], 1e-12))
     check("pi_r", close(d2["empirical_moments_dict"]["emp_pi_r"], exp["emp_pi_r"]))
     check("reg_coef target", close(d2["empirical_moments_dict"]["reg_coef"], exp["reg_coef"]))
-    check("G0 target from G_K.csv (K = 0 rows)",
-          close(d2["empirical_moments_dict"]["G0"], exp["G_target"]))
+    check("G0 target = G_K.csv at K = 0, times L_s/(L_s + 1) where the RoW is region L_s + 1",
+          close(d2["empirical_moments_dict"]["G0"], exp["G_target"])
+          and close(d2["G_target_france"], exp["G_target_france"])
+          and list(d2["row_in_G"]) == exp["row_in_G"] and list(d2["n_cells_s"]) == exp["n_cells_s"])
+    check("the RoW moves the target in importing sectors only, and down",
+          any(exp["row_in_G"]) and all(
+              (t < f) if r else (t == f) for t, f, r in
+              zip(exp["G_target"], exp["G_target_france"], exp["row_in_G"])))
     check("labor share", close(d2["empirical_moments_dict"]["agg_labor_share"],
                                [exp["agg_labor_share"]]))
 
@@ -427,7 +448,7 @@ def run_checks(ns, ROOT, exp):
     g1 = ns["g0_consistency"](d1, verbose=False)
     check("consistency table is indexed by sector, one row each",
           list(g2.index) == exp["sector_names"])
-    check("target column is G_K.csv at K = 0",
+    check("target column is the targeted G0 (G_K.csv at K = 0 with the RoW)",
           close(g2["target (G_K.csv)"], exp["G_target"]))
     check("target agrees with the diagnostics' frozen G_TARGET",
           close(g2["d_target"], np.zeros(exp["S"])))
@@ -496,11 +517,15 @@ def run_checks(ns, ROOT, exp):
           close(emp_cc, np.array(exp["G_curve_emp"])) and bool((emp_cc >= 0).all()))
     check("the unbiased estimator was used (no fallback)",
           cc.attrs["estimator"].startswith("unbiased"))
-    check("N_rho recovered from N_HI as load_parameters.jl fixes it",
+    check("N_rho read from the diagnostics' n_draw",
           cc.attrs["n_rho"] == exp["n_rho"])
-    check("K = 0 column reproduces block 6 of the moment vector",
-          close(cc.xs(0, level="K")["simulated"].values,
-                d2["simulated_moments_dict"]["G0"], 1e-12))
+    check("K = 0 column is the French-cell share (the curve of G_K.csv)",
+          close(cc.xs(0, level="K")["simulated"].values, exp["sim_G0_france"], 1e-12))
+    check("K = 0 column with the RoW as region L_s + 1 reproduces block 6",
+          close([ns["_with_rest_of_world"](d2, d2["granular_diagnostics"], s,
+                                           cc.xs(0, level="K")["simulated"].values[s], exp["n_rho"],
+                                           exp["N_hat"][s], ns["_logfact"](exp["n_rho"]))
+                 for s in range(exp["S"])], d2["simulated_moments_dict"]["G0"], 1e-12))
     check("K = 0 gap is reported and is machine zero",
           cc.attrs["K0_gap_vs_moment_vector"] <= 1e-12)
     sim_w = cc["simulated"].values.reshape(exp["S"], 4)
@@ -533,6 +558,15 @@ def run_checks(ns, ROOT, exp):
     check("simulated band = 2.5/97.5% quantiles of the curve at the worlds' N_s",
           close(sub["sim_lo"].values, np.quantile(manual, 0.025, axis=0))
           and close(sub["sim_hi"].values, np.quantile(manual, 0.975, axis=0)))
+    lo_row, hi_row = ns["g_curve_world_band"](d2, K_values=(0,), with_rest_of_world=True)
+    manual_row = np.array([ns["_with_rest_of_world"](d2, d2["granular_diagnostics"], s0, g0, exp["n_rho"], n, lgf)
+                           for g0, n in zip(manual[:, 0], Nw[:, s0])])
+    check("plot_G0's K = 0 band adds the RoW region at each world's N_s",
+          close(lo_row[s0, 0], np.quantile(manual_row, 0.025))
+          and close(hi_row[s0, 0], np.quantile(manual_row, 0.975)))
+    check("the draw count is n_draw when written, not the N_HI rule (wrong under N_MAX)",
+          ns["_diag_draw_count"]({"n_draw": np.array([3000.0]), "N_HI": np.array([10.0])}) == 3000
+          and ns["_diag_draw_count"]({"N_HI": np.array([10.0])}) == 100)
     check("the band brackets the fitted K = 0 point in every sector",
           bool(np.all(cc.xs(0, level="K")["sim_lo"] <= cc.xs(0, level="K")["simulated"] + 1e-12)
                and np.all(cc.xs(0, level="K")["simulated"] <= cc.xs(0, level="K")["sim_hi"] + 1e-12)))
@@ -618,8 +652,7 @@ def run_checks(ns, ROOT, exp):
     cc9 = ns["count_curve"](d2, K_values=(0, 9))
     check("a K absent from G_K.csv comes back NaN, not shifted",
           bool(np.isnan(cc9.xs(9, level="K")["empirical"].values).all())
-          and close(cc9.xs(0, level="K")["simulated"].values,
-                    d2["simulated_moments_dict"]["G0"], 1e-12))
+          and close(cc9.xs(0, level="K")["simulated"].values, exp["sim_G0_france"], 1e-12))
     # The cell -> sector map: Julia's findall over the (S, R) CELL_MASK is
     # COLUMN-major, so reading q_hat in C order would shuffle cells between sectors.
     cs = ns["_cell_sectors"](d2)
@@ -929,7 +962,7 @@ def run_checks(ns, ROOT, exp):
     check("optional geography degrades to None when absent",
           g["france"] is None and g["suppliers"] is None)
     check("G_K.csv read through the `G` column (real layout: group, A129, G, K, N_supplier_s)",
-          close(g["G_target"], exp["G_target"]))
+          close(g["G_target_france"], exp["G_target_france"]) and close(g["G_target"], exp["G_target"]))
     check("N_supplier_s read", close(g["N_supplier_s"], exp["N_supplier_s"]))
 
     print("\n=== 12. labels: the Julia layout with kappa ===")

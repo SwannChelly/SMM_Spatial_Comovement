@@ -252,6 +252,7 @@ function report_granular(theta::Vector{Float64}, folder::String; industry::Strin
                  "clamped" => [clamp_state == :none ? 0.0 : (clamp_state == :lo ? -1.0 : 1.0) for clamp_state in granular.clamped],
                  "G0_fit" => Float64.(granular.G0), "G0_target" => Float64.(collect(G_TARGET)),
                  "G0_target_france" => Float64.(collect(G_TARGET_FRANCE)), "row_in_G" => Int.(ROW_IN_G),
+                 "k_foreign" => Float64.(granular.k_foreign), "n_draw" => [Float64(granular.n_draw)],
                  "N_count" => Float64.(granular.N_count), "q_hat" => Float64.(granular.q_hat),
                  "reg_coef_model" => Float64.(granular.reg_coef), "reg_coef_sd_reps" => Float64.(granular.reg_sd),
                  "reg_coef_expected" => Float64.(granular.beta_expected),

@@ -924,10 +924,12 @@ def plot_extensive_ame(data, table=None, density=False, save_to=None, quantiles=
     return panel_axes
 
 
-def g_curve_world_band(data, K_values=(0,), quantiles=WORLD_Q):
+def g_curve_world_band(data, K_values=(0,), quantiles=WORLD_Q, with_rest_of_world=False):
     """
     (lo, hi) arrays (S, |K|) for the simulated count curve, from the variety counts
-    re-calibrated in each fake world.
+    re-calibrated in each fake world. With `with_rest_of_world`, the K = 0 entry is the
+    TARGETED Gbar_s(0), the RoW counted as region L_s + 1 (`_with_rest_of_world`);
+    otherwise every K is on the French cells, as the count curve of G_K.csv.
 
     Each world re-calibrates N_s on its own empty-cell share; pushing the B counts
     through the closed form at the estimate's win probabilities q_hat gives the spread
@@ -941,8 +943,7 @@ def g_curve_world_band(data, K_values=(0,), quantiles=WORLD_Q):
         return None
     K_list = list(K_values)
     q_hat = np.asarray(diag["q_hat"], float).ravel()
-    N_HI = np.asarray(diag["N_HI"], float).ravel() if "N_HI" in diag else np.array([100.0])
-    n_rho = max(100, int(round(np.nanmax(N_HI))))
+    n_rho = _diag_draw_count(diag)
     k_counts = np.rint(q_hat * n_rho).astype(int)
     log_factorial = _logfact(n_rho)
     good_s = _cell_sectors(data)
@@ -954,7 +955,12 @@ def g_curve_world_band(data, K_values=(0,), quantiles=WORLD_Q):
             continue
         curve_by_N = {}
         for N_value in np.unique(N_worlds[:, s]):
-            curve_by_N[N_value] = [gbar_cells(k_counts[cells], n_rho, N_value, K, log_factorial).mean() for K in K_list]
+            curve_by_N[N_value] = [
+                _with_rest_of_world(data, diag, s, gbar_cells(k_counts[cells], n_rho, N_value, K, log_factorial).mean(),
+                                    n_rho, N_value, log_factorial)
+                if (with_rest_of_world and K == 0) else
+                gbar_cells(k_counts[cells], n_rho, N_value, K, log_factorial).mean()
+                for K in K_list]
         draws = np.array([curve_by_N[N_value] for N_value in N_worlds[:, s]])          # (B, |K|)
         lo[s], hi[s] = np.quantile(draws, quantiles[0], axis=0), np.quantile(draws, quantiles[1], axis=0)
     return lo, hi
@@ -962,7 +968,8 @@ def g_curve_world_band(data, K_values=(0,), quantiles=WORLD_Q):
 
 def plot_G0(data, ax=None, save_to=None, z_critical=1.96, annotate_N=True, quantiles=WORLD_Q):
     """
-    Empirical vs simulated Gbar_s(0) -- the share of cells with no supplier.
+    Empirical vs simulated Gbar_s(0) -- the share of regions with no supplier, the rest of
+    the world counted as region L_s + 1 in importing sectors (block 6: both points).
 
     The simulated point carries the 95% band of `g_curve_world_band` (variety-count
     channel); each sector is annotated with N_hat_s and, when the fake worlds are on
@@ -972,7 +979,7 @@ def plot_G0(data, ax=None, save_to=None, z_critical=1.96, annotate_N=True, quant
         raise ValueError("Gbar_s(0) only exists under --granular=true")
     emp_G0 = np.asarray(data["empirical_moments_dict"]["G0"], float)
     sim_G0 = np.asarray(data["simulated_moments_dict"]["G0"], float)
-    world_band = g_curve_world_band(data, K_values=(0,), quantiles=quantiles)
+    world_band = g_curve_world_band(data, K_values=(0,), quantiles=quantiles, with_rest_of_world=True)
     band = None if world_band is None else (world_band[0][:, 0], world_band[1][:, 0])
 
     fig, ax = (plt.subplots(figsize=get_figsize(height_fraction=0.62)) if ax is None else (ax.figure, ax))
@@ -1232,6 +1239,37 @@ def _cell_sectors(data):
     return flat % S
 
 
+def _diag_draw_count(diag):
+    """
+    The simulator's draw count m = N_rho: `n_draw` of granular_diagnostics.npz, written by
+    Julia. Older npz files lack it; then `max(100, max N_HI)`, load_parameters.jl's
+    automatic rule (wrong under `N_MAX`).
+    """
+    if "n_draw" in diag:
+        return int(round(float(np.asarray(diag["n_draw"]).ravel()[0])))
+    N_HI = np.asarray(diag["N_HI"], float).ravel() if "N_HI" in diag else np.array([100.0])
+    return max(100, int(round(np.nanmax(N_HI))))
+
+
+def _with_rest_of_world(data, diag, s, french_G0, n_rho, N_value, log_factorial):
+    """
+    Gbar_s(0) with the rest of the world as region L_s + 1 (Julia's `gbar_sector(...;
+    k_foreign)`): `[L_s * french_G0 + (1 - q^F_s)^N] / (L_s + 1)` where `row_in_G[s]`, the
+    RoW's term from its win count `k_foreign[s]` (granular_diagnostics.npz) by the same
+    unbiased estimator; `french_G0` unchanged in a sector that does not import. Without
+    `k_foreign` (an npz written before the change) the RoW is taken to be never empty.
+    """
+    row_in_G = data.get("row_in_G")
+    if row_in_G is None or not row_in_G[s]:
+        return french_G0
+    L = float(data["n_cells_s"][s])
+    row_empty = 0.0
+    if "k_foreign" in diag:
+        k_F = int(round(float(np.asarray(diag["k_foreign"]).ravel()[s])))
+        row_empty = float(gbar_cells(np.array([k_F]), n_rho, N_value, 0, log_factorial)[0])
+    return (L * french_G0 + row_empty) / (L + 1.0)
+
+
 def count_curve(data, K_values=None, tol=1e-9):
     """
     Empirical against simulated `Gbar_s(K)` = share of cells with EXACTLY K suppliers.
@@ -1248,10 +1286,11 @@ def count_curve(data, K_values=None, tol=1e-9):
     Sources, in order of preference:
 
     * simulated  -- rebuilt here from `q_hat` and `N_hat_s` under the same unbiased convention,
-      with `m = N_rho` RECOVERED from the diagnostics (`max(100, max N_HI)`, the rule in
-      load_parameters.jl) and the recovery CHECKED twice: `q_hat * m` must be integral
-      (it is a win count), and the K = 0 column must reproduce block 6 of the moment
-      vector. If either fails the plug-in Binomial pmf is used and `attrs["estimator"]`
+      with `m = N_rho` read from the diagnostics (`n_draw`; older files: `max(100, max
+      N_HI)`) and CHECKED twice: `q_hat * m` must be integral (it is a win count), and the
+      K = 0 column, once the rest of the world is added as region L_s + 1
+      (`_with_rest_of_world`), must reproduce block 6 of the moment vector. The curve
+      itself is on the French cells, as G_K.csv. If either fails the plug-in Binomial pmf is used and `attrs["estimator"]`
       says so.
     * empirical  -- `G` of `G_K.csv`, the share of cells with EXACTLY K suppliers (read
       as is: the data pipeline writes the pmf, `G_cs` being its cumulative sum).
@@ -1277,7 +1316,6 @@ def count_curve(data, K_values=None, tol=1e-9):
 
     q_hat = np.asarray(diag["q_hat"], float).ravel()
     N_hat = np.rint(np.asarray(diag["N_hat"], float).ravel()).astype(int)
-    N_HI = np.asarray(diag["N_HI"], float).ravel() if "N_HI" in diag else np.array([100.0])
     clamped = (np.asarray(diag["clamped"], float).ravel() if "clamped" in diag
                else np.zeros(S))
     good_s = _cell_sectors(data)
@@ -1285,7 +1323,7 @@ def count_curve(data, K_values=None, tol=1e-9):
         raise ValueError(f"q_hat has {q_hat.size} cells but CELL_MASK has {good_s.size} — "
                          "the run's granular/ca_level flags and the ones passed here disagree.")
 
-    n_rho = max(100, int(round(np.nanmax(N_HI))))        # load_parameters.jl's N_rho rule
+    n_rho = _diag_draw_count(diag)
     k_counts = np.rint(q_hat * n_rho).astype(int)
     integral_gap = float(np.max(np.abs(q_hat * n_rho - k_counts))) if q_hat.size else 0.0
     log_factorial = _logfact(n_rho)
@@ -1301,15 +1339,22 @@ def count_curve(data, K_values=None, tol=1e-9):
                              if unbiased else _plugin_cells(q_hat[cells], N_hat[s], K).mean())
         return out
 
+    # Block 6 counts the rest of the world as region L_s + 1; the curve is French-only
+    # (as G_K.csv), so its K = 0 column is checked against block 6 once the RoW is added.
     block6 = np.asarray(data["simulated_moments_dict"]["G0"], float)
+
+    def k0_gap(curve_values):
+        targeted = np.array([_with_rest_of_world(data, diag, s, curve_values[s, K_list.index(0)],
+                                                 n_rho, N_hat[s], log_factorial) for s in range(S)])
+        return float(np.nanmax(np.abs(targeted - block6)))
+
     sim_curve = curve(True)
     estimator, gap = "unbiased (gbar_cell)", np.inf
     if 0 in K_list:
-        gap = float(np.nanmax(np.abs(sim_curve[:, K_list.index(0)] - block6)))
+        gap = k0_gap(sim_curve)
     if integral_gap > 1e-6 or (0 in K_list and gap > 1e-6):
         sim_pi = curve(False)
-        gap_pi = (float(np.nanmax(np.abs(sim_pi[:, K_list.index(0)] - block6)))
-                  if 0 in K_list else np.inf)
+        gap_pi = k0_gap(sim_pi) if 0 in K_list else np.inf
         print(f"[count_curve] {data['industry']}: the unbiased reconstruction does not "
               f"reproduce block 6 at K = 0 (gap {gap:.2e}, q_hat*N_rho integrality "
               f"{integral_gap:.2e} at N_rho = {n_rho}); falling back to the plug-in "
