@@ -153,9 +153,10 @@ for (s, a129) in enumerate(count_curve_sectors)
     N_LO_local[s]     = RELAX_N_LO ? 1 : max(1, cld(n_obs, R_down_))
 end
 @assert all(0 .<= G_target_local .<= 1) "G_K.csv: G(0) must lie in [0,1]"
-println(" Ḡ_s(0) target: ", round.(G_target_local, digits=4))
+println(" Ḡ_s(0) in the data (French cells only): ", round.(G_target_local, digits=4))
 println(" variety-count bounds N_LO = $N_LO_local, N_HI = $N_HI_local")
-@everywhere const G_TARGET = $G_target_local
+# G_TARGET (the targeted Ḡ_s(0), the rest of the world counted as region L_s + 1) is set
+# in section 5, once the cells of each sector are known.
 @everywhere const N_LO     = $N_LO_local
 @everywhere const N_HI     = $N_HI_local
 
@@ -178,21 +179,34 @@ println(" foreign share f̂_s = 1 − domestic_share: ", round.(foreign_share_lo
 # Variety-count bounds with a foreign competitor. N_HI[s] = N^obs_s bounds the varieties
 # won by FRANCE for at least one buyer, i.e. N_s q_s ≤ N^obs_s with q_s that share of the
 # varieties, so the bound on N_s is N^obs_s / q_s (`concentrate_N_s`, q_s from the draws).
-# At the T profile the model's import share is f̂_s and q_s ≥ max_r (1 − f_rs) ≥ 1 − f̂_s,
-# so N^obs_s / (1 − f̂_s) bounds it: N_HI_CAP, which sizes the draws. N_LO is the bound
-# without imports; with them the bisection uses N^obs_s / (R_d q_s) ≥ N_LO (`n_lo_bound`).
-# The draw count is capped at N_RHO_MAX
-# (ENV, default 2000); a binding cap is reported and N_HI_CAP clamped to it.
-N_HI_CAP_local = [ceil(Int, N_HI_local[s] / (1 - foreign_share_local[s]) - 1e-9) for s in 1:S_]
-N_RHO_MAX_local = parse(Int, get(ENV, "N_RHO_MAX", "2000"))
-N_rho_local = max(100, maximum(N_HI_CAP_local))
-if N_rho_local > N_RHO_MAX_local
-    @warn "N^obs_s/(1 − f̂_s) reaches $N_rho_local draws; capped at N_RHO_MAX = $N_RHO_MAX_local " *
-          "(sectors $(findall(>(N_RHO_MAX_local), N_HI_CAP_local)) have their N_s upper bound clamped)"
-    N_rho_local = N_RHO_MAX_local
+# N_LO is the bound without imports; with them the bisection uses N^obs_s / (R_d q_s) ≥ N_LO
+# (`n_lo_bound`). N_HI_CAP caps the bound and sizes the draws (N_rho, the continuum):
+#  • N_MAX (ENV) > 0, the user's choice: N_HI_CAP = N_MAX in every sector and N_rho = N_MAX,
+#    so the bisection searches up to min(N^obs_s / q_s, N_MAX);
+#  • N_MAX unset (or 0): N^obs_s / (1 − f̂_s), which bounds N^obs_s / q_s at the profile
+#    (q_s ≥ max_r (1 − f_rs) ≥ 1 − f̂_s), the draw count clamped at N_RHO_AUTO_MAX = 2000.
+N_MAX_local = parse(Int, get(ENV, "N_MAX", "0"))
+N_MAX_local >= 0 || error("N_MAX = $N_MAX_local must be a non-negative integer (0: automatic)")
+if N_MAX_local > 0
+    N_HI_CAP_local = fill(N_MAX_local, S_)
+    N_rho_local = max(100, N_MAX_local)
+    _binding = findall(>(N_MAX_local), N_HI_local)
+    isempty(_binding) || @warn "N_MAX = $N_MAX_local is below N^obs_s in sectors $_binding: " *
+                               "their upper bound is the draw count N_rho = $N_rho_local"
+    println(" N_MAX = $N_MAX_local: N_s ≤ min(N^obs_s / q_s, N_MAX), N_rho = $N_rho_local draws")
+else
+    N_RHO_AUTO_MAX = 2000
+    N_HI_CAP_local = [ceil(Int, N_HI_local[s] / (1 - foreign_share_local[s]) - 1e-9) for s in 1:S_]
+    N_rho_local = max(100, maximum(N_HI_CAP_local))
+    if N_rho_local > N_RHO_AUTO_MAX
+        @warn "N^obs_s/(1 − f̂_s) reaches $N_rho_local draws; capped at $N_RHO_AUTO_MAX " *
+              "(sectors $(findall(>(N_RHO_AUTO_MAX), N_HI_CAP_local)) have their N_s upper bound clamped; " *
+              "set N_MAX to raise it)"
+        N_rho_local = N_RHO_AUTO_MAX
+    end
+    N_HI_CAP_local = min.(N_HI_CAP_local, N_rho_local)
+    println(" N_s upper bound with imports, N^obs/(1 − f̂_s): $N_HI_CAP_local")
 end
-N_HI_CAP_local = min.(N_HI_CAP_local, N_rho_local)
-println(" N_s upper bound with imports, N^obs/(1 − f̂_s): $N_HI_CAP_local")
 @everywhere const N_HI_CAP = $N_HI_CAP_local
 
 # Draws per (sector, cell). Must cover the largest candidate variety count.
@@ -287,6 +301,28 @@ SECTOR_T_COLS_local   = [findall(view(aa_active_local, s, :)) for s in 1:S_]    
 SECTOR_DOM_COLS_local = [filter(!=(foreign_col_local), c) for c in SECTOR_T_COLS_local] # areas only
 @everywhere const SECTOR_T_COLS   = $SECTOR_T_COLS_local
 @everywhere const SECTOR_DOM_COLS = $SECTOR_DOM_COLS_local
+
+# ── The rest of the world as region L_s + 1 of the count moment ─────────────────────
+# Ḡ_s(0) is the share of a sector's regions without a supplier. In a sector that imports
+# (foreign column active), the rest of the world is one more supplying region: the mean
+# runs over the L_s French cells AND the RoW. In the data the RoW supplies (the IO import
+# share f̂_s > 0), so its empty indicator is 0 and the target is L_s/(L_s + 1) · Ĝ_s(0),
+# Ĝ_s(0) the French-cell share of G_K.csv (computed on the same L_s cells as the model's).
+# In the model the RoW is empty with probability (1 − q^F_s)^{N_s}, q^F_s the share of
+# varieties it wins for at least one buyer (`gbar_sector(...; k_foreign)`).
+row_in_G_local = [aa_active_local[s, foreign_col_local] for s in 1:S_]
+n_cells_of_sector_local = length.(SECTOR_GOOD_INDICES_local)
+G_target_france_local = copy(G_target_local)
+for s in 1:S_
+    row_in_G_local[s] || continue
+    L_s = n_cells_of_sector_local[s]
+    G_target_local[s] = L_s / (L_s + 1) * G_target_france_local[s]
+end
+println(" Ḡ_s(0) target with the RoW as region L_s + 1 (sectors $(findall(row_in_G_local))): ",
+        round.(G_target_local, digits = 4))
+@everywhere const ROW_IN_G        = $row_in_G_local
+@everywhere const G_TARGET_FRANCE = $G_target_france_local
+@everywhere const G_TARGET        = $G_target_local
 
 println("\nEstimated set per sector:")
 @printf("  %-8s %10s %10s %10s %10s\n", "sector", "ZE supply", "ZE control", "ZE total", "AA active")

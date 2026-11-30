@@ -249,6 +249,7 @@ function report_granular(theta::Vector{Float64}, folder::String; industry::Strin
                  "foreign_share_target" => Float64.(collect(FOREIGN_SHARE)),
                  "clamped" => [clamp_state == :none ? 0.0 : (clamp_state == :lo ? -1.0 : 1.0) for clamp_state in granular.clamped],
                  "G0_fit" => Float64.(granular.G0), "G0_target" => Float64.(collect(G_TARGET)),
+                 "G0_target_france" => Float64.(collect(G_TARGET_FRANCE)), "row_in_G" => Int.(ROW_IN_G),
                  "N_count" => Float64.(granular.N_count), "q_hat" => Float64.(granular.q_hat),
                  "reg_coef_model" => Float64.(granular.reg_coef), "reg_coef_sd_reps" => Float64.(granular.reg_sd),
                  "reg_coef_expected" => Float64.(granular.beta_expected),
@@ -373,7 +374,8 @@ function write_post_hoc(params::Vector{Float64}, dest::AbstractString;
     Parquet.write_parquet(joinpath(dest, "suppliers_continuum.parquet"), _firm_cols_frame(ref_cols))
 
     k_counts = vec(sum(network.linkages_flat; dims = 1))
-    N_hat, clamped = concentrate_N_s(k_counts, n_draws; q = french_variety_share(network.linkages_flat))
+    N_hat, clamped = concentrate_N_s(k_counts, n_draws; q = french_variety_share(network.linkages_flat),
+                                     k_foreign = foreign_win_counts(network))
     N_max = maximum(N_hat)
     npzwrite(joinpath(dest, "post_hoc_N_hat.npy"), N_hat)
     weights_granular = zeros(N_max, n_good)

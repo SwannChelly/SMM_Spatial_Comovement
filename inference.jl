@@ -116,7 +116,20 @@ function draw_world(theta::AbstractVector, N_hat::Vector{Int}, seed::Integer)
         supplies[g] = any(view(network.linkages_flat, 1:N_hat[GOOD_S[g]], g))
     end
     beta, ok = cell_cloglog_beta(Float64[supplies[g] for g in REG_CELL_G])
-    G = [isempty(cells) ? 0.0 : count(g -> !supplies[g], cells) / length(cells) for cells in CELLS_OF_SECTOR]
+    # Ḡ_s(0) as in the data target: the French cells, plus the RoW as region L_s + 1 where
+    # ROW_IN_G[s] (empty when it wins none of the world's N_s varieties for any buyer).
+    G = zeros(S)
+    for s in 1:S
+        cells = CELLS_OF_SECTOR[s]
+        isempty(cells) && continue
+        n_empty = count(g -> !supplies[g], cells)
+        if ROW_IN_G[s]
+            row_empty = !any(view(network.foreign_won_flat, 1:N_hat[s], s))
+            G[s] = (n_empty + row_empty) / (length(cells) + 1)
+        else
+            G[s] = n_empty / length(cells)
+        end
+    end
     X_s = copy(network.X_F_flat)                         # total purchases: imports + areas
     for g in 1:n_good
         X_s[GOOD_S[g]] += network.X_ls_flat[g]
@@ -214,7 +227,7 @@ function simulate_beta(params::AbstractVector, G_target::AbstractVector, sim)
     linkages = network.linkages_flat
     n_draws = size(linkages, 1)
     N_hat, _ = concentrate_N_s(vec(sum(linkages; dims = 1)), n_draws; target = G_target,
-                               q = french_variety_share(linkages))
+                               q = french_variety_share(linkages), k_foreign = foreign_win_counts(network))
     beta, n_fail, _ = cell_cloglog_moment(linkages, N_hat; perms = sim.perms)
     return beta, N_hat, n_fail
 end

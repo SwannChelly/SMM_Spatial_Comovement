@@ -145,8 +145,18 @@ column of T (`FOREIGN_COL`) and is profiled with it on the import share
 and the labour share are all shares of TOTAL purchases, imports included, as in the data.
 Imported varieties enter the price indices but create no French linkage. The upper bound
 of the N_s bisection becomes `N^obs_s / q_s` (q_s = share of varieties France wins for at
-least one buyer), and the draw count is sized by `N^obs_s / (1 − f̂_s)` (capped by
-`N_RHO_MAX`, 2000). A sector with `domestic_share = 1` has no foreign competitor.
+least one buyer), and the draw count is sized by `N^obs_s / (1 − f̂_s)` (capped at 2000).
+`--n_max=N` (ENV `N_MAX`) replaces that cap: the bisection searches up to
+`min(N^obs_s / q_s, N)` and the model is simulated on N draws. A sector with
+`domestic_share = 1` has no foreign competitor.
+
+**The rest of the world in Ḡ_s(0).** In an importing sector the rest of the world is region
+L_s + 1 of the count moment (L_s the sector's French cells). Model:
+`Ḡ_s = [Σ_l (1 − q_l)^{N_s} + (1 − q^F_s)^{N_s}] / (L_s + 1)`, q^F_s the share of varieties
+the RoW wins for at least one buyer. Data: the IO import share f̂_s > 0 says the RoW
+supplies, so the target is `L_s/(L_s + 1) · Ĝ_s(0)` (`G_TARGET`; the French-cell share of
+`G_K.csv` is `G_TARGET_FRANCE`). The fake worlds measure Ḡ_s(0) the same way. The count
+curve Ḡ_s(K) stays on French cells, as `G_K.csv`.
 
 **Buyers' access to foreign suppliers.** Buyer r sees the foreign competitor at scale
 `ψ_r Φ^F_s` (its delivered price is `ψ_r^{−1/θ}` times the common foreign bid, from the same

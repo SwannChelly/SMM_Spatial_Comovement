@@ -7,6 +7,7 @@
 #   ./run.sh aero
 #   ./run.sh aero --n_coef=4 --n_tau=1        # power law τ = d^α instead of one α per segment
 #   ./run.sh aero --relax_n_lo=true          # diagnostic: N_LO forced to 1
+#   ./run.sh aero --n_max=3000               # N_s ≤ min(N^obs_s/q_s, 3000), 3000 draws
 #   ./run.sh both                            # auto, then aero once auto has finished
 #
 # The previous, multi-specification code is in old_version/.
@@ -14,7 +15,7 @@
 set -e
 
 if [ -z "$1" ]; then
-    echo "Usage: $0 <industry> [--n_coef=N] [--n_tau=N] [--n_rho_inf=N] [--relax_n_lo=true|false]"
+    echo "Usage: $0 <industry> [--n_coef=N] [--n_tau=N] [--n_rho_inf=N] [--relax_n_lo=true|false] [--n_max=N]"
     echo "  industry    : aero, auto, car, or both (auto, then aero, one after the other)"
     echo "  --n_coef    : block-4 specification: 1 (ln d) or 4 (categories ]0,50], ]50,100], >100 km against the
                 downstream ZE of the area: 3 coefficients; files beta_d_4.npy, ...) (default 4)"
@@ -22,17 +23,20 @@ if [ -z "$1" ]; then
     echo "  --n_rho_inf : UNUSED since inference moved to fake worlds (kept so old calls still parse)"
     echo "  --relax_n_lo: DIAGNOSTIC — force the variety-count lower bound N_LO to 1 instead of"
     echo "                ceil(N_supplier_s / R_downstream); outputs → ..._nlo1_pso/ (default false)"
+    echo "  --n_max     : cap on the variety count and draw count N_rho: N_s ≤ min(N^obs_s/q_s, n_max)"
+    echo "                (default 0: automatic, N^obs_s/(1 − f̂_s) clamped at 2000)"
     exit 1
 fi
 
 INDUSTRY="$1"; shift
-N_COEF="4"; N_TAU=""; N_RHO_INF="10000"; RELAX_N_LO="false"
+N_COEF="4"; N_TAU=""; N_RHO_INF="10000"; RELAX_N_LO="false"; N_MAX="0"
 for arg in "$@"; do
     case "$arg" in
         --n_coef=*)     N_COEF="${arg#--n_coef=}" ;;
         --n_tau=*)      N_TAU="${arg#--n_tau=}" ;;
         --n_rho_inf=*)  N_RHO_INF="${arg#--n_rho_inf=}" ;;
         --relax_n_lo=*) RELAX_N_LO="${arg#--relax_n_lo=}" ;;
+        --n_max=*)      N_MAX="${arg#--n_max=}" ;;
         *) echo "Error: unknown argument '$arg'"; exit 1 ;;
     esac
 done
@@ -43,6 +47,7 @@ if [ "$N_TAU" != "1" ] && [ "$N_TAU" != "$N_COEF" ]; then
     echo "Error: --n_tau must be 1 or equal to --n_coef (got $N_TAU)"; exit 1
 fi
 [[ "$N_RHO_INF" =~ ^[0-9]+$ ]] || { echo "Error: --n_rho_inf must be a positive integer"; exit 1; }
+[[ "$N_MAX" =~ ^[0-9]+$ ]] || { echo "Error: --n_max must be a non-negative integer (0: automatic)"; exit 1; }
 case "$RELAX_N_LO" in true|false) ;; *) echo "Error: --relax_n_lo must be true or false"; exit 1 ;; esac
 [ "$RELAX_N_LO" = "true" ] && echo "Warning: --relax_n_lo=true drops the model's variety-count lower bound (diagnostic run)."
 
@@ -58,8 +63,8 @@ industry_command() {
     out="${out}_pso"
     [ -d "baseline_${ind}" ] || { echo "Error: baseline_${ind} not found" >&2; return 1; }
     mkdir -p "$out"
-    echo "Prepared SMM: $ind (n_coef=$N_COEF, n_tau=$N_TAU, n_rho_inf=$N_RHO_INF, relax_n_lo=$RELAX_N_LO). Logs: $out/logs.log" >&2
-    echo "echo \"[\$(date '+%Y-%m-%d %H:%M:%S')] Starting SMM: $ind\" >> '$out/logs.log'; julia $JULIA_SCRIPT $ind $N_COEF $N_TAU $N_RHO_INF $RELAX_N_LO 2>&1 | while IFS= read -r line; do echo \"[\$(date '+%Y-%m-%d %H:%M:%S')] \$line\"; done >> '$out/logs.log'"
+    echo "Prepared SMM: $ind (n_coef=$N_COEF, n_tau=$N_TAU, n_rho_inf=$N_RHO_INF, relax_n_lo=$RELAX_N_LO, n_max=$N_MAX). Logs: $out/logs.log" >&2
+    echo "echo \"[\$(date '+%Y-%m-%d %H:%M:%S')] Starting SMM: $ind\" >> '$out/logs.log'; N_MAX=$N_MAX julia $JULIA_SCRIPT $ind $N_COEF $N_TAU $N_RHO_INF $RELAX_N_LO 2>&1 | while IFS= read -r line; do echo \"[\$(date '+%Y-%m-%d %H:%M:%S')] \$line\"; done >> '$out/logs.log'"
 }
 
 # "both" runs auto, then aero once auto has finished (whatever its outcome), in ONE
