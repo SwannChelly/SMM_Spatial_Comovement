@@ -1490,7 +1490,8 @@ def world_data_band(data, i, quantiles=(0.05, 0.95)):
 
 def _moment_tex(label):
     if label.startswith("beta_d["):
-        return rf"$\beta_d$ {label[7:-1]}"
+        # the category goes in math mode: under usetex a text-mode ">" prints as "¿"
+        return rf"$\beta_d$ ${label[7:-1].replace('ln d', r'\ln d')}$"
     if label == "beta_kappa":
         return r"$\beta_\kappa$"
     if label.startswith("G0["):
