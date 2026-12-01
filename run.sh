@@ -8,7 +8,7 @@
 #   ./run.sh aero --n_coef=4 --n_tau=1        # power law τ = d^α instead of one α per segment
 #   ./run.sh aero --relax_n_lo=true          # diagnostic: N_LO forced to 1
 #   ./run.sh aero --import_access=true       # buyers' access to imports ψ_r on the customs shares (→ ..._psi_pso/)
-#   ./run.sh aero --n_max=3000               # N_s ≤ min(N^obs_s/q_s, 3000), 3000 draws
+#   ./run.sh aero --n_max=3000               # N_s ≤ 3000 (data bound N^obs_s/q_s dropped), 3000 draws
 #   ./run.sh both                            # auto, then aero once auto has finished
 #
 # The previous, multi-specification code is in old_version/.
@@ -26,7 +26,7 @@ if [ -z "$1" ]; then
     echo "                ceil(N_supplier_s / R_downstream); outputs → ..._nlo1_pso/ (default false)"
     echo "  --import_access: false = ψ ≡ 1 (common foreign competitor), customs shares untargeted (default);"
     echo "                true = buyers' access to imports ψ_r profiled on the customs shares; outputs → ..._psi_pso/"
-    echo "  --n_max     : cap on the variety count and draw count N_rho: N_s ≤ min(N^obs_s/q_s, n_max)"
+    echo "  --n_max     : upper bound on N_s replacing the data bound N^obs_s/q_s, and draw count N_rho"
     echo "                (default 0: automatic, N^obs_s/(1 − f̂_s) clamped at 2000)"
     exit 1
 fi

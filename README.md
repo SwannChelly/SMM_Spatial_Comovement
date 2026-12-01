@@ -149,8 +149,9 @@ and the labour share are all shares of TOTAL purchases, imports included, as in 
 Imported varieties enter the price indices but create no French linkage. The upper bound
 of the N_s bisection becomes `N^obs_s / q_s` (q_s = share of varieties France wins for at
 least one buyer), and the draw count is sized by `N^obs_s / (1 − f̂_s)` (capped at 2000).
-`--n_max=N` (ENV `N_MAX`) replaces that cap: the bisection searches up to
-`min(N^obs_s / q_s, N)` and the model is simulated on N draws. A sector with
+`--n_max=N` (ENV `N_MAX`) replaces the data bound itself: the bisection searches up to
+N in every sector (N_s q_s may then exceed N^obs_s, i.e. an observed supplier stands for
+several varieties) and the model is simulated on N draws. A sector with
 `domestic_share = 1` has no foreign competitor.
 
 **The rest of the world in Ḡ_s(0).** In an importing sector the rest of the world is region

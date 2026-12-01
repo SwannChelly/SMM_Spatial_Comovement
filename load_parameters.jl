@@ -182,8 +182,8 @@ println(" foreign share f̂_s = 1 − domestic_share: ", round.(foreign_share_lo
 # varieties, so the bound on N_s is N^obs_s / q_s (`concentrate_N_s`, q_s from the draws).
 # N_LO is the bound without imports; with them the bisection uses N^obs_s / (R_d q_s) ≥ N_LO
 # (`n_lo_bound`). N_HI_CAP caps the bound and sizes the draws (N_rho, the continuum):
-#  • N_MAX (ENV) > 0, the user's choice: N_HI_CAP = N_MAX in every sector and N_rho = N_MAX,
-#    so the bisection searches up to min(N^obs_s / q_s, N_MAX);
+#  • N_MAX (ENV) > 0, the user's choice: the data bound N^obs_s / q_s is DROPPED, the
+#    bisection searches up to N_MAX in every sector (`n_hi_bound`), and N_rho = N_MAX;
 #  • N_MAX unset (or 0): N^obs_s / (1 − f̂_s), which bounds N^obs_s / q_s at the profile
 #    (q_s ≥ max_r (1 − f_rs) ≥ 1 − f̂_s), the draw count clamped at N_RHO_AUTO_MAX = 2000.
 N_MAX_local = parse(Int, get(ENV, "N_MAX", "0"))
@@ -192,9 +192,9 @@ if N_MAX_local > 0
     N_HI_CAP_local = fill(N_MAX_local, S_)
     N_rho_local = max(100, N_MAX_local)
     _binding = findall(>(N_MAX_local), N_HI_local)
-    isempty(_binding) || @warn "N_MAX = $N_MAX_local is below N^obs_s in sectors $_binding: " *
-                               "their upper bound is the draw count N_rho = $N_rho_local"
-    println(" N_MAX = $N_MAX_local: N_s ≤ min(N^obs_s / q_s, N_MAX), N_rho = $N_rho_local draws")
+    isempty(_binding) || @warn "N_MAX = $N_MAX_local is below N^obs_s in sectors $_binding"
+    println(" N_MAX = $N_MAX_local: N_s ≤ N_MAX in every sector (the data bound N^obs_s/q_s is not imposed), " *
+            "N_rho = $N_rho_local draws")
 else
     N_RHO_AUTO_MAX = 2000
     N_HI_CAP_local = [ceil(Int, N_HI_local[s] / (1 - foreign_share_local[s]) - 1e-9) for s in 1:S_]
@@ -209,6 +209,7 @@ else
     println(" N_s upper bound with imports, N^obs/(1 − f̂_s): $N_HI_CAP_local")
 end
 @everywhere const N_HI_CAP = $N_HI_CAP_local
+@everywhere const N_MAX    = $N_MAX_local       # > 0: upper bound on N_s replacing N^obs_s / q_s
 
 # Draws per (sector, cell). Must cover the largest candidate variety count.
 @everywhere const N_rho           = $(N_rho_local)

@@ -411,8 +411,11 @@ end
 
 `N^obs_s / q_s` (the varieties won by France are at most the observed suppliers),
 capped by `N_HI_CAP[s]` and the draw count `m`; `N_HI[s]` when `q === nothing` or q_s = 1.
+With `N_MAX > 0` the data bound is dropped: the bound is `N_MAX` (capped by `m`) in every
+sector, so N_s q_s may exceed N^obs_s (a supplier then stands for several varieties).
 """
 function n_hi_bound(s::Int, m::Integer, q)
+    N_MAX > 0 && return min(N_MAX, m)
     (q === nothing || q[s] >= 1) && return min(N_HI[s], m)
     upper = q[s] > 0 ? ceil(Int, N_HI[s] / q[s] - 1e-9) : N_HI_CAP[s]
     return max(min(upper, N_HI_CAP[s], m), min(N_HI[s], m))
