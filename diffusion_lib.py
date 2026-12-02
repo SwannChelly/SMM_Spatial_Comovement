@@ -1032,6 +1032,46 @@ def plot_amplification_channels(data, channels=None, figsize=None, save_to=None)
     return ax
 
 
+def plot_amplification_logs(data, channels=None, figsize=None, save_to=None):
+    """
+    Each zone's log(D_r - 1) and its two terms, log s^I_r and log(1 - F_r), as three bars
+    one below the other (log(D_r - 1) = log s^I_r + log(1 - F_r), means over the
+    simulated economies). Zones sorted by log(D_r - 1), highest at the top.
+    """
+    if channels is None:
+        channels = amplification_channels(data)
+    order = channels.sort_values("log_D_minus_1")
+    series = (("log_D_minus_1", r"$\log(D_r - 1)$", "black"),
+              ("log_s_I", r"$\log s^I_r$ (cost share)", sim_color),
+              ("log_1_minus_F", r"$\log(1 - F_r)$ (leakage)", toulouse_color))
+    bar_height = 0.26
+    fig, ax = plt.subplots(figsize=figsize or (8, max(3.0, 0.55 * len(order))))
+    y = np.arange(len(order))
+    for k, (column, label, color) in enumerate(series):
+        ax.barh(y + (1 - k) * bar_height, order[column], height=bar_height, color=color, label=label)
+    for row in y[::2]:
+        ax.axhspan(row - 0.5, row + 0.5, color="grey", alpha=0.07, lw=0)
+    ax.axvline(0.0, color="grey", lw=0.8)
+    ax.set_ylim(-0.5, len(order) - 0.5)
+    ax.set_yticks(y)
+    ax.set_yticklabels(order["region"].astype(str))
+    set_name_axis_fontsize(ax, len(order))
+    ax.set_xlabel("Log, mean over the simulated economies")
+    ax.grid(alpha=0.2, axis="x")
+    ax.set_title(f"{data['industry']}, " rf"$\hat\mu_{data['mu']}$", fontsize=fs(11))
+    _despine(ax)
+    fig.tight_layout()
+    fig.canvas.draw()
+    axis_box = ax.xaxis.get_tightbbox(fig.canvas.get_renderer())
+    axis_bottom = ax.transAxes.inverted().transform((0.0, axis_box.y0))[1]
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, axis_bottom - 0.01), ncol=3,
+              frameon=False, fontsize=fs(9), handletextpad=0.3, columnspacing=1.0)
+    if save_to:
+        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
+        fig.savefig(save_to, bbox_inches="tight")
+    return ax
+
+
 def _ring_colors(n):
     """
     Colours for nested radii: the headline radius in the section's own colour, every
