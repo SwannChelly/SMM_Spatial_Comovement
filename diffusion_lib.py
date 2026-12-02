@@ -894,6 +894,144 @@ def plot_import_share_distribution(data, table=None, draws=None, figsize=None, s
     return ax
 
 
+# ----------------------------------------------------------------------------
+# The domestic amplification split into its two channels
+# ----------------------------------------------------------------------------
+#
+#     log(D_r - 1) = log s^I_r + log(1 - F_r)
+#
+# holds economy by economy, so it holds for the mean over the simulated economies too.
+# Across zones, the deviation of log(D_r - 1) from its cross-zone mean is the sum of the
+# deviation of the COST-SHARE channel (log s^I_r: with lambda < 1, cheaper inputs lower
+# their share of cost) and of the LEAKAGE channel (log(1 - F_r): cheaper French inputs
+# lower the import share). The variance of log(D_r - 1) splits exactly into
+# Cov(y, log s^I)/Var(y) + Cov(y, log(1 - F))/Var(y) = 1; a negative correlation between
+# the two channels is the offset that compresses the dispersion of D_r.
+#
+# Both channels move with the buyer's access to French cells, summarised by
+# log_access_r = sum_s sigma_rs log Phi^dom_rs (sigma_rs the sector mix of the bill):
+# with Phi^F_s common to every buyer it is the only regional variable of the model.
+
+def amplification_channels(data, weights=None, table=None, draws=None):
+    """
+    The domestic amplification D_r split into its cost-share and leakage channels.
+
+    `data` is one regime's entry of `utils.reporting_data`. `weights` (one per buyer, in
+    the value block's buyer order) weight the cross-zone means and moments; None is
+    unweighted. Returns one row per buyer (index `ze2010_downstream`):
+
+      log_D_minus_1, log_s_I, log_1_minus_F   means over the economies (exact sum);
+      dev_total, dev_cost_share, dev_leakage   deviations from the cross-zone mean
+                                               (dev_total = dev_cost_share + dev_leakage);
+      pts_cost_share, pts_leakage              the same in points of D_r, scaled by the
+                                               mean of D_r - 1 (first order);
+      log_access                               sum_s sigma_rs log Phi^dom_rs, demeaned.
+
+    `attrs` carries the variance shares of the two channels (sum to one), their sds and
+    correlation, the sd that log(D_r - 1) would have without the offset
+    (sqrt(var_cost + var_leak)), and the cross-zone slopes of each channel on log_access.
+    """
+    if table is None or draws is None:
+        table, draws = import_share_distribution(data)
+    # log(D_r - 1) is taken as the sum of the two channels: D_r - 1 = s^I - M_r cancels
+    # when F_r is near one, so the direct log is the LESS precise of the two (equal up to
+    # rounding, see the gate in test_modules.py)
+    # An economy in which a buyer imports its whole bill (F_r = 1, D_r = 1: possible with
+    # very few varieties) has no log; it is dropped for all three columns and counted.
+    usable = (draws["F_r"] < 1.0 - 1e-12) & (draws["s_I"] > 0)
+    draws = draws[usable].assign(log_s_I=lambda d: np.log(d["s_I"]),
+                                 log_1_minus_F=lambda d: np.log1p(-d["F_r"]))
+    draws["log_D_minus_1"] = draws["log_s_I"] + draws["log_1_minus_F"]
+    channels = (draws.groupby("ze2010_downstream", sort=False)[["log_D_minus_1", "log_s_I", "log_1_minus_F"]]
+                .mean().reindex(table.index))
+    buyers = table.index.to_numpy()
+
+    # the buyer's access to French cells, in the sector mix of its bill
+    economy, geometry = data["economy"], sourcing_geometry(data)
+    sigma_rs = economy.value["theta_total_rs"].mean(axis=0)                       # (S, buyer)
+    log_phi_dom = np.zeros_like(sigma_rs)
+    for s, sector in geometry["by_sector"].items():
+        log_phi_dom[int(s)] = np.log(np.maximum(sector["phi_dom"], 1e-300))
+    log_access = (sigma_rs * log_phi_dom).sum(axis=0) / sigma_rs.sum(axis=0)
+
+    w = np.ones(buyers.size) if weights is None else np.asarray(weights, float)
+    w = w / w.sum()
+    mean = lambda x: float(w @ x)
+    cov = lambda x, y: float(w @ ((x - mean(x)) * (y - mean(y))))
+
+    y, cost, leak = (channels[c].to_numpy() for c in ("log_D_minus_1", "log_s_I", "log_1_minus_F"))
+    access = log_access - mean(log_access)
+    level = mean(table["D_r"].to_numpy() - 1.0)
+    out = pd.DataFrame({"region": table["region"], "D_r": table["D_r"], "s_I": table["s_I"],
+                        "F_r": table["F_mean"]}, index=table.index)
+    out = out.join(channels)
+    out["dev_total"], out["dev_cost_share"], out["dev_leakage"] = y - mean(y), cost - mean(cost), leak - mean(leak)
+    out["pts_cost_share"], out["pts_leakage"] = level * out["dev_cost_share"], level * out["dev_leakage"]
+    out["log_access"] = access
+
+    var_y = cov(y, y)
+    var_access = cov(access, access)
+    out.attrs.update({
+        "share_cost_share": cov(y, cost) / var_y if var_y > 0 else np.nan,
+        "share_leakage": cov(y, leak) / var_y if var_y > 0 else np.nan,
+        "sd_total": np.sqrt(var_y), "sd_cost_share": np.sqrt(cov(cost, cost)),
+        "sd_leakage": np.sqrt(cov(leak, leak)),
+        "corr_channels": cov(cost, leak) / np.sqrt(cov(cost, cost) * cov(leak, leak)),
+        "sd_without_offset": np.sqrt(cov(cost, cost) + cov(leak, leak)),
+        "slope_cost_share_on_access": cov(cost, access) / var_access if var_access > 0 else np.nan,
+        "slope_leakage_on_access": cov(leak, access) / var_access if var_access > 0 else np.nan,
+        "weighted": weights is not None, "dropped_economies": int((~usable).sum())})
+    return out
+
+
+def amplification_channels_report(channels, industry=""):
+    """Prints the variance split of log(D_r - 1) and the offset between the two channels."""
+    a = channels.attrs
+    print(f"[{industry}] log(D_r - 1) across zones: sd {a['sd_total']:.4f} "
+          f"(cost share {a['sd_cost_share']:.4f}, leakage {a['sd_leakage']:.4f}, "
+          f"corr {a['corr_channels']:+.2f}; without the offset the sd would be {a['sd_without_offset']:.4f})")
+    print(f"    variance shares: cost share {a['share_cost_share']:+.2f}, leakage {a['share_leakage']:+.2f} (sum to one)")
+    print(f"    slopes on log access to French cells: cost share {a['slope_cost_share_on_access']:+.3f}, "
+          f"leakage {a['slope_leakage_on_access']:+.3f}")
+
+
+def plot_amplification_channels(data, channels=None, figsize=None, save_to=None):
+    """
+    Each zone's deviation of D_r from the cross-zone mean, in points of D_r, split into the
+    cost-share channel and the leakage channel (bars) with their sum (dot). Sorted by the sum.
+    """
+    if channels is None:
+        channels = amplification_channels(data)
+    order = channels.sort_values("dev_total")
+    total = order["pts_cost_share"] + order["pts_leakage"]
+    fig, ax = plt.subplots(figsize=figsize or (8, max(3.0, 0.30 * len(order))))
+    y = np.arange(len(order))
+    ax.barh(y - 0.18, order["pts_cost_share"], height=0.36, color=sim_color,
+            label=r"Cost share $s^I_r$")
+    ax.barh(y + 0.18, order["pts_leakage"], height=0.36, color=toulouse_color,
+            label=r"Leakage $1 - F_r$")
+    ax.plot(total, y, "o", color="black", ms=4, label="Total")
+    ax.axvline(0.0, color="grey", lw=0.8)
+    ax.set_yticks(y)
+    ax.set_yticklabels(order["region"].astype(str))
+    set_name_axis_fontsize(ax, len(order))
+    ax.set_xlabel(r"Deviation of $D_r$ from the mean across zones")
+    ax.grid(alpha=0.2, axis="x")
+    ax.set_title(f"{data['industry']}, " rf"$\hat\mu_{data['mu']}$"
+                 f"   corr(channels) = {channels.attrs['corr_channels']:+.2f}", fontsize=fs(11))
+    _despine(ax)
+    fig.tight_layout()
+    fig.canvas.draw()
+    axis_box = ax.xaxis.get_tightbbox(fig.canvas.get_renderer())
+    axis_bottom = ax.transAxes.inverted().transform((0.0, axis_box.y0))[1]
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, axis_bottom - 0.01), ncol=3,
+              frameon=False, fontsize=fs(9), handletextpad=0.3, columnspacing=1.0)
+    if save_to:
+        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
+        fig.savefig(save_to, bbox_inches="tight")
+    return ax
+
+
 def _ring_colors(n):
     """
     Colours for nested radii: the headline radius in the section's own colour, every

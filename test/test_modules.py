@@ -292,6 +292,19 @@ print(f"6b ok  F_r: D_r = 1 + s_I(1 - F_r) closes economy by economy, the leak-f
       f"overstates D_r by s_I F_r (mean {import_table['overstatement'].mean():.3f}), and the "
       f"realised F_r matches the closed form within {z_F.max():.2f} se")
 
+# --- 6c. the two channels of D_r --------------------------------------------------
+#   log(D_r - 1) = log s^I_r + log(1 - F_r): the deviations add up zone by zone, the
+#   variance shares sum to one, and the direct log(D_r - 1) agrees with the sum.
+channels = diffusion_lib.amplification_channels({**data6, "economy": econ6}, table=import_table, draws=import_draws)
+assert np.allclose(channels["dev_total"], channels["dev_cost_share"] + channels["dev_leakage"], rtol=0, atol=1e-12)
+assert abs(channels.attrs["share_cost_share"] + channels.attrs["share_leakage"] - 1.0) < 1e-10
+kept = import_draws[import_draws["F_r"] < 1.0 - 1e-12]
+direct = kept.assign(y=np.log(kept["D_r"] - 1.0)).groupby("ze2010_downstream")["y"].mean()
+assert np.allclose(direct.reindex(channels.index), channels["log_D_minus_1"], rtol=0, atol=1e-3)
+print(f"6c ok  D_r's two channels: deviations add up, variance shares cost share "
+      f"{channels.attrs['share_cost_share']:+.2f} / leakage {channels.attrs['share_leakage']:+.2f}, "
+      f"corr {channels.attrs['corr_channels']:+.2f} ({channels.attrs['dropped_economies']} buyer-economies with F_r = 1 dropped)")
+
 # --- 7. the two layers of comparative advantage, removed one at a time ---------------
 #   T_ls = T_a n_ls^kappa. kappa = kappa_hat is the estimate exactly; "area" at kappa = 0
 #   is the full equalisation; each regime holds f_rs at the estimate and moves rho.
