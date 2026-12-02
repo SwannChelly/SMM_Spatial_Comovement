@@ -280,6 +280,18 @@ print(f"6 ok  the foreign competitor: the simulated import frequency matches the
       f"in both counterfactuals, which hold it at the estimate; the domestic "
       f"amplification sits below the total one by the leakage (mean {leak.mean():.3f})")
 
+# --- 6b. the import share of the bill, F_r -------------------------------------------
+#   D_r = 1 + s^I_r (1 - F_r) economy by economy, the leak-free formula overstates D_r by
+#   s^I_r F_r, and the realised F_r averages to the closed form sum_s sigma_rs f_rs.
+import_table, import_draws = diffusion_lib.import_share_distribution({**data6, "economy": econ6})
+assert np.abs(import_draws["D_r"] - (1 + import_draws["s_I"] * (1 - import_draws["F_r"]))).max() < 1e-12
+assert np.allclose(import_table["overstatement"], import_table["D_no_leak"] - import_table["D_r"], rtol=0, atol=1e-12)
+z_F = np.abs(import_table["F_mean"] - import_table["F_closed"]) / (import_table["F_sd"] / np.sqrt(n6))
+assert z_F.max() < 5.0, z_F
+print(f"6b ok  F_r: D_r = 1 + s_I(1 - F_r) closes economy by economy, the leak-free formula "
+      f"overstates D_r by s_I F_r (mean {import_table['overstatement'].mean():.3f}), and the "
+      f"realised F_r matches the closed form within {z_F.max():.2f} se")
+
 # --- 7. the two layers of comparative advantage, removed one at a time ---------------
 #   T_ls = T_a n_ls^kappa. kappa = kappa_hat is the estimate exactly; "area" at kappa = 0
 #   is the full equalisation; each regime holds f_rs at the estimate and moves rho.

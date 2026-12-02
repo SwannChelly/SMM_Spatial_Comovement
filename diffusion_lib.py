@@ -775,6 +775,125 @@ def plot_amplification(data, value_col="share", summary=None, figsize=None,
     return ax
 
 
+# ----------------------------------------------------------------------------
+# The import share of the intermediate bill, F_r
+# ----------------------------------------------------------------------------
+#
+# One euro of extra cost in downstream region r raises its intermediate bill by s^I_r =
+# (1 - chi_L)(P_r/c_r)^(1-lambda) and its purchases from FRENCH cells by s^I_r (1 - F_r),
+# with F_r = sum_s sigma_rs f_rs the import share of the bill (sigma_rs = chi_s
+# (P_sr/P_r)^(1-nu) the sector mix of the TOTAL bill, f_rs = Phi^F_s/Phi_rs). Hence
+#
+#     D_r = 1 + s^I_r (1 - F_r),
+#
+# and the formula without the leakage, 1 + s^I_r (`D_total_r`), overstates the French
+# response by s^I_r F_r. With Phi^F_s common to every buyer, F_r varies across buyers only
+# through the domestic index Phi^dom_rs, i.e. through the buyer's access to French cells.
+#
+# In one simulated economy the realised share is M_r / s^I_r, both read off the value
+# block; across the economies it is a distribution, whose mean is close to (not exactly)
+# the closed form sum_s sigma_rs f_rs: the realised mix sigma_rs and the realised import
+# indicators are drawn together.
+
+def import_share_distribution(data, quantiles=(0.025, 0.10, 0.50, 0.90, 0.975)):
+    """
+    The import share F_r of each downstream zone's intermediate bill, economy by economy.
+
+    `data` is one regime's entry of `utils.reporting_data` (it must carry `"economy"`).
+    Returns `(table, draws)`:
+
+      draws  one row per (replication, buyer): `F_r` = M_r / s^I_r the realised import
+             share, `s_I` the total intermediate share of cost, `D_r` (domestic) and
+             `D_no_leak` = 1 + s^I_r, the formula that counts imports as French sales;
+      table  one row per buyer (index `ze2010_downstream`, the model's 1-based ZE): the
+             closed form `F_closed` = sum_s sigma_rs f_rs (sigma_rs averaged over the
+             economies), the mean, sd and `quantiles` of the realised F_r, the means of
+             s^I_r, D_r and D_no_leak, and `overstatement` = mean of s^I_r F_r, the euros
+             the leak-free formula wrongly attributes to French suppliers.
+    `table.attrs["f_rs"]` is the (sector x buyer) matrix of f_rs behind F_closed.
+    """
+    economy = data.get("economy")
+    if economy is None:
+        raise KeyError("no simulated economy: pass an entry of `utils.reporting_data`.")
+    value = economy.value
+    buyers = np.asarray(economy.meta.get("value_buyers", economy.meta["buyers"])).astype(int)
+    intermediate_share = value["D_total_r"] - 1.0                                  # (rep, buyer) s^I_r
+    imports_r = value["M_rs"].sum(axis=1)                                          # (rep, buyer) M_r
+    F_r = np.divide(imports_r, intermediate_share, out=np.full_like(imports_r, np.nan),
+                    where=intermediate_share > 0)
+
+    # closed form: the expected sector mix of the TOTAL bill times each sector's import share
+    geometry = sourcing_geometry(data)
+    if not np.array_equal(np.asarray(geometry["downstream"]).astype(int), buyers):
+        raise ValueError("the geometry's buyers are not the economy's value-block buyers.")
+    S = data["S"]
+    f_rs = np.zeros((S, buyers.size))
+    for s, sector in geometry["by_sector"].items():
+        f_rs[int(s)] = sector["f"]
+    sigma_rs = value["theta_total_rs"].mean(axis=0)                                # (S, buyer)
+    F_closed = (sigma_rs * f_rs).sum(axis=0)
+
+    n_rep = F_r.shape[0]
+    draws = pd.DataFrame({
+        "replication": np.repeat(np.arange(n_rep), buyers.size),
+        "ze2010_downstream": np.tile(buyers, n_rep),
+        "F_r": F_r.ravel(), "s_I": intermediate_share.ravel(),
+        "D_r": value["D_r"].ravel(), "D_no_leak": value["D_total_r"].ravel()})
+
+    table = pd.DataFrame({"F_closed": F_closed, "F_mean": np.nanmean(F_r, axis=0),
+                          "F_sd": np.nanstd(F_r, axis=0, ddof=1)}, index=pd.Index(buyers, name="ze2010_downstream"))
+    for q in quantiles:
+        table[f"F_q{100 * q:g}"] = np.nanquantile(F_r, q, axis=0)
+    table["s_I"] = intermediate_share.mean(axis=0)
+    table["D_r"] = value["D_r"].mean(axis=0)
+    table["D_no_leak"] = value["D_total_r"].mean(axis=0)
+    table["overstatement"] = (intermediate_share * F_r).mean(axis=0)
+    names = _region_labels(data).set_index("index")["ze2010_name"].reindex(buyers).to_numpy()
+    table.insert(0, "region", names)
+    draws["region"] = np.tile(names, n_rep)
+    table.attrs["f_rs"] = f_rs
+    table.attrs["n_rep"] = n_rep
+    return table, draws
+
+
+def plot_import_share_distribution(data, table=None, draws=None, figsize=None, save_to=None):
+    """
+    F_r by downstream zone: the distribution across the simulated economies (box: 10-90%,
+    whiskers: 2.5-97.5%, dot: median) and the closed form sum_s sigma_rs f_rs (open
+    diamond). Zones are sorted by the closed form.
+    """
+    if table is None or draws is None:
+        table, draws = import_share_distribution(data)
+    order = table.sort_values("F_closed")
+    fig, ax = plt.subplots(figsize=figsize or (8, max(3.0, 0.30 * len(order))))
+    y = np.arange(len(order))
+    ax.hlines(y, order["F_q2.5"], order["F_q97.5"], color=sim_color, lw=1.0)
+    ax.hlines(y, order["F_q10"], order["F_q90"], color=sim_color, lw=6.0, alpha=0.45,
+              label="Simulated economies (p10-p90, p2.5-p97.5)")
+    ax.plot(order["F_q50"], y, "o", color=sim_color, ms=4, label="Median")
+    ax.plot(order["F_closed"], y, "D", mfc="none", mec=toulouse_color, ms=6, mew=1.4,
+            label=r"Closed form $\sum_s \sigma_{rs} f_{rs}$")
+    ax.set_yticks(y)
+    ax.set_yticklabels(order["region"].astype(str))
+    set_name_axis_fontsize(ax, len(order))
+    ax.set_xlabel(r"Import share of the intermediate bill $F_r$")
+    ax.grid(alpha=0.2, axis="x")
+    ax.set_title(f"{data['industry']}, " rf"$\hat\mu_{data['mu']}$"
+                 f"   mean $F_r$ = {table['F_mean'].mean():.3f}", fontsize=fs(11))
+    _despine(ax)
+    fig.tight_layout()
+    # the legend just below the x-axis label, whatever the number of zones
+    fig.canvas.draw()
+    axis_box = ax.xaxis.get_tightbbox(fig.canvas.get_renderer())
+    axis_bottom = ax.transAxes.inverted().transform((0.0, axis_box.y0))[1]
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, axis_bottom - 0.01), ncol=3,
+              frameon=False, fontsize=fs(9), handletextpad=0.3, columnspacing=1.0)
+    if save_to:
+        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
+        fig.savefig(save_to, bbox_inches="tight")
+    return ax
+
+
 def _ring_colors(n):
     """
     Colours for nested radii: the headline radius in the section's own colour, every
