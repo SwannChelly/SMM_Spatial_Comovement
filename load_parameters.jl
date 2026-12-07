@@ -4,11 +4,11 @@
 # aggregates (χ^L, χ^s, A) profiled, (α, κ) searched.
 #
 # Expects in the calling scope: input_folder, output_folder, n_coef, n_tau,
-# n_rho_inference, relax_n_lo, and optionally import_access (Bool, default false: ψ ≡ 1, the
-# common foreign competitor of the paper; true: ψ_r profiled on the customs shares).
-# Everything is broadcast to the workers with `@everywhere const`.
+# n_rho_inference, relax_n_lo. Everything is broadcast to the workers with `@everywhere const`.
 #
-# Parameter vector: [χ^L(1) | χ^s(S) | A(R_downstream) | α(N_TAU) | κ(1) | T(sum(T_MASK)) | ψ(R_downstream)]
+# Parameter vector: [χ^L(1) | χ^s(S) | A(R_downstream) | α(N_TAU) | κ(1) | T(sum(T_MASK))]
+#   the T block holds the areas' T, the global foreign scale Φ^F_s of the sectors without a
+#   foreign geography and the countries' T_ps of the sectors with one (section 5).
 # Moment vector   : [labor | industry(S) | π_r(R_d) | [β_d ; β_κ] | γ_{s,a} | Ḡ_s(0)(S)]
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -177,6 +177,82 @@ foreign_active_local = foreign_share_local .> 1e-12
 @everywhere const FOREIGN_ACTIVE = $foreign_active_local
 println(" foreign share f̂_s = 1 − domestic_share: ", round.(foreign_share_local, digits = 4))
 
+# ── The geography of foreign supply (build_moments, section "Foreign block") ────────
+# A goods sector with group imports (`foreign_geography_sector.npy` = 1) gets one foreign
+# supplier per country p, of Fréchet scale T_ps, whose goods enter France at a zone
+# e(r, s, p) and travel to the buyer r at the cost d^{α*}, d the domestic distance from the
+# entry zone (`entry_distance.npy`, R × S × P): buyer r sees it at scale T_ps K_rps,
+# K_rps = d^{−θα*}, so Φ_rs = Φ^dom_rs + Σ_p T_ps K_rps. Its target is the country's share
+# of the sector's purchases, f̂_s γ*_ps (`gamma_ps.npy`, S × P, Σ_p γ*_ps = 1). The other
+# importing sectors (services, goods without group imports) keep ONE global supplier Φ^F_s,
+# common to every buyer, on f̂_s. Each sector takes one branch, never both. θα* (the PPML
+# elasticity of imports to the domestic distance, `foreign_parameters.csv`) is calibrated:
+# α* = θα*/θ is held fixed in the estimation, the fake worlds and the counterfactuals.
+foreign_parameters_df = CSV.read(joinpath(input_folder, "foreign_parameters.csv"), DataFrame)
+theta_alpha_foreign_local = _require_stat(foreign_parameters_df, "theta_alpha_foreign")
+(isfinite(theta_alpha_foreign_local) && theta_alpha_foreign_local >= 0) ||
+    error("foreign_parameters.csv: θα* = $theta_alpha_foreign_local must be finite and non-negative")
+country_names_local = string.(CSV.read(joinpath(input_folder, "foreign_countries.csv"), DataFrame).PYOD)
+P_ = length(country_names_local)
+gamma_star_local = Float64.(NPZ.npzread(joinpath(input_folder, "gamma_ps.npy")))
+P_ == 0 && (gamma_star_local = zeros(S_, 0))
+ndims(gamma_star_local) == 1 && (gamma_star_local = reshape(gamma_star_local, S_, :))
+size(gamma_star_local) == (S_, P_) ||
+    error("gamma_ps.npy is $(size(gamma_star_local)), expected (S, P) = ($S_, $P_) (sectors as input_share.npy, countries as foreign_countries.csv)")
+geography_file_local = vec(NPZ.npzread(joinpath(input_folder, "foreign_geography_sector.npy"))) .== 1
+length(geography_file_local) == S_ || error("foreign_geography_sector.npy has $(length(geography_file_local)) entries, expected S = $S_")
+entry_distance_local = Float64.(NPZ.npzread(joinpath(input_folder, "entry_distance.npy")))
+P_ == 0 && (entry_distance_local = zeros(R_full, S_, 0))
+size(entry_distance_local) == (R_full, S_, P_) ||
+    error("entry_distance.npy is $(size(entry_distance_local)), expected (R, S, P) = ($R_full, $S_, $P_)")
+for s in findall(geography_file_local .& .!foreign_active_local)
+    @warn "sector $s has a foreign geography but f̂_s = 0 (domestic_share = 1): it has no foreign supplier"
+end
+foreign_geography_local = geography_file_local .& foreign_active_local
+for s in findall(foreign_geography_local)
+    total = sum(gamma_star_local[s, :])
+    abs(total - 1) < 1e-6 || error("gamma_ps.npy: the country shares of sector $s sum to $total, not 1")
+    gamma_star_local[s, :] ./= total
+end
+gamma_star_local[.!foreign_geography_local, :] .= 0.0
+country_active_local = [foreign_geography_local[s] && gamma_star_local[s, p] > 0 for s in 1:S_, p in 1:P_]
+# The kernel is masked: K = 0 where γ*_ps = 0, so a NaN distance never enters a sum.
+entry_distance_down_local = entry_distance_local[downstream_regions_local, :, :]     # R_d × S × P
+for s in 1:S_, p in 1:P_
+    country_active_local[s, p] || continue
+    distances_sp = entry_distance_down_local[:, s, p]
+    all(d -> isfinite(d) && d > 0, distances_sp) ||
+        error("entry_distance.npy: sector $s, country $(country_names_local[p]) has a missing or non-positive " *
+              "distance for a downstream zone although γ*_ps > 0")
+end
+alpha_foreign_local = theta_alpha_foreign_local / theta
+@printf(" foreign geography: θα* = %.4f (α* = %.4f, held fixed); %d countries; spatial sectors %s, global sectors %s\n",
+        theta_alpha_foreign_local, alpha_foreign_local, P_, string(findall(foreign_geography_local)),
+        string(findall(foreign_active_local .& .!foreign_geography_local)))
+@everywhere const N_COUNTRIES         = $P_
+@everywhere const COUNTRY_NAMES       = $country_names_local
+@everywhere const THETA_ALPHA_FOREIGN = $theta_alpha_foreign_local
+@everywhere const ALPHA_FOREIGN       = $alpha_foreign_local
+@everywhere const FOREIGN_GEOGRAPHY   = $foreign_geography_local
+@everywhere const GAMMA_STAR          = $gamma_star_local
+@everywhere const COUNTRY_ACTIVE      = $country_active_local
+# Informative only: entry points at the buyer's own zone (the domestic leg is then the
+# intra-zone distance and the kernel is large; relevant mostly for air freight).
+if any(country_active_local) && size(distances_local, 2) == R_full
+    _pi_hat_buyer = let x = CSV.read(joinpath(input_folder, "X_dr.csv"), DataFrame).X_dr[N_downstream_per_region_local .!= 0]; x ./ sum(x) end
+    for s in findall(foreign_geography_local)
+        on_site_weight = 0.0; n_on_site = 0
+        for (dr, r) in enumerate(downstream_regions_local), p in 1:P_
+            country_active_local[s, p] || continue
+            if abs(entry_distance_down_local[dr, s, p] - distances_local[r, r]) <= 1e-9 * max(1.0, distances_local[r, r])
+                n_on_site += 1; on_site_weight += _pi_hat_buyer[dr] * gamma_star_local[s, p]
+            end
+        end
+        n_on_site > 0 && @printf("   sector %d: %d (buyer, country) entry points on site (entry zone = buyer zone), %.1f%% of f̂_s γ* weighted by π̂_r\n",
+                                 s, n_on_site, 100 * on_site_weight)
+    end
+end
+
 # Variety-count bounds with a foreign competitor. N_HI[s] = N^obs_s bounds the varieties
 # won by FRANCE for at least one buyer, i.e. N_s q_s ≤ N^obs_s with q_s that share of the
 # varieties, so the bound on N_s is N^obs_s / q_s (`concentrate_N_s`, q_s from the draws).
@@ -224,8 +300,10 @@ println(" N_rho (optimisation) = $N_rho ; N_RHO_INFERENCE = $N_RHO_INFERENCE")
 #    areas (control cells included: they inherit T_{s,a} > 0). Drives n_good, GOOD_S/R.
 #  • T COLUMNS — attraction areas: the columns of the T parameter matrix AND of the γ
 #    moment block (T[s,a] column ↔ γ[s,a] row, both s-major). T[s,l] = T_area[s, AA_OF_ZE[l]] n_ls^κ.
-#    The LAST column, FOREIGN_COL = n_AA + 1, is the foreign competitor: T_area[s, F] = Φ^F_s
-#    and γ[s, F] = the import share f_s. T_COL_DIM = n_AA + 1; no ZE maps to F.
+#    Then the foreign suppliers: FOREIGN_COL = n_AA + 1 is the GLOBAL one, T_area[s, F] = Φ^F_s
+#    and γ[s, F] = f̂_s, active in the importing sectors without a foreign geography; the
+#    columns n_AA + 1 + p (`country_col(p)`) are the countries, T_area[s, n_AA+1+p] = T_ps and
+#    γ = f̂_s γ*_ps, active where COUNTRY_ACTIVE. T_COL_DIM = n_AA + 1 + P; no ZE maps to them.
 # ═══════════════════════════════════════════════════════════════════════════
 
 emp_gamma_ls_local = permutedims(NPZ.npzread(joinpath(input_folder, "emp_gamma_ls.npy")))  # (R, S)
@@ -245,20 +323,24 @@ aa_of_ze_local = vec(getindex.(argmax(AA_link_local, dims=2), 2))
     "attraction_area_linkages.npy disagrees with the closest downstream region for " *
     "$(count(aa_of_ze_local .!= closest_downstream_region_local)) ZE")
 n_AA_local = R_down_
-n_Tcol_local = n_AA_local + 1                   # + the foreign column
-foreign_col_local = n_Tcol_local
+n_Tcol_local = n_AA_local + 1 + P_             # + the global foreign column + one per country
+foreign_col_local = n_AA_local + 1
 @everywhere const AA_OF_ZE    = $aa_of_ze_local
 @everywhere const n_AA        = $n_AA_local
 @everywhere const FOREIGN_COL = $foreign_col_local
 
 # 𝒜⁺_s: (sector, area) pairs hosting at least one observed supplier, and the foreign
-# column of every sector that imports.
+# columns of every sector that imports: the global one or its countries.
 aa_active_local = falses(S_, n_Tcol_local)
 for s in 1:S_, l in 1:R_full
     supplier_cells_local[s, l] && (aa_active_local[s, aa_of_ze_local[l]] = true)
 end
 for s in 1:S_
-    aa_active_local[s, foreign_col_local] = foreign_active_local[s] && any(view(aa_active_local, s, 1:n_AA_local))
+    has_area = any(view(aa_active_local, s, 1:n_AA_local))
+    aa_active_local[s, foreign_col_local] = foreign_active_local[s] && !foreign_geography_local[s] && has_area
+    for p in 1:P_
+        aa_active_local[s, foreign_col_local + p] = country_active_local[s, p] && has_area
+    end
 end
 
 cell_mask_local = filter_N_upstream_local .== 1
@@ -300,9 +382,39 @@ end
 @everywhere const W_RS_FLAT           = $W_RS_FLAT_local
 @everywhere const CELLS_OF_SECTOR     = $SECTOR_GOOD_INDICES_local
 SECTOR_T_COLS_local   = [findall(view(aa_active_local, s, :)) for s in 1:S_]          # foreign included
-SECTOR_DOM_COLS_local = [filter(!=(foreign_col_local), c) for c in SECTOR_T_COLS_local] # areas only
+SECTOR_DOM_COLS_local = [filter(<=(n_AA_local), c) for c in SECTOR_T_COLS_local]    # areas only
 @everywhere const SECTOR_T_COLS   = $SECTOR_T_COLS_local
 @everywhere const SECTOR_DOM_COLS = $SECTOR_DOM_COLS_local
+
+# ── The foreign suppliers: one per active foreign T column, s-major ──────────────────
+# Supplier k sells sector FOREIGN_SUPPLIER_SECTOR[k], its scale is T_area[s, FOREIGN_SUPPLIER_COL[k]]
+# (Φ^F_s for the global one, T_ps for country p), it draws one cost per variety (draw column
+# n_good + k) and delivers to buyer r at FOREIGN_DELIVERY_COST[k, r] times its bid: d^{α*}
+# from its entry zone for a country, 1 for the global supplier. FOREIGN_KERNEL = that cost
+# to the power −θ, K_rps = d^{−θα*} (1 for the global supplier).
+_foreign_sector = Int[]; _foreign_col = Int[]; _foreign_country = Int[]
+for s in 1:S_, c in (foreign_col_local):n_Tcol_local
+    aa_active_local[s, c] || continue
+    push!(_foreign_sector, s); push!(_foreign_col, c); push!(_foreign_country, c - foreign_col_local)
+end
+_n_foreign = length(_foreign_sector)
+_foreign_delivery = ones(Float64, _n_foreign, R_down_)
+_foreign_kernel   = ones(Float64, _n_foreign, R_down_)
+for k in 1:_n_foreign
+    p = _foreign_country[k]; p == 0 && continue
+    for dr in 1:R_down_
+        log_distance = log(entry_distance_down_local[dr, _foreign_sector[k], p])
+        _foreign_delivery[k, dr] = exp(alpha_foreign_local * log_distance)
+        _foreign_kernel[k, dr]   = exp(-theta_alpha_foreign_local * log_distance)
+    end
+end
+@everywhere const N_FOREIGN_SUPPLIERS      = $_n_foreign
+@everywhere const FOREIGN_SUPPLIER_SECTOR  = $_foreign_sector
+@everywhere const FOREIGN_SUPPLIER_COL     = $_foreign_col
+@everywhere const FOREIGN_SUPPLIER_COUNTRY = $_foreign_country     # 0: the global supplier
+@everywhere const SECTOR_FOREIGN_SUPPLIERS = $([findall(==(s), _foreign_sector) for s in 1:S_])
+@everywhere const FOREIGN_DELIVERY_COST    = $_foreign_delivery
+@everywhere const FOREIGN_KERNEL           = $_foreign_kernel
 
 # ── The rest of the world as region L_s + 1 of the count moment ─────────────────────
 # Ḡ_s(0) is the share of a sector's regions without a supplier. In a sector that imports
@@ -312,7 +424,7 @@ SECTOR_DOM_COLS_local = [filter(!=(foreign_col_local), c) for c in SECTOR_T_COLS
 # Ĝ_s(0) the French-cell share of G_K.csv (computed on the same L_s cells as the model's).
 # In the model the RoW is empty with probability (1 − q^F_s)^{N_s}, q^F_s the share of
 # varieties it wins for at least one buyer (`gbar_sector(...; k_foreign)`).
-row_in_G_local = [aa_active_local[s, foreign_col_local] for s in 1:S_]
+row_in_G_local = [any(view(aa_active_local, s, foreign_col_local:n_Tcol_local)) for s in 1:S_]
 n_cells_of_sector_local = length.(SECTOR_GOOD_INDICES_local)
 G_target_france_local = copy(G_target_local)
 for s in 1:S_
@@ -334,7 +446,8 @@ for s in 1:S_
     n_sup <= 1 && @warn "sector $s has $n_sup supplier cell(s): no free γ moment / T column."
 end
 println(" simulated cells: $n_good_local ; T columns: $(count(T_mask_local)) " *
-        "(of which $(count(aa_active_local[:, foreign_col_local])) foreign Φ^F_s)")
+        "(of which $(count(aa_active_local[:, foreign_col_local])) global Φ^F_s and " *
+        "$(count(aa_active_local[:, (foreign_col_local + 1):end])) country T_ps)")
 
 # γ target at the area level, summed over every cell of the area (control cells
 # contribute 0 in the data and a positive share in the model — the unbiased match).
@@ -357,9 +470,13 @@ let domestic_total = vec(sum(emp_gamma_T_local[1:n_AA_local, :]; dims = 1))
         (domestic_total[s] > 0 && abs(domestic_total[s] - (1 - foreign_share_local[s])) > 1e-12) &&
             (emp_gamma_T_local[1:n_AA_local, s] .*= (1 - foreign_share_local[s]) / domestic_total[s])
         emp_gamma_T_local[foreign_col_local, s] = aa_active_local[s, foreign_col_local] ? foreign_share_local[s] : 0.0
+        for p in 1:P_
+            emp_gamma_T_local[foreign_col_local + p, s] =
+                aa_active_local[s, foreign_col_local + p] ? foreign_share_local[s] * gamma_star_local[s, p] : 0.0
+        end
     end
 end
-# Area AND foreign shares of total purchases: Σ over the T columns = 1 per sector, the
+# Area AND foreign shares (global or by country) of total purchases: Σ over the T columns = 1 per sector, the
 # Sinkhorn row margin (the model's γ is computed on the same base). EMP_GAMMA_T_TILDE is
 # the same array, kept under its name for the inversion's default target.
 emp_gamma_T_tilde_local = copy(emp_gamma_T_local)
@@ -383,65 +500,6 @@ X_dr_local = X_dr_local[N_downstream_per_region_local .!= 0]
 emp_pi_r_local = X_dr_local ./ sum(X_dr_local)
 @everywhere const emp_pi_r_full = $(emp_pi_r_local)
 @everywhere const emp_pi_r      = $(emp_pi_r_local)
-
-# ── Buyers' access to foreign suppliers ψ_r and the customs import shares ─────────
-# Buyer r sees the foreign competitor at scale ψ_r Φ^F_s (its delivered price is ψ_r^{−1/θ}
-# times the common foreign bid), so f_rs = ψ_r Φ^F_s / Φ_rs. ψ is profiled with T on each
-# buyer's import share. `build_moments.ipynb` (section "Import shares of downstream buyers")
-# writes `import_share_customs_per_region.npy`, in the zone order of N_downstream_per_region.npy
-# and zero outside downstream zones: IS_r^customs, the wage-bill-weighted mean of the zone's
-# groups' customs imports over their raw-material purchases (FARE ACHATMP + VARMP), goods
-# resold as such removed. Only these RAW shares are read: their level is set by the model,
-# at every pass of `profile_ge`, by one common shift b of their log-odds so that the buyers'
-# imports add up to the sectors' imports f̂_s (`buyer_import_targets`). The logit needs every
-# raw share strictly inside (0, 1). The notebook's rescaled targets (`import_share_per_region.npy`)
-# and `import_share_per_group.csv` are not read. ψ = 1 for the buyer with the largest
-# downstream sales share π̂_r (X_dr.csv); ψ and Φ^F enter only as a product.
-# With import_access = false (the DEFAULT), ψ ≡ 1 (the paper's common foreign competitor): only Φ^F_s is
-# calibrated, on f̂_s; the customs file is then optional and only reported, as an untargeted
-# moment, when its shares are strictly inside (0, 1) on the downstream zones.
-import_access_local = @isdefined(import_access) ? Bool(import_access) : false
-customs_path = joinpath(input_folder, "import_share_customs_per_region.npy")
-_is_buyer_zone = N_downstream_per_region_local .> 0
-if isfile(customs_path)
-    customs_full_local = vec(Float64.(NPZ.npzread(customs_path)))
-    length(customs_full_local) == R_full ||
-        error("import_share_customs_per_region.npy has $(length(customs_full_local)) zones, expected R = $R_full")
-    customs_share_local = customs_full_local[_is_buyer_zone]
-    customs_valid = all((customs_full_local .> 0) .== _is_buyer_zone) && all(<(1), customs_share_local)
-elseif import_access_local
-    error("import_share_customs_per_region.npy not found: it is required with import_access = true " *
-          "(run with import_access = false for ψ ≡ 1)")
-else
-    customs_share_local = fill(NaN, count(_is_buyer_zone)); customs_valid = false
-end
-if import_access_local
-    all((customs_full_local .> 0) .== _is_buyer_zone) ||
-        error("the customs import shares must be strictly positive exactly on the downstream zones " *
-              "(N_downstream_per_region > 0): $(count((customs_full_local .> 0) .!= _is_buyer_zone)) zones disagree")
-    all(<(1), customs_share_local) ||
-        error("a raw customs import share is ≥ 1 (zones $(downstream_regions_local[findall(>=(1), customs_share_local)])): " *
-              "its log-odds are not defined")
-    any(foreign_active_local) || error("no sector imports (domestic_share ≡ 1): the customs import shares cannot be matched")
-elseif !customs_valid
-    # Without ψ the customs shares are only reported (untargeted); outside (0, 1) they are dropped.
-    customs_share_local = fill(NaN, count(_is_buyer_zone))
-end
-psi_ref_buyer_local = argmax(emp_pi_r_local)
-@everywhere const CUSTOMS_SHARE         = $customs_share_local
-@everywhere const PSI_REF_BUYER         = $psi_ref_buyer_local
-# true: ψ_r profiled with T on the buyers' customs import shares; false: ψ ≡ 1 (the common
-# foreign competitor of the paper; the customs shares, when read, are an untargeted moment).
-# A Ref so the tests can switch it; set from `import_access`.
-@everywhere const PSI_CALIBRATED = Ref($import_access_local)
-if import_access_local
-    @printf(" import access ψ_r ON: customs import shares of the %d buyers in [%.3f, %.3f]; ψ reference buyer = downstream zone %d (π̂ = %.3f)\n",
-            length(customs_share_local), minimum(customs_share_local), maximum(customs_share_local),
-            downstream_regions_local[psi_ref_buyer_local], emp_pi_r_local[psi_ref_buyer_local])
-else
-    @printf(" import access ψ_r OFF (ψ ≡ 1, Φ^F_s calibrated on f̂_s alone); customs shares %s\n",
-            all(isfinite, customs_share_local) ? "read as an untargeted moment" : "not available (not reported)")
-end
 
 # n_coef names the specification and the files (`beta_d_<n_coef>.npy`): 1 = ln d, 4 = the
 # distance categories against the downstream ZE, i.e. 3 distance coefficients (N_REG).
@@ -633,8 +691,8 @@ The starting value of T: for each sector, the area-level scales that make the
 closed-form domestic sourcing shares match γ̂ at the priors (α₀, κ₀), with wages ≡ 1
 and each buyer's spending proxied by its sales share π̂_r. It is a damped Sinkhorn
 iteration on `T_a ∝ γ̂_a / Σ_{l∈a} n_ls^κ Σ_r τ_lr^{−θ} π̂_r / Φ_r`, normalised to the
-reference area (T[s, ref] = 1). The foreign scale Φ^F_s then follows in closed form
-from the import share.
+reference area (T[s, ref] = 1). The foreign scales then follow in closed form from the
+import share: the global Φ^F_s, or each country's T_ps from f̂_s γ*_ps against the kernel.
 """
 function invert_T_from_gamma(alpha0::Real, kappa0::Real; max_iter::Int=1000,
                              tol::Float64=1e-11, damping::Float64=0.5)
@@ -680,14 +738,19 @@ function invert_T_from_gamma(alpha0::Real, kappa0::Real; max_iter::Int=1000,
             max_log_change < tol && break
         end
         # Foreign start: with Φ̃_rs common across buyers, f = Φ^F/(Φ̃ + Φ^F), so
-        # Φ^F_s = f̂_s/(1 − f̂_s) · Σ_r Ê_r Φ̃_rs at the converged domestic T.
-        if aa_active_local[s, foreign_col_local]
-            Phi = zeros(Float64, R_down_)
-            for l in sector_zones, dr in 1:R_down_
-                Phi[dr] += T[s, aa_of_ze_local[l]] * n_ls_power[s, l] * tau_neg_theta[l, dr]
-            end
-            import_share = foreign_share_local[s]
-            T[s, foreign_col_local] = import_share / (1 - import_share) * sum(spending_hat .* Phi)
+        # Φ^F_s = f̂_s/(1 − f̂_s) · Σ_r Ê_r Φ̃_rs at the converged domestic T; a country gets
+        # the share γ*_ps of it, divided by its mean kernel Σ_r Ê_r K_rps (the Sinkhorn of
+        # the profile then matches the shares exactly).
+        Phi = zeros(Float64, R_down_)
+        for l in sector_zones, dr in 1:R_down_
+            Phi[dr] += T[s, aa_of_ze_local[l]] * n_ls_power[s, l] * tau_neg_theta[l, dr]
+        end
+        import_share = foreign_share_local[s]
+        for k in findall(==(s), _foreign_sector)
+            foreign_scale = import_share / (1 - import_share) * sum(spending_hat .* Phi)
+            p = _foreign_country[k]
+            p > 0 && (foreign_scale *= gamma_star_local[s, p] / sum(spending_hat .* _foreign_kernel[k, :]))
+            T[s, _foreign_col[k]] = foreign_scale
         end
     end
     return T
@@ -768,7 +831,8 @@ end
 
 _sector_names = _sec_keys
 _ze_names     = _ze_keys
-_tcol_names   = vcat(["AA" * _ze_names[downstream_regions_local[a]] for a in 1:n_AA_local], "Foreign")
+_tcol_names   = vcat(["AA" * _ze_names[downstream_regions_local[a]] for a in 1:n_AA_local], "Foreign",
+                     ["F" * c for c in country_names_local])
 
 _moment_labels = String["labor"]
 for s in 2:S_;            push!(_moment_labels, "chi_s[$(_sector_names[s])]"); end
@@ -777,6 +841,7 @@ for b in 1:n_reg;         push!(_moment_labels, b <= N_REG ? "beta_d[$(REG_COEF_
 for s in 1:S_, c in 1:n_Tcol_local
     moment_mask_local[off_gamma + (s - 1) * n_Tcol_local + c] &&
         push!(_moment_labels, c == foreign_col_local ? "f_foreign[$(_sector_names[s])]" :
+                              c > foreign_col_local ? "gamma_F[$(_sector_names[s])-$(country_names_local[c - foreign_col_local])]" :
                               "gamma[$(_sector_names[s])-$(_tcol_names[c])]")
 end
 for s in 1:S_;            push!(_moment_labels, "G0[$(_sector_names[s])]"); end
@@ -790,11 +855,12 @@ for s in 1:S_;            push!(_moment_labels, "G0[$(_sector_names[s])]"); end
 _param_labels = vcat(["chi_L"], ["chi_s[$s]" for s in _sector_names],
                      ["A[$(_ze_names[r])]" for r in downstream_regions_local],
                      [N_TAU == 1 ? "alpha" : "alpha_$b" for b in 1:N_TAU], ["kappa"],
-                     [((p - 1) % n_Tcol_local + 1 == foreign_col_local ?
-                       "PhiF[$(_sector_names[(p - 1) ÷ n_Tcol_local + 1])]" :
-                       "T[$(_sector_names[(p - 1) ÷ n_Tcol_local + 1])-$(_tcol_names[(p - 1) % n_Tcol_local + 1])]")
-                      for p in findall(T_mask_local)],
-                     ["psi[$(_ze_names[r])]" for r in downstream_regions_local])
+                     [begin
+                          sector_name = _sector_names[(p - 1) ÷ n_Tcol_local + 1]; column = (p - 1) % n_Tcol_local + 1
+                          column == foreign_col_local ? "PhiF[$sector_name]" :
+                          column > foreign_col_local ? "TF[$sector_name-$(country_names_local[column - foreign_col_local])]" :
+                          "T[$sector_name-$(_tcol_names[column])]"
+                      end for p in findall(T_mask_local)])
 _T_ref_reduced = [count(T_mask_local[1:((s - 1) * n_Tcol_local + T_REF_REGION_local[s])])
                   for s in 1:S_ if T_REF_REGION_local[s] > 0]
 @everywhere const PARAM_LABELS   = $_param_labels

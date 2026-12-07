@@ -342,12 +342,11 @@ MU_DIRS = {1: ("step1", "step2"), 2: ("step3", "step3")}
 
 def reporting_folder(industry, base="..", profile_T=True, ca_level="aa",
                      granular=True, relax_n_lo=False, optimizer="pso",
-                     kappa=True, import_access=False):
+                     kappa=True):
     """Reproduce main.jl's output_folder naming exactly.
 
     The current Julia code estimates one specification and names its tree
-    `reporting_<ind>_profiled_aa_gran_kappa[_nlo1][_psi]_pso` (`_psi`: run with
-    `--import_access=true`, psi_r profiled on the customs shares; default psi_r = 1). `kappa=False`
+    `reporting_<ind>_profiled_aa_gran_kappa[_nlo1]_pso`. `kappa=False`
     rebuilds the pre-kappa name (`..._gran[_nlo1]_pso`), whose parameter and moment
     layouts this loader no longer reads -- it is kept only so the error is a clear
     layout mismatch rather than a missing folder.
@@ -358,7 +357,6 @@ def reporting_folder(industry, base="..", profile_T=True, ca_level="aa",
     name += "_gran" if granular else ""
     name += "_kappa" if (kappa and granular) else ""
     name += "_nlo1" if (relax_n_lo and granular) else ""
-    name += "_psi" if import_access else ""
     name += f"_{optimizer}"
     return Path(base) / name
 
@@ -386,9 +384,9 @@ def _ze_key(x):
         return t
 
 
-SENS_KINDS = {1: "aggregate", 2: "alpha", 3: "kappa", 4: "T", 5: "N", 6: "psi"}
+SENS_KINDS = {1: "aggregate", 2: "alpha", 3: "kappa", 4: "T", 5: "N"}
 SENS_BLOCK_NAMES = {1: None, 2: "Trade cost", 3: "Density", 4: "Comparative advantage",
-                    5: "Variety count", 6: "Foreign access"}
+                    5: "Variety count"}
 
 
 def _sens_aggregate_block(label):
@@ -576,7 +574,7 @@ def resolve_parts(parts):
 
 def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
                        granular=True, relax_n_lo=False, optimizer="pso", K=-1,
-                       k_max=None, parts=None, kappa=True, import_access=False):
+                       k_max=None, parts=None, kappa=True):
     """
     Load everything the granular / attraction-area reporting needs.
 
@@ -646,13 +644,13 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     input_folder = Path(base) / f"baseline_{industry}"
     folder = reporting_folder(industry, base=base, profile_T=profile_T, ca_level=ca_level,
                               granular=granular, relax_n_lo=relax_n_lo, optimizer=optimizer,
-                              kappa=kappa, import_access=import_access)
+                              kappa=kappa)
     if not folder.exists():
         found = sorted(file_path.name for file_path in Path(base).glob(f"reporting_{industry}_*") if file_path.is_dir())
         hint = ("existing trees for this industry: " + ", ".join(found)) if found else \
                f"no reporting_{industry}_* tree under {Path(base).resolve()}"
         raise FileNotFoundError(f"run folder {folder} not found — {hint}. Set relax_n_lo "
-                                "(_nlo1) / import_access (True: _psi) to the flags the run was "
+                                "(_nlo1) to the flag the run was "
                                 "launched with; a tree without _kappa is pre-kappa and not readable.")
 
     # n_reg_coef.npy holds the block-4 SPECIFICATION, which also names the input files
@@ -687,14 +685,6 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
         X_dr["ze2010"] = _as_ze_string(X_dr["ze2010"])
     emp_pi_r = X_dr["X_dr"].values[N_downstream != 0].astype(float)
     emp_pi_r = emp_pi_r / emp_pi_r.sum()
-    # The buyers' raw customs import shares (the targets of psi_r, up to the logit shift of the
-    # profile) and the data notebook's initial targets, both on the downstream zones.
-    customs_path, initial_target_path = (input_folder / "import_share_customs_per_region.npy",
-                                         input_folder / "import_share_per_region.npy")
-    customs_share = (np.load(customs_path).astype(float).ravel()[N_downstream != 0]
-                     if customs_path.exists() else None)
-    import_share_target_initial = (np.load(initial_target_path).astype(float).ravel()[N_downstream != 0]
-                                   if initial_target_path.exists() else None)
 
     # Block 4 = [beta_d (n_coef) ; beta_kappa (1)]: the CELL-level cloglog of has_sup on
     # the distance regressor(s) and ln n_ls, sector x AA fixed effect -- the same files
@@ -750,20 +740,57 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
         if active_areas.size:
             T_REF_AA[s] = active_areas[np.argmax(emp_gamma_aa[s, active_areas])]
 
-    # ------------------------------------------------- the foreign competitor
-    # One per sector (load_parameters.jl): f_s = 1 - domestic_share[s] is the import share,
-    # the LAST T column (FOREIGN_COL) holds Phi^F_s and the gamma block's foreign row is
-    # f_s. A sector imports when f_s > 0 and it has an active area. The gamma target is a
-    # share of TOTAL purchases: the areas sum to 1 - f_s, rescaled here as Julia does.
+    # ------------------------------------------------- the foreign suppliers
+    # As load_parameters.jl: f_s = 1 - domestic_share[s] is the import share. A sector with
+    # a foreign geography (foreign_geography_sector.npy = 1 and f_s > 0) has one supplier per
+    # country p with gamma*_ps > 0 (T column n_AA + 1 + p, scale T_ps, target f_s gamma*_ps),
+    # seen by buyer r at T_ps K_rps, K_rps = d_{e(r,s,p),r}^(-theta alpha*) (entry_distance.npy);
+    # another importing sector has ONE global supplier Phi^F_s (T column n_AA, target f_s),
+    # common to every buyer. The gamma target is a share of TOTAL purchases: the areas sum
+    # to 1 - f_s, rescaled here as Julia does.
     foreign_share = np.clip(1.0 - domestic_share.astype(float), 0.0, 1.0)
     FOREIGN_ACTIVE = (foreign_share > 1e-12) & AA_ACTIVE.any(axis=1)
     for s in range(S):
         domestic_total = emp_gamma_aa[s].sum()
         if domestic_total > 0 and abs(domestic_total - (1.0 - foreign_share[s])) > 1e-12:
             emp_gamma_aa[s] *= (1.0 - foreign_share[s]) / domestic_total
-    n_Tcol = n_AA + 1                                   # areas + the foreign column
-    T_ACTIVE = np.hstack([AA_ACTIVE, FOREIGN_ACTIVE[:, None]])
-    emp_gamma_T = np.hstack([emp_gamma_aa, np.where(FOREIGN_ACTIVE, foreign_share, 0.0)[:, None]])
+    foreign_parameters = pd.read_csv(input_folder / "foreign_parameters.csv")
+    theta_alpha_foreign = _read_named_value(foreign_parameters, "theta_alpha_foreign")
+    if theta_alpha_foreign is None or not np.isfinite(theta_alpha_foreign) or theta_alpha_foreign < 0:
+        raise ValueError(f"foreign_parameters.csv: theta_alpha_foreign = {theta_alpha_foreign}")
+    country_names = pd.read_csv(input_folder / "foreign_countries.csv", dtype={"PYOD": str})["PYOD"].astype(str).tolist()
+    P = len(country_names)
+    gamma_star = np.load(input_folder / "gamma_ps.npy").astype(float).reshape(S, P)
+    foreign_geography = (np.load(input_folder / "foreign_geography_sector.npy").ravel() == 1) & (foreign_share > 1e-12)
+    entry_distance = np.load(input_folder / "entry_distance.npy").astype(float).reshape(R, S, P)
+    for s in np.flatnonzero(foreign_geography):
+        if abs(gamma_star[s].sum() - 1.0) > 1e-6:
+            raise ValueError(f"gamma_ps.npy: the country shares of sector {s} sum to {gamma_star[s].sum()}, not 1")
+        gamma_star[s] /= gamma_star[s].sum()
+    gamma_star[~foreign_geography] = 0.0
+    has_area = AA_ACTIVE.any(axis=1)
+    global_active = FOREIGN_ACTIVE & ~foreign_geography & has_area
+    country_active = foreign_geography[:, None] & (gamma_star > 0) & has_area[:, None]
+    n_Tcol = n_AA + 1 + P                                # areas + the global column + one per country
+    T_ACTIVE = np.hstack([AA_ACTIVE, global_active[:, None], country_active])
+    emp_gamma_T = np.hstack([emp_gamma_aa, np.where(global_active, foreign_share, 0.0)[:, None],
+                             np.where(country_active, foreign_share[:, None] * gamma_star, 0.0)])
+    # The foreign suppliers, one per active foreign T column, s-major (Julia's
+    # FOREIGN_SUPPLIER_*): sector, T column (0-based), country (-1 for the global one), and the
+    # kernel K (n_F, R_d), d^(-theta alpha*) on the buyers' entry distances (1 for the global one).
+    downstream = N_downstream != 0
+    foreign_suppliers = [(s, c) for s in range(S) for c in range(n_AA, n_Tcol) if T_ACTIVE[s, c]]
+    foreign_supplier_sector = np.array([s for s, _ in foreign_suppliers], dtype=int)
+    foreign_supplier_col = np.array([c for _, c in foreign_suppliers], dtype=int)
+    foreign_supplier_country = foreign_supplier_col - n_AA - 1
+    foreign_kernel = np.ones((len(foreign_suppliers), int(downstream.sum())))
+    for k, (s, c) in enumerate(foreign_suppliers):
+        if c > n_AA:
+            distances = entry_distance[downstream, s, c - n_AA - 1]
+            if not np.all(np.isfinite(distances) & (distances > 0)):
+                raise ValueError(f"entry_distance.npy: sector {s}, country {country_names[c - n_AA - 1]} "
+                                 "has a missing or non-positive distance for a downstream zone")
+            foreign_kernel[k] = np.exp(-theta_alpha_foreign * np.log(distances))
 
     # ------------------------------------------------------------- count moment
     G_target = np.full(S, np.nan)
@@ -841,7 +868,7 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     # L_s simulated cells AND the RoW, which supplies in the data (f_s > 0), so the target
     # is L_s/(L_s + 1) * Ghat_s(0). G_target_france keeps the French-cell share of G_K.csv;
     # the count curve G_curve / G_pmf stays French-only, as G_K.csv.
-    row_in_G = T_ACTIVE[:, -1].astype(bool)
+    row_in_G = T_ACTIVE[:, n_AA:].any(axis=1)
     n_cells_s = CELL_MASK.sum(axis=1)
     G_target_france = G_target.copy()
     G_target = np.where(row_in_G, n_cells_s / (n_cells_s + 1.0) * G_target_france, G_target_france)
@@ -909,7 +936,7 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
                   agg_industry_share.astype(float),
                   emp_pi_r,
                   reg_coef.astype(float),
-                  emp_gamma_T.ravel()]             # C-order on (S, n_AA + 1) == Julia vec((T_COL_DIM, S))
+                  emp_gamma_T.ravel()]             # C-order on (S, n_Tcol) == Julia vec((T_COL_DIM, S))
     if granular:
         blocks_emp.append(G_target)
     block_sizes = [b.size for b in blocks_emp]
@@ -957,10 +984,13 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
       edges = np.cumsum(block_sizes)[:-1]
       emp_blocks = dict(zip(keys, np.split(empirical_moments_full, edges)))
       sim_blocks = dict(zip(keys, np.split(sim_vec, edges)))
-      # The gamma block is (S, n_AA + 1): the areas, then the import share.
+      # The gamma block is (S, n_Tcol): the areas, the global supplier, then the countries.
+      # `foreign_share` is the sector's import share (sum of the foreign columns),
+      # `gamma_foreign` (S, 1 + P) the foreign columns themselves.
       for blocks in (emp_blocks, sim_blocks):
           gamma_block = blocks["gamma_aa"].reshape(S, n_Tcol)
-          blocks["gamma_aa"], blocks["foreign_share"] = gamma_block[:, :n_AA], gamma_block[:, n_AA]
+          blocks["gamma_aa"], blocks["gamma_foreign"] = gamma_block[:, :n_AA], gamma_block[:, n_AA:]
+          blocks["foreign_share"] = gamma_block[:, n_AA:].sum(axis=1)
 
       # All stages, block by block, with the STAGE axis last — the layout
       # analysis.ipynb's `best_simulated_moments_dict[key][..., K]` expects.
@@ -1048,6 +1078,7 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
         if T_REF_AA[s] >= 0:
             gamma_free[s, T_REF_AA[s]] = False
     moment_labels += [(f"f_foreign[{sector_names[s]}]" if a == n_AA else
+                       f"gamma_F[{sector_names[s]}-{country_names[a - n_AA - 1]}]" if a > n_AA else
                        f"gamma[{sector_names[s]}-AA{aa_names[a]}]")
                       for s in range(S) for a in range(n_Tcol) if gamma_free[s, a]]
     moment_block_sizes.append(int(gamma_free.sum()))
@@ -1066,20 +1097,16 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     param_labels += ["kappa"]
     param_block_sizes.append(n_tau + 1)
     param_labels += [(f"PhiF[{sector_names[s]}]" if a == n_AA else
+                      f"TF[{sector_names[s]}-{country_names[a - n_AA - 1]}]" if a > n_AA else
                       f"T[{sector_names[s]}-AA{aa_names[a]}]")
                      for s in range(S) for a in range(n_Tcol) if gamma_free[s, a]]
     param_block_sizes.append(int(gamma_free.sum()))
-    # The buyers' access to foreign suppliers psi_r, the reference buyer (largest sales
-    # share, psi = 1) normalised out, as the Jacobian's psi columns.
-    psi_reference_buyer = int(np.argmax(emp_pi_r))
-    param_labels += [f"psi[{a}]" for i, a in enumerate(aa_names) if i != psi_reference_buyer]
-    param_block_sizes.append(len(aa_names) - 1)
 
     moment_block_names = ["Labor share", "Industry shares", "Downstream sales",
                           "Extensive margin", "Regional sourcing shares"] \
         + (["Zero-supplier share"] if granular else [])
     param_block_names = ["chi_L", "Industry shares", "Productivity",
-                         "Trade cost", "Comparative advantage", "Foreign access"]
+                         "Trade cost", "Comparative advantage"]
 
     # ------------------------------------------------------------- Jacobian ---
     # Rows = the masked moments, columns = the parameters. The full free-parameter
@@ -1174,7 +1201,8 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     # into a test. Absent from a tree written before they were added.
       u_path = folder / step_dir / "post_hoc_u.npy"
       post_hoc_u = _opt(np.load, u_path) if u_path.exists() else None
-      # the foreign competitor's draws, (N_max, S, n_rep): one bid per (variety, sector)
+      # the foreign suppliers' draws, (N_max, n_F, n_rep): one bid per (variety, supplier),
+      # suppliers in `foreign_supplier_sector` order
       uf_path = folder / step_dir / "post_hoc_u_foreign.npy"
       post_hoc_u_foreign = _opt(np.load, uf_path) if uf_path.exists() else None
       gsr_path = folder / step_dir / "post_hoc_good_sr.npy"
@@ -1198,13 +1226,18 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
         "aa_of_ze": aa_of_ze, "AA_ACTIVE": AA_ACTIVE, "CELL_MASK": CELL_MASK,
         "T_REF_AA": T_REF_AA, "domestic_share": domestic_share,
         "foreign_share": foreign_share, "FOREIGN_ACTIVE": FOREIGN_ACTIVE,
-        "T_ACTIVE": T_ACTIVE, "emp_gamma_T": emp_gamma_T,
+        "T_ACTIVE": T_ACTIVE, "emp_gamma_T": emp_gamma_T, "n_Tcol": n_Tcol,
+        # the foreign geography (load_parameters.jl): countries, gamma*_ps, theta alpha*, the
+        # spatial sectors, and the suppliers (sector, T column, country (-1 global), kernel)
+        "country_names": country_names, "gamma_star": gamma_star,
+        "theta_alpha_foreign": float(theta_alpha_foreign), "foreign_geography": foreign_geography,
+        "foreign_supplier_sector": foreign_supplier_sector, "foreign_supplier_col": foreign_supplier_col,
+        "foreign_supplier_country": foreign_supplier_country, "foreign_kernel": foreign_kernel,
         "filter_N_upstream": filter_N_upstream, "filter_N_upstream_df": filter_N_upstream_df,
         "X_dr": X_dr, "emp_gamma_ls": emp_gamma_ls,
         # scalars / targets
         "epsilon": epsilon, "agg_labor_share": agg_labor_share,
         "agg_industry_share": agg_industry_share, "emp_pi_r": emp_pi_r,
-        "customs_share": customs_share, "import_share_target_initial": import_share_target_initial,
         "reg_coef": reg_coef, "reg_coef_labels": reg_coef_labels, "reg_coef_cov": reg_coef_cov,
         "beta_d": beta_d, "beta_kappa": float(beta_kappa[0]), "log_n_ls": log_n_ls,
         "G_target": G_target, "G_target_france": G_target_france, "row_in_G": row_in_G,
@@ -1331,19 +1364,20 @@ def unpack_estimated_T(data):
     `unpack_params` does, plus alpha.
 
     `best_params` is the RAW theta vector, layout
-        [chi_L(1) | chi_s(S) | A(R_d) | alpha(N_TAU) | kappa(1) | T(active (s, col), s-major) | psi(R_d)],
+        [chi_L(1) | chi_s(S) | A(R_d) | alpha(N_TAU) | kappa(1) | T(active (s, col), s-major)],
     where the T block carries EVERY active (sector, column) including each sector's
-    reference area and, for an importing sector, the foreign competitor Phi^F_s (the
-    last column) — `unpack_params` divides the sector by its reference entry, which is
-    what makes T_{ref,s} = 1 the gauge, Phi^F_s included. The length is asserted against the rebuilt
-    layout, so a flag mismatch is an error rather than a silently shifted vector.
+    reference area and, for an importing sector, its foreign scales: the global Phi^F_s
+    (column n_AA) or one T_ps per country (column n_AA + 1 + p) — `unpack_params` divides
+    the sector by its reference entry, which is what makes T_{ref,s} = 1 the gauge, the
+    foreign scales included. The length is asserted against the rebuilt layout, so a flag
+    mismatch is an error rather than a silently shifted vector.
 
-    Returns the AREA-level `T` (S, n_AA), the foreign scale `PhiF` (S, zero where the
-    sector does not import), the buyers' access to it `psi` (R_d, AA order, psi = 1 for
-    the buyer with the largest sales share; buyer r sees the foreign competitor at scale
-    psi_r * PhiF_s, and PhiF absorbs the stored psi_ref as Julia's `unpack_params` does)
-    and the CELL-level `T_cell` (S, R) the model actually competes with,
-    `T_ls = T_{a(l)s} * n_ls^kappa` (`gather_T_to_ze`), zero outside CELL_MASK.
+    Returns the AREA-level `T` (S, n_AA), the global foreign scale `PhiF` (S, zero where
+    the sector has none), the countries' scales `T_country` (S, P), the scale of each
+    foreign supplier `foreign_scale` (n_F, `foreign_supplier_sector` order), the foreign
+    scale each buyer sees `PhiF_sr` (S, R_d) = Phi^F_s or sum_p T_ps K_rps (Julia's
+    `foreign_scale_by_buyer`), and the CELL-level `T_cell` (S, R) the model actually
+    competes with, `T_ls = T_{a(l)s} * n_ls^kappa` (`gather_T_to_ze`), zero outside CELL_MASK.
     """
     best_params = data.get("best_params")
     if best_params is None:
@@ -1353,30 +1387,30 @@ def unpack_estimated_T(data):
     best_params = np.asarray(best_params, dtype=float).ravel()
 
     S, n_AA, n_tau = data["S"], data["n_AA"], data["n_tau"]
-    T_ACTIVE = data["T_ACTIVE"]                       # (S, n_AA + 1): areas + foreign
+    T_ACTIVE = data["T_ACTIVE"]                       # (S, n_Tcol): areas, global, countries
     R_d = len(data["aa_names"])                       # one area per downstream region
     n_T = int(T_ACTIVE.sum())
-    expected = 1 + S + R_d + n_tau + 1 + n_T + R_d
+    expected = 1 + S + R_d + n_tau + 1 + n_T
     if best_params.size != expected:
         raise ValueError(
             f"best_params has {best_params.size} entries but the layout rebuilt here is "
-            f"{expected} = 1 + {S} + {R_d} + {n_tau} + 1 (kappa) + {n_T} (T) + {R_d} (psi) — "
+            f"{expected} = 1 + {S} + {R_d} + {n_tau} + 1 (kappa) + {n_T} (T) — "
             "the run's flags and the ones passed here disagree.")
 
     offset = 1 + S + R_d
     alpha = best_params[offset: offset + n_tau]
     kappa = float(best_params[offset + n_tau])
     T_start = offset + n_tau + 1
-    T_full = np.zeros((S, n_AA + 1))
-    T_full[T_ACTIVE] = best_params[T_start:T_start + n_T]         # C-order on (S, n_AA + 1) == s-major
-    psi_stored = best_params[T_start + n_T:]
-    psi_reference_buyer = int(np.argmax(np.asarray(data["emp_pi_r"], dtype=float).ravel()))
+    T_full = np.zeros(T_ACTIVE.shape)
+    T_full[T_ACTIVE] = best_params[T_start:T_start + n_T]         # C-order on (S, n_Tcol) == s-major
     for s in range(S):
         reference_area = data["T_REF_AA"][s]
         if reference_area >= 0 and T_full[s, reference_area] > 0:
-            T_full[s] = T_full[s] / T_full[s, reference_area]    # the gauge rescales Phi^F_s too
-    T, PhiF = T_full[:, :n_AA], T_full[:, n_AA] * psi_stored[psi_reference_buyer]
-    psi = psi_stored / psi_stored[psi_reference_buyer]            # psi_ref = 1, the products psi_r PhiF_s unchanged
+            T_full[s] = T_full[s] / T_full[s, reference_area]    # the gauge rescales the foreign scales too
+    T, PhiF, T_country = T_full[:, :n_AA], T_full[:, n_AA], T_full[:, n_AA + 1:]
+    supplier_sector, supplier_col, _ = foreign_suppliers(data)
+    foreign_scale = T_full[supplier_sector, supplier_col]
+    PhiF_sr = foreign_scale_by_buyer(data, foreign_scale)
     log_n = data.get("log_n_ls")
     if log_n is None:
         if kappa != 0.0:
@@ -1384,8 +1418,32 @@ def unpack_estimated_T(data):
                                     f"cannot be formed at kappa = {kappa:.4g}.")
         log_n = np.zeros((S, data["R"]))
     T_cell = T[:, data["aa_of_ze"]] * np.exp(kappa * log_n) * data["CELL_MASK"]
-    return {"T": T, "PhiF": PhiF, "psi": psi, "T_cell": T_cell, "alpha": alpha, "kappa": kappa,
+    return {"T": T, "PhiF": PhiF, "T_country": T_country, "foreign_scale": foreign_scale,
+            "PhiF_sr": PhiF_sr, "T_cell": T_cell, "alpha": alpha, "kappa": kappa,
             "log_n": log_n, "theta": model_theta(data)}
+
+
+def foreign_suppliers(data):
+    """The foreign suppliers (sector, T column, kernel (n_F, R_d)), s-major, as the loader
+    stores them; a hand-built `data` without them gets the global suppliers of its foreign
+    T columns (kernel one), i.e. a tree without a foreign geography."""
+    if "foreign_supplier_sector" in data:
+        return data["foreign_supplier_sector"], data["foreign_supplier_col"], data["foreign_kernel"]
+    if "T_ACTIVE" not in data:          # a stub without T columns: no foreign supplier
+        return np.zeros(0, dtype=int), np.zeros(0, dtype=int), np.zeros((0, len(data.get("aa_names", []))))
+    T_ACTIVE, n_AA = np.asarray(data["T_ACTIVE"], dtype=bool), data["n_AA"]
+    sector, column = np.nonzero(T_ACTIVE[:, n_AA:])
+    return sector, column + n_AA, np.ones((sector.size, len(data["aa_names"])))
+
+
+def foreign_scale_by_buyer(data, foreign_scale):
+    """The foreign part of each buyer's index, Phi^F_rs (S, R_d): sum over the sector's
+    foreign suppliers k of scale_k * K_kr (the global Phi^F_s, or sum_p T_ps K_rps), zero
+    where the sector does not import. Julia's `foreign_scale_by_buyer`."""
+    supplier_sector, _, kernel = foreign_suppliers(data)
+    PhiF_sr = np.zeros((data["S"], kernel.shape[1]))
+    np.add.at(PhiF_sr, supplier_sector, np.asarray(foreign_scale, dtype=float)[:, None] * kernel)
+    return PhiF_sr
 
 
 def _downstream_ze_index(data):
@@ -1577,25 +1635,28 @@ def sourcing_geometry(data, alpha=None, equalise_T=False, kappa=None):
 
     `rho[s][:, r]` is the DOMESTIC geography: the probability that cell l wins a variety
     for buyer r GIVEN that a French cell wins it, so every column sums to one. The foreign
-    competitor (Julia's Phi^F_s: one draw per variety, delivered to buyer r at scale
-    psi_r Phi^F_s, psi_r the buyer's access to foreign suppliers) scales every cell's
-    unconditional probability for buyer r by the same `1 - f_rs`;
-    `f[s][r] = psi_r Phi^F_s / (sum_l psi_lr + psi_r Phi^F_s)` is carried beside it (zero
-    for a sector without foreign competitor), and `rho` does not depend on psi.
+    suppliers (Julia's: the global Phi^F_s, or one T_ps per country delivered to buyer r at
+    scale T_ps K_rps, K_rps = d^(-theta alpha*) from the country's entry zone; one draw per
+    variety and supplier) scale every cell's unconditional probability for buyer r by the
+    same `1 - f_rs`; `f[s][r] = Phi^F_rs / (sum_l psi_lr + Phi^F_rs)` is carried beside it
+    (zero for a sector without foreign supplier), and `rho` does not depend on them.
 
     Counterfactuals, all closed form, about the reorganisation of the DOMESTIC network:
       `alpha=0`            distance off (a scalar is broadcast to every segment, so tau == 1);
       `equalise_T=True`    every cell's T to one (both layers; Julia's `:equal_T`);
       `equalise_T="area"`  the AREA layer only, `T_ls = n_ls^kappa`;
       `kappa=k`            the density elasticity set to k (`kappa=0`: `T_ls = T_a`).
-    At the estimate `PhiF_r[s][r] = psi_r Phi^F_s`. In a regime each buyer's import share is
-    held at its estimate by the buyer-specific foreign scale
-    `PhiF_r[s][r] = psi_r Phi^F_s * Phi^dom_rs(regime) / Phi^dom_rs(estimate)`, as
-    Julia's `incidence_stats` does, so no regime depends on the reference area that fixes
-    the units of T.
+    At the estimate `PhiF_r[s][r] = Phi^F_rs` (`unpack_estimated_T`'s `PhiF_sr`). In a regime
+    each buyer's import share is held at its estimate by rescaling every foreign supplier of
+    the buyer by `Phi^dom_rs(regime) / Phi^dom_rs(estimate)`, as Julia's `incidence_stats`
+    does (alpha* is held fixed, and the rescaling makes it immaterial), so no regime depends
+    on the reference area that fixes the units of T.
 
     Per sector: `distance` (km, floored at 1 km), `log_tau`, `elasticity` = theta * d ln
-    tau/d ln d, `log_psi`, `rho`, `phi_dom`, `PhiF`, `PhiF_r`, `f`. At the top level:
+    tau/d ln d, `log_psi`, `rho`, `phi_dom`, `PhiF` (the estimate's Phi^F_rs, R_d),
+    `PhiF_r` (the regime's), `f`, `foreign_suppliers` (the sector's supplier indices k) and
+    `foreign_scale_kr` (n_k, R_d: each supplier's scale as the buyer sees it, summing to
+    `PhiF_r`). At the top level:
     `alpha` (N_TAU vector), `alpha_hat`, `knots`, and `theta_alpha`, the ONE scalar for
     statements written in theta*alpha: exactly theta*alpha under the power law, and under
     binned tau the rho- and purchase-weighted mean of the local elasticity.
@@ -1611,7 +1672,7 @@ def sourcing_geometry(data, alpha=None, equalise_T=False, kappa=None):
     if equalise_T is True and kappa is not None:
         raise ValueError("equalise_T=True already sets every T_ls to one; kappa is moot.")
     regime = bool(equalise_T) or not np.array_equal(alpha_vector, a_hat) or kappa_value != estimate["kappa"]
-    estimate_geometry = sourcing_geometry(data) if regime and (estimate["PhiF"] > 0).any() else None
+    estimate_geometry = sourcing_geometry(data) if regime and (estimate["PhiF_sr"] > 0).any() else None
 
     distances = np.load(data["input_folder"] / "distances.npy")[:data["R"], :data["R"]]
     downstream = _downstream_ze_index(data)
@@ -1640,20 +1701,26 @@ def sourcing_geometry(data, alpha=None, equalise_T=False, kappa=None):
         rho = np.divide(psi, Phi_domestic, out=np.zeros_like(psi), where=Phi_domestic > 0)
         elasticity = theta * tau_elasticity(alpha_vector, log_distance, knots)
         theta_alpha_by_sector.append(float(((rho * elasticity).sum(axis=0)) @ buyer_weights))
-        PhiF_s = float(estimate["PhiF"][s])
-        if estimate_geometry is not None and PhiF_s > 0:
+        PhiF_estimate = estimate["PhiF_sr"][s]                                       # Phi^F_rs at the estimate
+        supplier_sector, _, kernel = foreign_suppliers(data)
+        suppliers = np.flatnonzero(supplier_sector == s)
+        foreign_scale_kr = estimate["foreign_scale"][suppliers, None] * kernel[suppliers]
+        if estimate_geometry is not None and (PhiF_estimate > 0).any():
             estimate_sector = estimate_geometry["by_sector"][s]                     # hold f_rs at the estimate
-            PhiF_r = estimate_sector["PhiF_r"] * Phi_domestic[0] / estimate_sector["phi_dom"]
+            ratio = Phi_domestic[0] / estimate_sector["phi_dom"]
+            PhiF_r = estimate_sector["PhiF_r"] * ratio
+            foreign_scale_kr = estimate_sector["foreign_scale_kr"] * ratio[None, :]
             import_share = estimate_sector["f"]
         else:
-            PhiF_r = PhiF_s * estimate["psi"]                                        # psi_r Phi^F_s
+            PhiF_r = PhiF_estimate
             import_share = PhiF_r / (Phi_domestic[0] + PhiF_r)
         by_sector[s] = {"cells": cells, "areas": aa_of_ze[cells], "T_cell": T_cell,
                   "distance": distance, "log_tau": log_tau_lr, "elasticity": elasticity,
                   "log_psi": np.maximum(log_psi, np.log(1e-300)), "rho": rho,
-                  "phi_dom": Phi_domestic[0], "PhiF": PhiF_s, "PhiF_r": PhiF_r, "f": import_share}
+                  "phi_dom": Phi_domestic[0], "PhiF": PhiF_estimate, "PhiF_r": PhiF_r, "f": import_share,
+                  "foreign_suppliers": suppliers, "foreign_scale_kr": foreign_scale_kr}
     return {"by_sector": by_sector, "alpha": alpha_vector, "theta": theta, "T": estimate["T"],
-            "PhiF": estimate["PhiF"], "psi": estimate["psi"], "alpha_hat": a_hat, "knots": knots,
+            "PhiF": estimate["PhiF_sr"], "alpha_hat": a_hat, "knots": knots,
             "theta_alpha": float(np.mean(theta_alpha_by_sector)) if theta_alpha_by_sector else float(theta * alpha_vector.mean()),
             "downstream": downstream}
 
@@ -1813,12 +1880,12 @@ def extended_parameters(data, n_hat=None, theta=None, verbose=True):
     best_params = np.asarray(best_params, dtype=float).ravel()
     S, n_AA, n_tau = data["S"], data["n_AA"], data["n_tau"]
     R_d = len(data["aa_names"])
-    n_T = int(data["T_ACTIVE"].sum())               # areas + Phi^F of importing sectors
-    expected = 1 + S + R_d + n_tau + 1 + n_T + R_d
+    n_T = int(data["T_ACTIVE"].sum())               # areas + the foreign scales of importing sectors
+    expected = 1 + S + R_d + n_tau + 1 + n_T
     if best_params.size != expected:
         raise ValueError(
             f"best_params has {best_params.size} entries but the layout rebuilt here is "
-            f"{expected} = 1 + {S} + {R_d} + {n_tau} + 1 (kappa) + {n_T} (T) + {R_d} (psi).")
+            f"{expected} = 1 + {S} + {R_d} + {n_tau} + 1 (kappa) + {n_T} (T).")
 
     estimate = unpack_estimated_T(data)                 # T, gauge-fixed, plus alpha and theta
     if theta is None:
@@ -1857,8 +1924,8 @@ def extended_parameters(data, n_hat=None, theta=None, verbose=True):
           "kappa": estimate["kappa"],
           "T": estimate["T"],                            # (S, n_AA), T[s, ref] = 1
           "T_cell": estimate["T_cell"],                  # (S, R), T_a n_ls^kappa
-          "PhiF": estimate["PhiF"],                      # (S,), the foreign competitor, same gauge as T
-          "psi": estimate["psi"],                        # (R_d,), each buyer's access to it, psi_ref = 1
+          "PhiF": estimate["PhiF_sr"],                   # (S, R_d), Phi^F_rs, same gauge as T
+          "foreign_scale": estimate["foreign_scale"],    # (n_F,), Phi^F_s or T_ps per supplier
           "N": n_hat[:S].copy(),
           "theta": float(theta), "theta_source": theta_source,
           "nu_s": np.full(S, float(NU_S_DEFAULT)),
@@ -1916,20 +1983,23 @@ def simulate_economy(data, theta_plus=None, *, alpha=None, equalise_T=False, kap
     replications, and SHARED ACROSS BUYERS within one, because a variety is one physical
     good and that shared draw is the whole source of common granularity.
 
-    THE FOREIGN COMPETITOR. A sector with `Phi^F_s > 0` has one foreign bid per variety,
-    `p^F = Phi^F_s^(-1/theta) (-log(1 - u^F))^(1/theta)`, common to every buyer (no trade
-    cost, no wage), as Julia's `solve_network` draws it. Where it is strictly below the
-    best French cell the variety is IMPORTED for that buyer: it enters the price index
-    `P_sr` and the buyer's spending, but it is not a French linkage, so its `winner` is 0,
-    its `exp_val` and `v` are 0 and it has no row in `economy_frame` (as in the parquet).
-    `u_foreign` is Julia's `(N_max, S)` matrix per replication (`post_hoc_u_foreign.npy`);
-    omitted, the foreign bids come from their OWN stream, so the domestic draws (and a
-    sector without imports) are exactly what they were without the foreign competitor.
+    THE FOREIGN SUPPLIERS. An importing sector has one bid per variety and foreign supplier
+    k (the global Phi^F_s, or one per country p), delivered to buyer r at
+    `p^F_kr = (scale_kr)^(-1/theta) (-log(1 - u^F_k))^(1/theta)`, scale_kr = T_k K_kr
+    (`foreign_scale_kr` of `sourcing_geometry`; K = 1 for the global supplier, d^(-theta alpha*)
+    from the entry zone for a country), as Julia's `solve_network` draws it. The cheapest
+    foreign bid wins the variety for that buyer where strictly below the best French cell:
+    the variety is IMPORTED, it enters the price index `P_sr` and the buyer's spending, but
+    it is not a French linkage, so its `winner` is 0, its `exp_val` and `v` are 0 and it has
+    no row in `economy_frame` (as in the parquet). `u_foreign` is Julia's `(N_max, n_F)`
+    matrix per replication (`post_hoc_u_foreign.npy`, one column per supplier in
+    `foreign_supplier_sector` order); omitted, the foreign bids come from their OWN stream,
+    so the domestic draws (and a sector without imports) are unaffected.
 
-    In a counterfactual (`alpha`, `equalise_T`) the foreign scale is buyer-specific,
-    `Phi^F_s * Phi^dom_rs(regime)/Phi^dom_rs(estimate)` from `sourcing_geometry`, so every
+    In a counterfactual (`alpha`, `equalise_T`) every supplier's scale is rescaled buyer by
+    buyer by `Phi^dom_rs(regime)/Phi^dom_rs(estimate)` (`sourcing_geometry`), so every
     buyer's import share stays at its estimate: the regimes move the DOMESTIC network
-    only. The foreign draw `u^F` of a variety is still one per sector, shared by buyers.
+    only. The foreign draw `u^F_k` of a variety is still one per supplier, shared by buyers.
 
     The value block is DOMESTIC where the distinction matters, since the reporting reads
     the economy's French flows:
@@ -1975,13 +2045,14 @@ def simulate_economy(data, theta_plus=None, *, alpha=None, equalise_T=False, kap
 
     # `Nv` and the geometry are needed to validate a supplied draw matrix, so the draw
     # setup sits after them.
-    PhiF_s = np.asarray(theta_plus.get("PhiF", np.zeros(S)), dtype=float)
-    imports = PhiF_s > 0
-    # the foreign scale per (sector, buyer): psi_r Phi^F_s at the estimate, rescaled in a
-    # counterfactual so every buyer's import share stays at its estimate (`sourcing_geometry`)
-    psi = np.asarray(theta_plus.get("psi", np.ones(R_d)), dtype=float)
-    PhiF_r = {s: np.asarray(blocks[s].get("PhiF_r", PhiF_s[s] * psi), dtype=float)
-              for s in range(S) if imports[s] and s in blocks}
+    # the foreign suppliers of each sector and their scale as each buyer sees it, rescaled
+    # in a counterfactual so every buyer's import share stays at its estimate
+    suppliers_by_sector = {s: np.asarray(blocks[s].get("foreign_suppliers", []), dtype=int) for s in range(S)}
+    foreign_scale_kr = {s: np.asarray(blocks[s].get("foreign_scale_kr", np.zeros((0, R_d))), dtype=float)
+                        for s in range(S)}
+    imports = np.array([suppliers_by_sector[s].size > 0 and (foreign_scale_kr[s] > 0).any() for s in range(S)])
+    PhiF_s = np.array([foreign_scale_kr[s].sum(axis=0) for s in range(S)])          # (S, R_d), Phi^F_rs
+    n_foreign = len(foreign_suppliers(data)[0])
     if u_draws is None:
         if n_rep is None:
             n_rep = globals().get("ECONOMY_REPLICATIONS") or 1000
@@ -2013,10 +2084,10 @@ def simulate_economy(data, theta_plus=None, *, alpha=None, equalise_T=False, kap
                                  "(post_hoc_u_foreign.npy), or Julia's economy cannot be rebuilt.")
             u_foreign_list = [np.asarray(x, dtype=float) for x in
                        (u_foreign if isinstance(u_foreign, (list, tuple)) else [u_foreign])]
-            if len(u_foreign_list) < n_rep or any(draw_matrix.ndim != 2 or draw_matrix.shape[1] != S or draw_matrix.shape[0] < N_max
+            if len(u_foreign_list) < n_rep or any(draw_matrix.ndim != 2 or draw_matrix.shape[1] != n_foreign or draw_matrix.shape[0] < N_max
                                            for draw_matrix in u_foreign_list[:n_rep]):
                 raise ValueError(f"foreign draws must be {n_rep} matrices of shape "
-                                 f"(>={N_max}, {S}), as post_hoc_u_foreign.npy stacks them.")
+                                 f"(>={N_max}, {n_foreign}), as post_hoc_u_foreign.npy stacks them.")
 
     mu_inv = theta_plus["epsilon"] / (theta_plus["epsilon"] - 1.0)           # mu = eps/(eps-1)
     economy, val_rows = Economy(), []
@@ -2053,10 +2124,15 @@ def simulate_economy(data, theta_plus=None, *, alpha=None, equalise_T=False, kap
                                            cheapest_cell[:, :, None], axis=2)[:, :, 0])
             winner = cells[cheapest_cell] + 1                                        # 1-based zone
             if imports[s]:
-                # the foreign bid, common to every buyer, wins where strictly cheaper
-                u_foreign_sector = (rng_foreign.random(N) if u_list is None else u_foreign_list[b][:N, s])
-                foreign_price = np.exp((np.log(-np.log1p(-u_foreign_sector))[:, None]
-                             - np.log(PhiF_r[s])[None, :]) / theta)   # (var, buyer)
+                # the cheapest delivered foreign bid wins where strictly cheaper than France
+                suppliers = suppliers_by_sector[s]
+                u_foreign_sector = (rng_foreign.random((N, suppliers.size)) if u_list is None
+                                    else u_foreign_list[b][:N, suppliers])                    # (var, supplier)
+                # a zero scale (a regime that empties a buyer's domestic pool) never bids
+                log_scale = np.full(foreign_scale_kr[s].shape, -np.inf)
+                np.log(foreign_scale_kr[s], out=log_scale, where=foreign_scale_kr[s] > 0)
+                foreign_price = np.exp((np.log(-np.log1p(-u_foreign_sector))[:, :, None]
+                                        - log_scale[None, :, :]) / theta).min(axis=1)        # (var, buyer)
                 imported = foreign_price < price                                          # (var, buyer)
                 price = np.where(imported, foreign_price, price)
                 winner = np.where(imported, 0, winner)

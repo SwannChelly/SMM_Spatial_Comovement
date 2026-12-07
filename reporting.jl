@@ -123,14 +123,8 @@ function generate_report(folder::String, params::Vector{Float64}; variable::Stri
         for s in 1:S
             @printf(io, "%-10s Empirical: %8.3f | Simulated: %8.3f\n", SECTOR_NAMES[s], agg_industry_share[s], simulated[2][s])
         end
-        println(io, "\n>> Import share f_s (foreign row of the γ block; Φ^F_s profiled with T):")
-        for s in 1:S
-            @printf(io, "%-10s Empirical: %8.3f | Simulated: %8.3f | Φ^F_s %10.4g\n", SECTOR_NAMES[s],
-                    FOREIGN_SHARE[s], simulated[5][FOREIGN_COL, s], foreign_phi(unpack_T_area(params))[s])
-        end
-        println(io, PSI_CALIBRATED[] ?
-                "\n>> Buyers' import shares (ψ_r profiled with T on the logit-shifted customs shares; not in the criterion):" :
-                "\n>> Buyers' import shares (ψ ≡ 1: predicted by the domestic supplier pool; customs shares untargeted):")
+        print(io, foreign_supplier_table(params, simulated[5]))
+        println(io, "\n>> Buyers' import shares (predicted by the foreign geography and the domestic supplier pool; not targeted):")
         print(io, buyer_import_table(params; simulated_share = granular === nothing ? nothing : granular.buyer_import_share))
         println(io, "\n>> Block 4 — cell-level cloglog:")
         for (i, lab) in enumerate(REG_COEF_LABELS)
@@ -234,7 +228,8 @@ function report_granular(theta::Vector{Float64}, folder::String; industry::Strin
                                   FOREIGN_SHARE[s]))
         end
         push!(lines, "  N_LO = N^obs_s / (R_d q_FR), N_HI = N^obs_s / q_FR (q_FR: varieties won by France for ≥ 1 buyer); f: import share")
-        push!(lines, "  Buyers' import shares and access to foreign suppliers ψ_r:")
+        push!(lines, rstrip(foreign_supplier_table(theta, granular.gamma_area)))
+        push!(lines, "  Buyers' import shares (not targeted):")
         push!(lines, rstrip(buyer_import_table(theta; simulated_share = granular.buyer_import_share)))
         push!(lines, "  Block 4 (R = $R_CELL_REG networks, $(granular.reg_fail) failed fits)")
         push!(lines, @sprintf("  %-10s %10s %12s %10s %12s", "coef", "data", "E[β̂(y)]", "sd_j", "β̂(E[y])"))
@@ -257,11 +252,10 @@ function report_granular(theta::Vector{Float64}, folder::String; industry::Strin
                  "reg_coef_model" => Float64.(granular.reg_coef), "reg_coef_sd_reps" => Float64.(granular.reg_sd),
                  "reg_coef_expected" => Float64.(granular.beta_expected),
                  "reg_fail" => [Float64(granular.reg_fail)], "EK" => Float64.(granular.EK),
-                 "customs_share" => collect(CUSTOMS_SHARE),
-                 "import_share_target" => import_fit.target, "import_share_fit" => import_fit.model,
-                 "import_share_total_fit" => import_fit.total_share, "import_share_floor" => import_fit.floor,
+                 "import_share_fit" => import_fit.model,
+                 "import_share_total_fit" => import_fit.total_share,
                  "import_share_fit_simulated" => Float64.(granular.buyer_import_share),
-                 "import_logit_shift" => [import_fit.logit_shift], "psi" => import_fit.psi,
+                 "foreign_scale_by_buyer" => import_fit.foreign_scale,
                  "amplification_r" => import_fit.amplification))
         return granular
     catch e
@@ -271,40 +265,53 @@ function report_granular(theta::Vector{Float64}, folder::String; industry::Strin
 end
 
 """
+    foreign_supplier_table(params, gamma_simulated) -> String
+
+The foreign suppliers sector by sector: the import share f_s (data f̂_s against the
+simulated sum of the foreign columns of `gamma_simulated`, T_COL_DIM × S), then each
+supplier's share, the target (f̂_s for the global Φ^F_s, f̂_s γ*_ps for a country) against the
+simulated share, and its profiled scale (Φ^F_s or T_ps, in the units of the sector's
+reference area).
+"""
+function foreign_supplier_table(params::AbstractVector, gamma_simulated::AbstractMatrix)
+    T_area = unpack_T_area(params)
+    simulated_import_share = sector_import_share(gamma_simulated)
+    io = IOBuffer()
+    @printf(io, "\n>> Import share f_s and the foreign suppliers (profiled with T; α* = %.4f held fixed):\n", ALPHA_FOREIGN)
+    for s in 1:S
+        FOREIGN_ACTIVE[s] || continue
+        @printf(io, "%-10s f_s     Empirical: %8.3f | Simulated: %8.3f  (%s)\n", SECTOR_NAMES[s],
+                FOREIGN_SHARE[s], simulated_import_share[s], FOREIGN_GEOGRAPHY[s] ? "by country" : "global Φ^F_s")
+        for k in SECTOR_FOREIGN_SUPPLIERS[s]
+            column = FOREIGN_SUPPLIER_COL[k]
+            name = FOREIGN_SUPPLIER_COUNTRY[k] == 0 ? "Φ^F" : "T " * COUNTRY_NAMES[FOREIGN_SUPPLIER_COUNTRY[k]]
+            @printf(io, "  %-16s target: %8.4f | Simulated: %8.4f | scale %10.4g\n", name,
+                    EMP_GAMMA_T[column, s], gamma_simulated[column, s], T_area[s, column])
+        end
+    end
+    return String(take!(io))
+end
+
+"""
     buyer_import_table(params; simulated_share = nothing) -> String
 
-One row per buyer ZE: the raw customs import share IS_customs, the target
-Λ(logit IS_customs + b) at the model's weights (with ψ ≡ 1, `import_access = false`, what the
-customs shares would imply, untargeted, with their log-odds correlation and slope against the model), the model's import share g_r within the
-purchases from importing sectors in closed form (and on the estimation draws when
-`simulated_share` is given), the floor below which no ψ can bring it, the import share f_r
-in total purchases, ψ_r and the closed-form amplification coefficient D_r (sales of domestic
-suppliers per euro of final demand, the buyer's own euro included); the logit shift b and
-its multiplicative equivalent on the odds, e^b, on the last line.
+One row per buyer ZE: the model's import share g_r within the purchases from importing
+sectors in closed form (and on the estimation draws when `simulated_share` is given), the
+import share f_r in total purchases, and the closed-form amplification coefficient D_r (sales
+of domestic suppliers per euro of final demand, the buyer's own euro included). None of them
+is targeted: they vary across buyers through the foreign geography (entry points, the
+domestic leg d^{−θα*}, the country shares) and the domestic supplier pool Φ^dom_rs.
 """
 function buyer_import_table(params::AbstractVector; simulated_share = nothing)
     fit = buyer_import_fit(params)
     io = IOBuffer()
-    @printf(io, "  %-10s %10s %10s %10s %10s %8s %10s %10s %8s\n", "buyer ZE", "IS_customs",
-            "g_target", "g_r model", "g_r sim", "floor", "f_r total", "ψ_r", "D_r")
+    @printf(io, "  %-10s %10s %10s %10s %8s\n", "buyer ZE", "g_r model", "g_r sim", "f_r total", "D_r")
     for dr in 1:R_downstream
-        @printf(io, "  %-10s %10.4f %10.4f %10.4f %10s %8.4f %10.4f %10.4g %8.4f%s\n", BUYER_NAMES[dr],
-                CUSTOMS_SHARE[dr], fit.target[dr], fit.model[dr],
+        @printf(io, "  %-10s %10.4f %10s %10.4f %8.4f\n", BUYER_NAMES[dr], fit.model[dr],
                 simulated_share === nothing ? "-" : @sprintf("%.4f", simulated_share[dr]),
-                fit.floor[dr], fit.total_share[dr], fit.psi[dr], fit.amplification[dr],
-                dr == PSI_REF_BUYER ? "  (ψ reference)" : "")
+                fit.total_share[dr], fit.amplification[dr])
     end
-    @printf(io, "  g_r = imports / purchases from importing sectors; logit shift b = %.4f (g_target = Λ(logit IS_customs + b); odds × %.4f); max |g_r − g_target| = %.2e\n",
-            fit.logit_shift, exp(fit.logit_shift), maximum(abs.(fit.model .- fit.target)))
-    if !PSI_CALIBRATED[] && all(isfinite, CUSTOMS_SHARE) && all(x -> 0 < x < 1, fit.model)
-        # Without ψ the buyers' import shares are a prediction of the domestic supplier pool
-        # (odds = Φ^F_s / Φ^dom_rs): their log-odds against the customs log-odds is an untargeted test.
-        logit(x) = log(x / (1 - x))
-        logit_model, logit_customs = logit.(fit.model), logit.(CUSTOMS_SHARE)
-        slope = cov(logit_model, logit_customs) / var(logit_customs)
-        @printf(io, "  ψ ≡ 1 (untargeted): corr(logit g_r model, logit IS_customs) = %.3f; slope of logit g_r on logit IS_customs = %.3f; sd logit g_r = %.3f vs customs %.3f\n",
-                cor(logit_model, logit_customs), slope, std(logit_model), std(logit_customs))
-    end
+    @printf(io, "  g_r = imports / purchases from importing sectors; sd across buyers %.4f\n", std(fit.model))
     return String(take!(io))
 end
 
@@ -355,7 +362,7 @@ The economy the Python reporting checks against (`check_against_julia`):
   * `suppliers.parquet` — `n_rep` independent realisations (i.i.d. draws) of the
     N̂_s-variety economy (weights 1/N̂_s on rows ρ ≤ N̂_s, 0 beyond), with `replication`
     and `variety` columns; `post_hoc_u.npy` the cell draws (N_max × n_good × n_rep),
-    `post_hoc_u_foreign.npy` the foreign competitor's (N_max × S × n_rep),
+    `post_hoc_u_foreign.npy` the foreign suppliers' (N_max × N_FOREIGN_SUPPLIERS × n_rep, one column per supplier in `FOREIGN_SUPPLIER_SECTOR` order),
     `post_hoc_good_sr.npy` the (sector, cell) of each draw column, `post_hoc_N_hat.npy`.
     The rows are French linkages only: an imported variety creates none, so `share`
     sums to the DOMESTIC intermediate share of the buyer's cost and the printed D_r is
@@ -399,13 +406,13 @@ function write_post_hoc(params::Vector{Float64}, dest::AbstractString;
         weights_granular[1:N_hat[GOOD_S[g]], g] .= 1.0 / N_hat[GOOD_S[g]]
     end
     cols = _empty_firm_cols(); siren_map = Dict{NTuple{4,Int},Int}()
-    u_stack = zeros(N_max, n_good, n_rep); u_foreign_stack = zeros(N_max, S, n_rep)
+    u_stack = zeros(N_max, n_good, n_rep); u_foreign_stack = zeros(N_max, N_FOREIGN_SUPPLIERS, n_rep)
     for replication in 1:n_rep
         u_draws_rep = generate_draws(N_max, n_good, :mc; randomise = true, rng = MersenneTwister(base_seed + replication))[1]
         for g in 1:n_good, rho in (N_hat[GOOD_S[g]] + 1):N_max
             u_draws_rep[rho, g] = 0.5                # zero-weight rows: keep every price finite
         end
-        u_stack[:, :, replication] .= u_draws_rep[:, 1:n_good]; u_foreign_stack[:, :, replication] .= u_draws_rep[:, (n_good + 1):(n_good + S)]
+        u_stack[:, :, replication] .= u_draws_rep[:, 1:n_good]; u_foreign_stack[:, :, replication] .= u_draws_rep[:, (n_good + 1):(n_good + N_FOREIGN_SUPPLIERS)]
         network_rep = solve_network(params; u_draws = u_draws_rep, sample_weights = weights_granular, return_firm_level = true)
         _firm_level_rows!(cols, network_rep, siren_map, replication)
     end

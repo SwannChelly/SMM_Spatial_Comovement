@@ -4,10 +4,11 @@ The Julia code estimates ONE specification: granular varieties (finite `N_s`),
 comparative advantage at the attraction-area level with `T_ls = T_{a(l)s} · n_ls^κ`,
 the cell-level cloglog extensive margin (block 4 = `[β_d ; β_κ]`), and ONE estimation
 mode: the PSO searches (α, κ) only, and T with the aggregates (χ^L, χ^s, A) is profiled
-out of the search by a joint GE-Sinkhorn inversion (`profile_ge`), with one foreign competitor
-per sector (Φ^F_s, a column of T, profiled with it on the import share) and, as an OPTION
-(`import_access`, default false = ψ ≡ 1), a buyer-specific access to it (ψ_r, the last
-parameter block, profiled with T on the customs import shares of the buyers). The word "head" is
+out of the search by a joint GE-Sinkhorn inversion (`profile_ge`), with foreign suppliers
+profiled with T: in a sector with a foreign geography one per country (T_ps, seen by buyer r
+at T_ps K_rps, K = d^{−θα*} from the entry zone, on f̂_s γ*_ps), elsewhere one global
+competitor (Φ^F_s, on the import share); α* is calibrated and fixed. There is no ψ_r and no
+customs moment any more. The word "head" is
 retired: use "aggregates" for (χ^L, χ^s, A); the aggregate shares are written χ (not Ω),
 and Julia CODE uses roman identifiers only (`alpha`, `kappa`, `chi_L`, `chi_s`, ...); Greek
 letters stay in comments and docstrings. The previous multi-specification code (GMM,
@@ -25,6 +26,7 @@ names/locations below must not move.
 
 | Date | Files | Summary |
 |------|-------|---------|
+| 2026-12-07 | `load_parameters.jl`, `model_CP.jl`, `profiling.jl`, `inference.jl`, `reporting.jl`, `sensitivity.jl`, `main.jl`, `run.sh`, `utils.py`, `report_lib.py`, `README.md`, `test/{test_foreign.jl (rewritten), test_profiling.jl, test_sensitivity.jl, make_synthetic_baseline.py, _fixture_tree.py, test_modules.py, test_analysis_granular.py, test_analysis_granular_sections.py, test_binned_tau.py, files.md}`, `CLAUDE.md`; removed `test/{test_psi.jl, compare_import_access.jl, diagnose_import_targets.jl}` | **A foreign geography by country replaces ψ_r (work note "Bloc étranger"; branch `foreign-country-geography`).** **(1) Model**: a sector with a foreign geography (`foreign_geography_sector.npy` = 1 and f̂_s > 0) has one foreign supplier per country p with γ*_ps > 0, scale T_ps, seen by buyer r at T_ps K_rps, K_rps = d_{e(r,s,p),r}^{−θα*} (`entry_distance.npy`, the domestic leg from the entry zone): Φ_rs = Φ^dom_rs + Σ_p T_ps K_rps. Every other importing sector keeps ONE global supplier Φ^F_s; a sector takes one branch, never both. α* = θα*/θ (`foreign_parameters.csv`) is held fixed in the estimation, the fake worlds and the counterfactuals, with no link to α. **(2) Layout**: T columns = areas, the global column `FOREIGN_COL = n_AA + 1`, then one per country (`T_COL_DIM = n_AA + 1 + P`); moments `gamma_F[s-p]` = f̂_s γ*_ps (block 5), parameters `TF[s-p]`; the s-major invariant holds. Foreign suppliers k = the active foreign T columns, s-major (`FOREIGN_SUPPLIER_{SECTOR,COL,COUNTRY}`, `SECTOR_FOREIGN_SUPPLIERS`, `FOREIGN_KERNEL` = K, `FOREIGN_DELIVERY_COST` = d^{α*}); draw columns `n_good + k` (Sobol dimension of the sector's net, sector then supplier order); the Ricardian winner is −k; `solve_network` returns `X_F_supplier_{by_r,flat}`; `unpack_params` returns the N_F vector of foreign scales (`foreign_supplier_scale`), `foreign_scale_by_buyer` sums them with the kernel. **(3) Profile**: the country columns take the same damped Sinkhorn ratio update as the areas (`gamma_T_from_weights` by supplier); `solve_foreign_block` and the whole ψ machinery are gone. **(4) Removed**: ψ_r, `import_access` (`run.sh --import_access`, 6th argument of `main.jl`, the `_psi` tree), `PSI_CALIBRATED`, `CUSTOMS_SHARE`, the logit shift; `import_share_customs_per_region.npy` is no longer read. The buyers' import shares are reported only (`buyer_import_fit`: g_r, f_r, Φ^F_rs, D_r). **(5) Inputs** (new, required): `foreign_parameters.csv`, `foreign_countries.csv` (PYOD), `gamma_ps.npy` (S × P, renormalised to sum to one on spatial sectors, error if off by > 1e-6), `foreign_geography_sector.npy` (S), `entry_distance.npy` (R × S × P; finite and > 0 required where γ*_ps > 0 on the downstream rows, masked elsewhere). The load prints θα*, α*, the spatial and global sectors and, per spatial sector, the entry points on site (entry zone = buyer zone) with their π̂-weighted γ* share (no floor on the distance). **(6) Reports**: `report.txt`/`granular_diagnostics.txt` print each supplier's target, simulated share and scale; npz keys `customs_share`, `import_share_target`, `import_share_floor`, `import_logit_shift`, `psi` dropped, `foreign_scale_by_buyer` added; `post_hoc_u_foreign.npy` is (N_max, N_F, n_rep), one column per supplier. Sensitivity: no ψ columns (kind 6 gone), the foreign scales are T columns. **(7) Python**: the loader reads the foreign block (keys `country_names`, `gamma_star`, `theta_alpha_foreign`, `foreign_geography`, `foreign_supplier_{sector,col,country}`, `foreign_kernel`, `n_Tcol`), lays the T and γ blocks out as Julia, labels `TF[...]`/`gamma_F[...]`, `emp_blocks`/`sim_blocks` gain `gamma_foreign` (S × (1 + P)) and keep `foreign_share` = the sum; `unpack_estimated_T` returns `PhiF` (global), `T_country`, `foreign_scale`, `PhiF_sr` (S × R_d); `sourcing_geometry` carries per sector `foreign_suppliers`, `foreign_scale_kr` and `PhiF`/`PhiF_r` by buyer (top-level `PhiF` is S × R_d), holding f_rs in a regime by rescaling every supplier; `simulate_economy` draws one bid per (variety, supplier), the cheapest delivered bid competing with France; `reporting_folder`/`load_granular_data` lose `import_access`; `SENS_KINDS` and the "Foreign access" channel lose ψ. **Verified (Julia 1.10.5)**: with ONE country at 1 km in every importing sector (`make_synthetic_baseline.py <out> 3 60 6 7 0 1`) the new code is BIT-IDENTICAL to the previous commit with ψ ≡ 1 at three (α, κ) points (profiled θ, iterations, the whole moment vector, loss, N̂, q, k_foreign) and on a fake world (β, G, convergence), the world's γ equal to 1.1e-16 and its re-profiled T to 7e-15 (summation order of `gamma_T_from_flows`); all-global tree (mode 2): same losses as the old code; on the mixed tree (mode 0: two sectors by country, 4 countries, one zero share, one on-site entry; one global sector) `test_foreign.jl` passes (round-trip 3e-12, foreign and area shares on target 3e-10, simulated f_rs and per-country shares within 5 binomial sd over 20 000 draws, f_rs of a spatial sector spans [0.28, 0.59] across buyers, model-equal world 9e-16, counterfactuals hold f_rs to 1e-16), `test_profiling.jl` (modes 0 and 2) and `test_sensitivity.jl -p 2` pass, `main.jl` end to end at tiny budgets exits 0 (0 non-converged particles, 22/24 worlds usable for W, 4/8 and 6/8 in the inferences; the exclusions are the known cloglog separation). **Python**: `check_against_julia` on that run: 0 winner mismatches over 32 565 linkages, `exp_val` to 2.9e-15 (μ = 1 and 2), the loader's masked moments and labels equal Julia's; new gate 6d of `test_modules.py` (fixture `build(foreign_geography=True)`); every Python gate passes except `test_local_share_dispersion.py` (pre-existing, identical on the previous commit). Not run on the real data. |
 | 2026-12-02 | `diffusion_lib.py`, `tests_counterfactuals.ipynb`, `CLAUDE.md` | **`plot_amplification_logs`**: for each zone, three horizontal bars one below the other, log(D_r − 1), log s^I_r and log(1 − F_r) in LEVELS (means over the economies, from `amplification_channels`), zones sorted by log(D_r − 1), alternate row shading. Notebook Test 1c draws it (`amplification_logs_<ind>_mu<MU>.pdf`). **Verified**: drawn on the fixture tree; `test_modules.py` passes. Not run on the real data. |
 | 2026-12-02 | `diffusion_lib.py`, `tests_counterfactuals.ipynb`, `test/test_modules.py`, `CLAUDE.md` | **The domestic amplification split into its two channels.** log(D_r − 1) = log s^I_r + log(1 − F_r) economy by economy. New `amplification_channels(data, weights=None)`: per zone the means over the economies of the three logs (log(D_r − 1) taken as the exact sum: D_r − 1 = s^I − M_r cancels when F_r ≈ 1), their deviations from the cross-zone mean (`dev_total` = `dev_cost_share` + `dev_leakage`), the same in points of D_r (× mean D_r − 1, first order) and `log_access` = Σ_s σ_rs log Φ^dom_rs / Σ_s σ_rs (demeaned); `attrs`: variance shares Cov(y, channel)/Var(y) (sum to one), sds, correlation of the channels, the sd without the offset, slopes of each channel on log access, `dropped_economies` (buyer-economies with F_r = 1, D_r = 1, which have no log; 61/16 000 on the fixture, N_s = 4–7). `amplification_channels_report`, `plot_amplification_channels` (bars per channel, dot = total). Notebook: Test 1c. **Verified**: gate 6c (deviations add up to 1e-12, shares sum to one, the direct log(D_r − 1) equals the sum to 1e-3); `test_modules.py` passes. On the fixture (one common foreign scale) the leakage channel carries the whole dispersion (share 1.04, corr −0.99). Not run on the real data. |
 | 2026-12-02 | `diffusion_lib.py`, `tests_counterfactuals.ipynb`, `test/test_modules.py`, `CLAUDE.md` | **The import share of the intermediate bill F_r, by downstream zone.** New `import_share_distribution(data)` (an entry of `reporting_data`, with its `economy`) returns `(table, draws)`: per (replication, buyer) the realised F_r = M_r/s^I_r with s^I_r = `D_total_r` − 1, s^I_r, the domestic `D_r` and `D_no_leak` = 1 + s^I_r (the formula that counts imports as French sales); per buyer the closed form `F_closed` = Σ_s σ_rs f_rs (σ_rs = mean `theta_total_rs`, f_rs from `sourcing_geometry`; `attrs["f_rs"]`), mean, sd, quantiles of F_r, and `overstatement` = mean s^I_r F_r = `D_no_leak` − `D_r`. New `plot_import_share_distribution` (10–90 box, 2.5–97.5 whiskers, median, closed form; zones sorted by the closed form). Notebook: Test 1b after Test 1 (`import_share_F_r_<ind>_mu<MU>.pdf`). The value block was already domestic (`D_r` = 1 + s^I_r(1 − F_r), row of 2026-11-08); nothing in it changes. **Verified**: new gate 6b of `test_modules.py` (D_r = 1 + s_I(1 − F_r) to 1e-12 per economy, overstatement = D_no_leak − D_r, realised mean F_r on the closed form within 0.84 se over 4 000 economies); `test_modules.py`, `test_notebooks.py` pass; the figure drawn on the fixture tree. Not run on the real data. |
@@ -95,28 +97,29 @@ names/locations below must not move.
 
 ## Model objects
 
-Parameter vector (levels): `[χ^L(1) | χ^s(S) | A(R_downstream) | α(N_TAU) | κ(1) | T(N_T_PARAMS) | ψ(R_downstream)]`,
-the T block including Φ^F_s (column `FOREIGN_COL`) for every importing sector; slice it with
-`t_param_range()` and `psi_range()`, never `t_param_start():end`.
-χ^s is normalised to sum to 1, A to A[1] = 1, T per sector to `T[s, ref] = 1`, ψ to
-ψ = 1 at `PSI_REF_BUYER` (largest π̂_r; `unpack_params` folds a stored ψ_ref into Φ^F, so only
-the products ψ_r Φ^F_s matter). Buyer r sees the foreign competitor at ψ_r Φ^F_s
-(`foreign_scale_by_buyer`, S × R_d): Φ_rs = Φ^dom_rs + ψ_r Φ^F_s.
-Only (α, κ) are searched. The objective replaces the aggregates (χ^L, χ^s, A), the T
-block and ψ with their profile at (α, κ) (`profile_theta`), which matches γ and blocks 1–3
-exactly and, with `import_access = true` only, every buyer's import share WITHIN ITS PURCHASES
-FROM IMPORTING SECTORS (g_r; the raw customs shares, logit-shifted by a common b at each pass).
-By default (`import_access = false`, `PSI_CALIBRATED[] = false`) ψ ≡ 1: the block stays in the
-vector, held at one, and the buyers' import shares are predicted by Φ^F_s/Φ^dom_rs; a particle whose profile does not converge gets `Inf` (never scored at a
+Parameter vector (levels): `[χ^L(1) | χ^s(S) | A(R_downstream) | α(N_TAU) | κ(1) | T(N_T_PARAMS)]`,
+the T block including the foreign scales (Φ^F_s in `FOREIGN_COL` for a global sector, T_ps in
+`FOREIGN_COL + p` for a sector with a foreign geography); slice it with `t_param_range()`.
+χ^s is normalised to sum to 1, A to A[1] = 1, T per sector to `T[s, ref] = 1` (the foreign
+scales rescale with it). Buyer r sees the foreign suppliers at Φ^F_rs = Φ^F_s or
+Σ_p T_ps K_rps (`foreign_scale_by_buyer(foreign_supplier_scale(T_area))`, S × R_d):
+Φ_rs = Φ^dom_rs + Φ^F_rs. α* (`ALPHA_FOREIGN`) is data, never searched.
+Only (α, κ) are searched. The objective replaces the aggregates (χ^L, χ^s, A) and the T
+block with their profile at (α, κ) (`profile_theta`), which matches γ (areas, global import
+shares, country shares) and blocks 1–3 exactly. The buyers' import shares are predicted, not
+targeted. A particle whose profile does not converge gets `Inf` (never scored at a
 fabricated T). The loss is blocks 4–6 in Step 1 and block 4 in Step 3.
 
 Moment vector (masked): `[labor | industry (S−1) | π_r (R_d−1) | β_d (N_REG) ; β_κ | γ_{s,a} (active, non-ref) | Ḡ_s(0) (S)]`,
 `BLOCK_RANGES` a 6-tuple. Assemble with `moments_to_vec`, never by hand.
 
 Two index spaces: CELLS (`CELL_MASK`, `n_good`, `GOOD_S/R`, draw columns `1:n_good`, then
-one foreign draw column per sector; control cells included) and T COLUMNS = attraction
-areas + the foreign column (`T_COL_DIM = n_AA + 1`, `FOREIGN_COL`, `T_MASK`, `SECTOR_T_COLS`
-with it, `SECTOR_DOM_COLS` without, `EMP_GAMMA_T` = shares of total purchases). `T[s,l] = T_area[s, AA_OF_ZE[l]] · n_ls^κ` (`gather_T_to_ze`).
+one foreign draw column per foreign supplier k, `n_good + k`; control cells included) and
+T COLUMNS = attraction areas + the global foreign column + one per country
+(`T_COL_DIM = n_AA + 1 + P`, `FOREIGN_COL = n_AA + 1`, `T_MASK`, `SECTOR_T_COLS` with the
+foreign columns, `SECTOR_DOM_COLS` without, `EMP_GAMMA_T` = shares of total purchases). The
+foreign suppliers are the active foreign T columns, s-major (`FOREIGN_SUPPLIER_SECTOR/COL/COUNTRY`,
+country 0 = global; `FOREIGN_KERNEL` K_kr, `FOREIGN_DELIVERY_COST` d^{α*}). `T[s,l] = T_area[s, AA_OF_ZE[l]] · n_ls^κ` (`gather_T_to_ze`).
 
 ### Invariant: s-major T flattening
 The reduced T block and the γ moment block enumerate (sector, area) pairs in the same
@@ -150,21 +153,13 @@ with `N_MAX` (ENV) > 0, N̂_s ∈ [n_lo_bound, N_MAX] (the data bound is dropped
 
 ## Caveats
 
-- `import_access` (`run.sh --import_access`, 6th argument of `main.jl`, default false) picks
-  the mode; the ψ mode writes to `..._psi_pso/` (Python: `import_access=True`). Tests:
-  `test_psi.jl` sets it to true; `test_foreign.jl` (default true), `test_profiling.jl` and
-  `test_sensitivity.jl` (default false) read ENV `IMPORT_ACCESS`.
-- ψ (when on) is matched to the RAW customs shares (the only customs file read) through the logit rule
-  g_r^target = Λ(logit IS_r^customs + b), g_r the import share within the buyer's purchases from
-  importing sectors (f̂_s > 0), b re-solved at every pass so buyers' and sectors' imports add up
-  (`import_logit_shift`, weights X_r^𝓘): the customs LEVEL never enters, only their odds ratios;
-  targets are always in (0, 1), and the raw shares must be strictly inside (0, 1). Do not target
-  the share over TOTAL purchases: with a non-importing sector and ν < 1 it is hump-shaped in ψ_r.
-  (Φ^F, ψ) are solved exactly at every pass (`solve_foreign_block`); margins that cannot hold
-  jointly make it fail and the profile is rejected (`buyer_imports_fitted` also guards). A fake world in which a buyer imports nothing is excluded
-  (`:buyer_without_imports`); b is ≈ 0 in a world and is reported.
-  The buyers' import shares are not in the criterion; their simulated value sits a few
-  points below the closed form (Monte-Carlo gap of the realised prices, as for f̂_s).
+- The foreign block reads `foreign_parameters.csv` (θα*), `foreign_countries.csv`, `gamma_ps.npy`,
+  `foreign_geography_sector.npy` and `entry_distance.npy` (no customs file). A sector takes
+  ONE branch: by country when `foreign_geography_sector = 1` and f̂_s > 0, else global. The
+  buyers' import shares are not in the criterion (reported by `buyer_import_fit`); they vary
+  through the entry points, d^{−θα*} and Φ^dom_rs. An entry point at the buyer's own zone uses
+  the intra-zone distance (no floor; the load logs these on-site entries). A country that
+  wins nothing in a fake world is held at `EMPTY_T`, like an empty area.
 
 - Read T identification per sector: the T block of `J'WJ` is block-diagonal by sector,
   and the global λ_min mixes sectors through a units/weighting artefact.

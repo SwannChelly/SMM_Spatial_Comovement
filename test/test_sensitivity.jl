@@ -29,14 +29,13 @@ n_rho_inference = 1000
 relax_n_lo      = false
 input_folder    = get(ENV, "INPUT_FOLDER", "./baseline_$industry")
 output_folder   = mktempdir()
-import_access = get(ENV, "IMPORT_ACCESS", "false") == "true"   # ψ ≡ 1 (the default) unless IMPORT_ACCESS=true
 include(joinpath(REPO, "load_parameters.jl"))
 
 pass = true
 check(name, ok) = (global pass &= ok; @printf("  [%s] %s\n", ok ? "PASS" : "FAIL", name))
 
 x = vcat(agg_labor_share, agg_industry_share, ones(R_downstream), collect(TAU_PRIOR),
-         KAPPA_PRIOR, vec(permutedims(T_rs_init))[T_MASK], ones(R_downstream))
+         KAPPA_PRIOR, vec(permutedims(T_rs_init))[T_MASK])
 theta_vec = profile_theta(x).theta_vec
 dest1, dest2 = mktempdir(), mktempdir()
 jacobian_run1 = sensitivity_jacobian(theta_vec; K = 2, dest = dest1)

@@ -109,7 +109,8 @@ try:
     # Equal alpha_k give tau = (d/dbar_0)^alpha: every French psi is scaled by the common
     # factor c = dbar_0^(theta*alpha), which cancels in rho but NOT against the foreign
     # competitor. In estimation Phi^F is profiled on the import share and absorbs c, so the
-    # same economy has Phi^F * c under binned tau: compare at that Phi^F.
+    # same economy has Phi^F * c under binned tau: compare at that Phi^F (every foreign
+    # supplier's scale times c).
     c = np.exp(g1["theta"] * A1 * utils.tau_log_knots(dE)[0])
     with contextlib.redirect_stdout(io.StringIO()):
         xpE = utils.extended_parameters(dE, verbose=False)
@@ -117,6 +118,7 @@ try:
     for blk in gE["by_sector"].values():
         blk["PhiF_r"] = blk["PhiF_r"] * c
         blk["PhiF"] = blk["PhiF"] * c
+        blk["foreign_scale_kr"] = blk["foreign_scale_kr"] * c      # what the economy draws from
     for s in g1["by_sector"]:
         assert np.allclose(g1["by_sector"][s]["f"], gE["by_sector"][s]["PhiF"]
                            / (gE["by_sector"][s]["phi_dom"] + gE["by_sector"][s]["PhiF"]),

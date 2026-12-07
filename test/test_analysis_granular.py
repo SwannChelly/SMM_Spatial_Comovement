@@ -115,6 +115,14 @@ def _build_industry(ROOT, industry, sectors):
     np.save(f"{BASE}/emp_gamma_ls.npy", emp_gamma_ls)
     np.save(f"{BASE}/filter_N_upstream.npy", filter_N)
     np.save(f"{BASE}/domestic_share.npy", domestic_share)
+    # The foreign block with NO country (P = 0): every importing sector keeps one global
+    # supplier Phi^F_s, so the T layout is areas + the global column.
+    pd.DataFrame({"stats": ["theta_alpha_foreign"], "value": [0.5]}).to_csv(
+        f"{BASE}/foreign_parameters.csv", index=False)
+    pd.DataFrame({"PYOD": pd.Series([], dtype=str)}).to_csv(f"{BASE}/foreign_countries.csv", index=False)
+    np.save(f"{BASE}/gamma_ps.npy", np.zeros((S, 0)))
+    np.save(f"{BASE}/foreign_geography_sector.npy", np.zeros(S, dtype=int))
+    np.save(f"{BASE}/entry_distance.npy", np.zeros((R, S, 0)))
     np.save(f"{BASE}/N_downstream_per_region.npy", N_downstream)
     np.save(f"{BASE}/attraction_area_linkages.npy", AA_link)
     # distances: the nearest downstream region of every ZE is its attraction area (as
@@ -251,9 +259,7 @@ def _build_industry(ROOT, industry, sectors):
     np.save(f"{RUN}/step1/best_simulated_moments.npy", stages * 0.95)
     np.save(f"{RUN}/step3/best_simulated_moments.npy", stages)
     n_par = 1 + S + R_D + 1 + 1 + int(T_ACTIVE.sum())       # ... alpha | kappa | T (+ Phi^F)
-    # | psi (R_D), drawn after the rest so the stream of every other entry is unchanged
     PAR = {st: RNG.random((n_par, N_STAGES)) + 0.1 for st in ("step1", "step3")}
-    PAR = {st: np.vstack([PAR[st], RNG.random((R_D, N_STAGES)) + 0.5]) for st in ("step1", "step3")}
     for st in PAR:
         np.save(f"{RUN}/{st}/best_parameters_list.npy", PAR[st])
 
@@ -977,11 +983,11 @@ def run_checks(ns, ROOT, exp):
           [l for l in d2["moment_labels"] if l.startswith("beta")] ==
           ["beta_d[]0,50]]", "beta_d[]50,100]]", "beta_d[>100]", "beta_kappa"])
     d0 = ns["load_granular_data"]("test", mu=2, base=ROOT, parts=("core", "moments"))
-    check("parameter blocks: chi_L, chi_s-1, A-1, [alpha ; kappa], T free, psi-1",
+    check("parameter blocks: chi_L, chi_s-1, A-1, [alpha ; kappa], T free (no psi block)",
           list(d0["param_block_sizes"]) ==
-          [1, S - 1, exp["n_AA"] - 1, 2, exp["n_gamma_kept"], exp["n_AA"] - 1]
+          [1, S - 1, exp["n_AA"] - 1, 2, exp["n_gamma_kept"]]
           and "kappa" in d0["param_labels"]
-          and sum(l.startswith("psi[") for l in d0["param_labels"]) == exp["n_AA"] - 1)
+          and not any(l.startswith("psi[") for l in d0["param_labels"]))
     check("gamma moment labels and T parameter labels enumerate the same (s, AA) pairs",
           [l.replace("gamma[", "") for l in d0["moment_labels"]
            if l.startswith("gamma[")] ==

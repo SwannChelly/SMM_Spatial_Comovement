@@ -82,17 +82,19 @@ end
 """
     generate_draws(N_rho, n_good, method; randomise=false, rng=Random.GLOBAL_RNG) -> (U, W)
 
-`U` is `N_rho × (n_good + S)`: columns `1:n_good` are the cells, column `n_good + s` the
-foreign competitor of sector s (one cost per variety, common to every buyer; 0.5 where
-the sector does not import). `W` covers the cells only (`N_rho × n_good`).
+`U` is `N_rho × (n_good + N_FOREIGN_SUPPLIERS)`: columns `1:n_good` are the cells, column
+`n_good + k` the foreign supplier k (the global supplier of a sector, or one country of a
+sector with a foreign geography; one cost per variety, common to every buyer). `W` covers
+the cells only (`N_rho × n_good`).
 
   * `:sobol` — one scrambled Sobol net per SECTOR (the Ricardian min lives within a
     sector, across its cells). `randomise=false` freezes the scramble (seed 42), so the
     criterion is a deterministic function of θ. Used for the optimisation draws. The
-    foreign draw is the next Sobol dimension of the sector's net (d + 1 for d cells), so
-    it is stratified jointly with the cells; its shift comes from a stream derived from
-    the master without consuming it, so the cell columns — and whatever the caller draws
-    from `rng` afterwards — are those of the domestic-only design.
+    foreign draws of a sector are the next Sobol dimensions of its net (d + 1, d + 2, …
+    for d cells, one per foreign supplier), so they are stratified jointly with the cells;
+    their shifts come from a stream derived from the master without consuming it, so the
+    cell columns — and whatever the caller draws from `rng` afterwards — are those of the
+    domestic-only design.
   * `:mc` — i.i.d. uniforms (`randomise=false` ⇒ `MersenneTwister(0)`), the foreign
     columns drawn after the cells. Used for inference and the post-hoc replications.
 """
@@ -101,7 +103,7 @@ function generate_draws(N_rho::Int, n_good::Int, method::Symbol;
     W = FlatWeights(1.0 / N_rho, N_rho, n_good)
     lo, hi = eps(), 1.0 - eps()
     if method === :sobol
-        U      = fill(0.5, N_rho, n_good + S)
+        U      = fill(0.5, N_rho, n_good + N_FOREIGN_SUPPLIERS)
         master = randomise ? rng : MersenneTwister(42)
         # One net per sector, because a variety's supplier is the min over the cells of its own
         # sector only: competition never crosses sectors, so the sectors are separate integrals.
@@ -114,30 +116,31 @@ function generate_draws(N_rho::Int, n_good::Int, method::Symbol;
                 U[rho, g] = clamp(net[rho, k], lo, hi)
             end
         end
-        # The foreign competitor's cost draw: one extra Sobol dimension per importing sector.
+        # The foreign suppliers' cost draws: one extra Sobol dimension per supplier of the sector.
         foreign_rng = MersenneTwister(hash((:foreign_draws, rand(copy(master), UInt64))))
         for s in 1:S
-            (FOREIGN_ACTIVE[s] && !isempty(SECTOR_GOOD_INDICES[s])) || continue
-            u_foreign = sobol_dim_shifted(N_rho, length(SECTOR_GOOD_INDICES[s]) + 1, foreign_rng)
-            @inbounds for rho in 1:N_rho
-                U[rho, n_good + s] = clamp(u_foreign[rho], lo, hi)
+            isempty(SECTOR_GOOD_INDICES[s]) && continue
+            for (j, k) in enumerate(SECTOR_FOREIGN_SUPPLIERS[s])
+                u_foreign = sobol_dim_shifted(N_rho, length(SECTOR_GOOD_INDICES[s]) + j, foreign_rng)
+                @inbounds for rho in 1:N_rho
+                    U[rho, n_good + k] = clamp(u_foreign[rho], lo, hi)
+                end
             end
         end
         return U, W
     elseif method === :mc
         draw_rng = randomise ? rng : MersenneTwister(0)
         U = rand(draw_rng, N_rho, n_good)
-        return hcat(U, clamp.(rand(draw_rng, N_rho, S), lo, hi)), W
+        return hcat(U, clamp.(rand(draw_rng, N_rho, N_FOREIGN_SUPPLIERS), lo, hi)), W
     end
     error("Unknown draw method :$method (choose :sobol or :mc)")
 end
 
 ##################### Parameters ###################
 
-# Positions in the level vector [χ^L | χ^s (S) | A (R_d) | α (N_TAU) | κ | T block | ψ (R_d)].
+# Positions in the level vector [χ^L | χ^s (S) | A (R_d) | α (N_TAU) | κ | T block].
 t_param_start() = S + R_downstream + 3 + N_TAU          # first T index
 t_param_range() = t_param_start():(t_param_start() + N_T_PARAMS - 1)
-psi_range()     = (t_param_start() + N_T_PARAMS):(t_param_start() + N_T_PARAMS + R_downstream - 1)
 alpha_range()   = (S + R_downstream + 2):(S + R_downstream + 1 + N_TAU)
 kappa_index()   = S + R_downstream + 2 + N_TAU
 unpack_kappa(params) = params[kappa_index()]
@@ -146,8 +149,8 @@ unpack_kappa(params) = params[kappa_index()]
     unpack_T_area(params) -> Matrix (S × T_COL_DIM)
 
 The area-level comparative-advantage matrix: the reduced T block scattered s-major
-over `T_MASK`, reference-normalised per sector (`T[s, ref] = 1`). Its last column
-(`FOREIGN_COL`) holds the foreign scale Φ^F_s.
+over `T_MASK`, reference-normalised per sector (`T[s, ref] = 1`). Column `FOREIGN_COL`
+holds the global foreign scale Φ^F_s, the columns after it the countries' T_ps.
 """
 function unpack_T_area(params)
     T_full = zeros(eltype(params), T_COL_DIM * S)
@@ -176,37 +179,40 @@ function gather_T_to_ze(T_area::AbstractMatrix, kappa)
 end
 
 """
-    foreign_phi(T_area) -> Vector (S):  Φ^F_s = T_area[s, FOREIGN_COL], zero where s does not import
+    foreign_supplier_scale(T_area) -> Vector (N_FOREIGN_SUPPLIERS)
+
+The Fréchet scale of each foreign supplier k, `T_area[s_k, FOREIGN_SUPPLIER_COL[k]]`: Φ^F_s
+for the global supplier of a sector, T_ps for country p of a sector with a foreign geography.
 """
-foreign_phi(T_area::AbstractMatrix) =
-    [FOREIGN_ACTIVE[s] ? T_area[s, FOREIGN_COL] : zero(eltype(T_area)) for s in 1:S]
+foreign_supplier_scale(T_area::AbstractMatrix) =
+    [T_area[FOREIGN_SUPPLIER_SECTOR[k], FOREIGN_SUPPLIER_COL[k]] for k in 1:N_FOREIGN_SUPPLIERS]
 
 """
-    unpack_psi(params) -> ψ (R_d), the buyers' access to foreign suppliers, ψ_ref = 1
+    foreign_scale_by_buyer(foreign_scale) -> Matrix (S × R_d):  Φ^F_rs = Σ_k T_k K_kr
 
-ψ_r and Φ^F_s enter the model only through their product ψ_r Φ^F_s, so ψ is read
-relative to the reference buyer `PSI_REF_BUYER` (the largest downstream sales share);
-`unpack_params` multiplies Φ^F by the same ψ_ref, which leaves every product unchanged.
+The foreign part of buyer r's index of sector s, from the suppliers' scales `foreign_scale`
+(N_FOREIGN_SUPPLIERS): Φ^F_s for a global sector (common to every buyer), Σ_p T_ps K_rps for a
+sector with a foreign geography, K_rps = d_{e(r,s,p), r}^{−θα*} (`FOREIGN_KERNEL`). Zero where
+s does not import.
 """
-unpack_psi(params) = (psi = params[psi_range()]; psi ./ psi[PSI_REF_BUYER])
+function foreign_scale_by_buyer(foreign_scale::AbstractVector)
+    PhiF_sr = zeros(eltype(foreign_scale), S, R_downstream)
+    @inbounds for k in 1:N_FOREIGN_SUPPLIERS
+        s = FOREIGN_SUPPLIER_SECTOR[k]
+        for dr in 1:R_downstream
+            PhiF_sr[s, dr] += foreign_scale[k] * FOREIGN_KERNEL[k, dr]
+        end
+    end
+    return PhiF_sr
+end
 
 """
-    foreign_scale_by_buyer(PhiF, psi) -> Matrix (S × R_d):  ψ_r Φ^F_s
-
-The foreign competitor's Fréchet scale as seen by buyer r: its delivered price to r is
-ψ_r^{−1/θ} times the common bid, so it enters Φ_rs as ψ_r Φ^F_s. Zero where s does not import.
-"""
-foreign_scale_by_buyer(PhiF::AbstractVector, psi::AbstractVector) =
-    [PhiF[s] > 0 ? PhiF[s] * psi[dr] : zero(promote_type(eltype(PhiF), eltype(psi)))
-     for s in 1:S, dr in 1:R_downstream]
-
-"""
-    unpack_params(params) -> (χ^L, χ^s, A, α, vec(T_ls), Φ^F, ψ)
+    unpack_params(params) -> (χ^L, χ^s, A, α, vec(T_ls), foreign_scale)
 
 χ^s (S) is normalised to sum to one, A (R_d) to A[1] = 1, T is gathered to the (S × R)
-ZE level and flattened, Φ^F (S) is the foreign Fréchet scale, in the same
-reference-normalised units as T, and ψ (R_d) the buyers' access to it, ψ_ref = 1 (Φ^F
-absorbs the stored ψ_ref, so the product ψ_r Φ^F_s is the stored one).
+ZE level and flattened, and `foreign_scale` (N_FOREIGN_SUPPLIERS) holds the foreign
+suppliers' Fréchet scales (Φ^F_s or T_ps, `foreign_supplier_scale`), in the same
+reference-normalised units as T.
 """
 function unpack_params(params)
     chi_L = params[1]
@@ -216,46 +222,64 @@ function unpack_params(params)
     alpha = params[alpha_range()]
     T_area = unpack_T_area(params)
     T_ls = gather_T_to_ze(T_area, unpack_kappa(params))
-    PhiF = foreign_phi(T_area) .* params[psi_range()][PSI_REF_BUYER]
-    return chi_L, chi_s, A, alpha, vec(T_ls), PhiF, unpack_psi(params)
+    return chi_L, chi_s, A, alpha, vec(T_ls), foreign_supplier_scale(T_area)
 end
 
 """
     aggregate_gamma_to_T(gamma_cell; foreign = nothing) -> γ (T_COL_DIM × S)
 
 Area aggregate `γ_{s,a} = Σ_{l ∈ a} γ_{ls}` of the cell-level shares `gamma_cell` (R × S)
-over every simulated cell of the area; the foreign row `FOREIGN_COL` is `foreign` (S)
-when given, zero otherwise.
+over every simulated cell of the area; the foreign rows hold `foreign` (N_FOREIGN_SUPPLIERS,
+the share of each foreign supplier, on its column `FOREIGN_SUPPLIER_COL[k]`) when given,
+zero otherwise.
 """
 function aggregate_gamma_to_T(gamma_cell::AbstractMatrix; foreign = nothing)
     gamma_area = zeros(eltype(gamma_cell), T_COL_DIM, S)
     @inbounds for g in 1:n_good
         gamma_area[T_GATHER[GOOD_R[g]], GOOD_S[g]] += gamma_cell[GOOD_R[g], GOOD_S[g]]
     end
-    foreign === nothing || (gamma_area[FOREIGN_COL, :] .= foreign)
+    if foreign !== nothing
+        for k in 1:N_FOREIGN_SUPPLIERS
+            gamma_area[FOREIGN_SUPPLIER_COL[k], FOREIGN_SUPPLIER_SECTOR[k]] = foreign[k]
+        end
+    end
     return gamma_area
 end
 
 """
-    gamma_T_from_flows(X_ls, X_F) -> γ (T_COL_DIM × S)
+    gamma_T_from_flows(X_ls, X_F_supplier) -> γ (T_COL_DIM × S)
 
 Shares of each sector's TOTAL purchases: area aggregates of the domestic flows `X_ls`
-(R × S) and the foreign flow `X_F` (S) on the foreign row, divided by `Σ_l X_ls + X_F`.
-They sum to one per sector, as the data γ̂ with f̂ on the foreign row.
+(R × S), and each foreign supplier's flow `X_F_supplier` (N_FOREIGN_SUPPLIERS) on its
+column, divided by `Σ_l X_ls + Σ_k X_F`. They sum to one per sector, as the data γ̂ with
+f̂_s (global) or f̂_s γ*_ps (countries) on the foreign columns.
 """
-function gamma_T_from_flows(X_ls::AbstractMatrix, X_F::AbstractVector)
-    total_purchases_s = vec(sum(X_ls; dims = 1)) .+ X_F
-    gamma_cell   = zeros(promote_type(eltype(X_ls), eltype(X_F)), R, S)
-    import_share = zeros(eltype(gamma_cell), S)
+function gamma_T_from_flows(X_ls::AbstractMatrix, X_F_supplier::AbstractVector)
+    total_purchases_s = vec(sum(X_ls; dims = 1))
+    for k in 1:N_FOREIGN_SUPPLIERS
+        total_purchases_s[FOREIGN_SUPPLIER_SECTOR[k]] += X_F_supplier[k]
+    end
+    gamma_cell     = zeros(promote_type(eltype(X_ls), eltype(X_F_supplier)), R, S)
+    supplier_share = zeros(eltype(gamma_cell), N_FOREIGN_SUPPLIERS)
     @inbounds for s in 1:S
         total_purchases_s[s] > 1e-300 || continue
         for l in 1:R
             gamma_cell[l, s] = X_ls[l, s] / total_purchases_s[s]
         end
-        import_share[s] = X_F[s] / total_purchases_s[s]
     end
-    return aggregate_gamma_to_T(gamma_cell; foreign = import_share)
+    for k in 1:N_FOREIGN_SUPPLIERS
+        total = total_purchases_s[FOREIGN_SUPPLIER_SECTOR[k]]
+        total > 1e-300 && (supplier_share[k] = X_F_supplier[k] / total)
+    end
+    return aggregate_gamma_to_T(gamma_cell; foreign = supplier_share)
 end
+
+"""
+    sector_import_share(gamma_area) -> f_s (S): the sector's import share, the sum of its
+    foreign columns of the γ block (global and countries)
+"""
+sector_import_share(gamma_area::AbstractMatrix) =
+    [sum(gamma_area[FOREIGN_COL:T_COL_DIM, s]) for s in 1:S]
 
 """
     build_tau(alpha) -> τ (R × R_downstream)
@@ -506,14 +530,15 @@ function frechet_draws(u_draws::AbstractMatrix{Float64})
 end
 
 """
-    ricardian_selection(z_inv_by_sector, tau, p_F, psi) -> (winners, prices), each (N_rho × S × R_d)
+    ricardian_selection(z_inv_by_sector, tau, p_F) -> (winners, prices), each (N_rho × S × R_d)
 
 For every variety ρ, sector s and buyer r, the cell that delivers at the lowest cost
-p = w_l τ_lr / z (`winners`, the cell index g; −1 when the foreign bid ψ_r^{−1/θ} p^F_ρs is
-strictly lower; 0 in a sector without cells) and the price paid (`prices`). Ties keep the
-first minimiser and a NaN price wins outright (as `argmin`). `z_inv_by_sector[s]` is
-(cell position × variety), `tau` (R × R_d), `p_F` (N_rho × S, Inf where s does not import),
-`psi` (R_d).
+p = w_l τ_lr / z (`winners`, the cell index g; −k when the delivered bid of foreign supplier
+k, `p_F[ρ, k] · FOREIGN_DELIVERY_COST[k, r]`, is strictly lower than every French cell and
+the lowest among the sector's foreign suppliers; 0 in a sector without cells) and the price
+paid (`prices`). Ties keep the first minimiser and a NaN price wins outright (as `argmin`).
+`z_inv_by_sector[s]` is (cell position × variety), `tau` (R × R_d), `p_F`
+(N_rho × N_FOREIGN_SUPPLIERS), the suppliers' bids at their entry point.
 
 The buyers are the innermost loop, so one variety's cells are compared for all buyers at
 once (vectorised); each buyer still sees the cells in the same order and the same products
@@ -521,14 +546,11 @@ once (vectorised); each buyer still sees the cells in the same order and the sam
 whose comparison meets a NaN is redone buyer by buyer with the NaN rule.
 """
 function ricardian_selection(z_inv_by_sector::Vector{Matrix{Float64}}, tau::AbstractMatrix{Float64},
-                             p_F::Matrix{Float64}, psi::AbstractVector)
+                             p_F::Matrix{Float64})
     N_rho_eff = size(p_F, 1)
     winners = zeros(Int, N_rho_eff, S, R_downstream)
     prices  = zeros(Float64, N_rho_eff, S, R_downstream)
     best_price = Vector{Float64}(undef, R_downstream); best_position = Vector{Int}(undef, R_downstream)
-    # The buyer's access to foreign suppliers shifts the common foreign bid by ψ_r^{−1/θ}:
-    # the same foreign draw, a buyer-specific delivered cost.
-    foreign_access_factor = [psi[dr]^(-1 / theta) for dr in 1:R_downstream]
     for s in 1:S
         sector_cells = SECTOR_GOOD_INDICES[s]
         isempty(sector_cells) && continue
@@ -575,12 +597,18 @@ function ricardian_selection(z_inv_by_sector::Vector{Matrix{Float64}}, tau::Abst
                     best_price[dr] = best; best_position[dr] = best_at
                 end
             end
-            # Foreign bid strictly below the best domestic cell (a NaN domestic price keeps
-            # winning): the variety is imported (winner = −1).
+            # The cheapest delivered foreign bid (the same draw for every buyer, a
+            # buyer-specific domestic leg from the entry zone), if strictly below the best
+            # domestic cell (a NaN domestic price keeps winning): imported (winner = −k).
+            sector_suppliers = SECTOR_FOREIGN_SUPPLIERS[s]
             for dr in 1:R_downstream
-                foreign_price = p_F[rho, s] * foreign_access_factor[dr]
+                foreign_price = Inf; foreign_winner = 0
+                for k in sector_suppliers
+                    price = p_F[rho, k] * FOREIGN_DELIVERY_COST[k, dr]
+                    price < foreign_price && (foreign_price = price; foreign_winner = k)
+                end
                 if foreign_price < best_price[dr]
-                    winners[rho, s, dr] = -1
+                    winners[rho, s, dr] = -foreign_winner
                     prices[rho, s, dr]  = foreign_price
                 else
                     winners[rho, s, dr] = sector_cells[best_position[dr]]
@@ -598,11 +626,13 @@ end
 
 Ricardian selection (lowest-cost cell wins each variety for each buyer), nested CES
 price indices, downstream sales and trade flows, on the passed draws (`N_rho_eff` =
-their row count). `u_draws` is `N_rho_eff × (n_good + S)` (cells, then one foreign
-column per sector) and `sample_weights` `N_rho_eff × n_good`.
+their row count). `u_draws` is `N_rho_eff × (n_good + N_FOREIGN_SUPPLIERS)` (cells, then one
+column per foreign supplier) and `sample_weights` `N_rho_eff × n_good`.
 
 Returns `X_ls_flat` (n_good, domestic sales of each cell), `X_F_flat` (S, imports),
-`X_F_by_r` (S × R_d, imports per unit of the buyer's cost), `X_dom_by_r` (S × R_d, the
+`X_F_supplier_flat` (N_FOREIGN_SUPPLIERS, imports by foreign supplier), `X_F_by_r` (S × R_d,
+imports per unit of the buyer's cost), `X_F_supplier_by_r` (N_FOREIGN_SUPPLIERS × R_d, the same
+by supplier), `X_dom_by_r` (S × R_d, the
 domestic purchases per unit of the buyer's cost), `c_tilde_r` and `Y_r` (R,
 A-adjusted unit cost and sales, zero outside the downstream zones), `linkages_flat`
 (N_rho_eff × n_good, true where the cell supplies the variety to some buyer),
@@ -612,38 +642,41 @@ vectors), the productivity matrix `z_flat`, the markup `mu` and the price index 
 `frechet` is `frechet_draws(u_draws)` when the caller reuses the same draws (computed
 here otherwise; `FRECHET_U_DRAWS` is used for the estimation draws `U_DRAWS`).
 
-The foreign competitor of sector s bids `p^F_ρs = (−log(1 − u^F_ρs)/Φ^F_s)^{1/θ}` for
-variety ρ (`u_draws[:, n_good + s]`, one draw per variety common to every buyer), and
-delivers it to buyer r at `ψ_r^{−1/θ} p^F_ρs`; it wins where it is strictly cheaper than
-the buyer's best domestic cell. Its varieties enter the price indices and
-the spending (`X_F_flat`, `X_F_by_r`) but create no domestic linkage, so the extensive
-margin, the win counts and the firm-level rows are French only.
+Foreign supplier k (the global supplier Φ^F_s, or country p of a sector with a foreign
+geography, scale T_ps) bids `p^F_ρk = (−log(1 − u^F_ρk)/T_k)^{1/θ}` for variety ρ
+(`u_draws[:, n_good + k]`, one draw per variety common to every buyer) at its entry point, and
+delivers it to buyer r at `d_{e(r,s,p),r}^{α*} p^F_ρk` (`FOREIGN_DELIVERY_COST`, 1 for the global
+supplier); the cheapest foreign bid wins where it is strictly cheaper than the buyer's best
+domestic cell. Its varieties enter the price indices and the spending (`X_F_flat`,
+`X_F_by_r`) but create no domestic linkage, so the extensive margin, the win counts and the
+firm-level rows are French only.
 """
 function solve_network(params; u_draws::Matrix{Float64},
                        sample_weights::AbstractMatrix{Float64},
                        precomputed_tau::Union{Nothing, Matrix{Float64}}=nothing,
                        return_firm_level::Bool=false,
                        frechet::Union{Nothing, Vector{Matrix{Float64}}}=nothing)
-    chi_L, chi_s, A_r, alpha, T_vec, PhiF, psi = unpack_params(params)
+    chi_L, chi_s, A_r, alpha, T_vec, foreign_scale = unpack_params(params)
     tau = precomputed_tau === nothing ? build_tau(alpha) : precomputed_tau
     T_ls = reshape(T_vec, S, R)
     nu_s_mat = reshape(nu_s, 1, S)
     N_rho_eff = size(u_draws, 1)
     @assert size(sample_weights, 1) == N_rho_eff "sample_weights rows must match u_draws rows"
-    any(>(0), PhiF) && @assert(size(u_draws, 2) >= n_good + S,
-                               "u_draws needs n_good + S columns (foreign draws); use generate_draws")
+    N_FOREIGN_SUPPLIERS > 0 && @assert(size(u_draws, 2) >= n_good + N_FOREIGN_SUPPLIERS,
+        "u_draws needs n_good + N_FOREIGN_SUPPLIERS columns (foreign draws); use generate_draws")
 
-    # 1) The foreign competitor's price for each variety; Inf where the sector does not import.
-    p_F = fill(Inf, N_rho_eff, S)
-    for s in 1:S
-        PhiF[s] > 0 || continue
-        foreign_scale = PhiF[s]^(-1 / theta)
+    # 1) Each foreign supplier's bid for each variety at its entry point; Inf at a zero scale.
+    p_F = fill(Inf, N_rho_eff, N_FOREIGN_SUPPLIERS)
+    for k in 1:N_FOREIGN_SUPPLIERS
+        foreign_scale[k] > 0 || continue
+        scale_root = foreign_scale[k]^(-1 / theta)
         @inbounds for rho in 1:N_rho_eff
-            p_F[rho, s] = foreign_scale * (-log(1.0 - u_draws[rho, n_good + s]))^(1 / theta)
+            p_F[rho, k] = scale_root * (-log(1.0 - u_draws[rho, n_good + k]))^(1 / theta)
         end
     end
-    X_F_by_r   = zeros(S, R_downstream)
-    X_dom_by_r = zeros(S, R_downstream)
+    X_F_by_r          = zeros(S, R_downstream)
+    X_F_supplier_by_r = zeros(N_FOREIGN_SUPPLIERS, R_downstream)
+    X_dom_by_r        = zeros(S, R_downstream)
 
     # 2) Each cell's productivity draw for each variety, z = T^{1/θ} (−log(1−u))^{−1/θ};
     #    only 1/z enters the cost comparison. Stored per sector as (cell position × variety),
@@ -676,9 +709,9 @@ function solve_network(params; u_draws::Matrix{Float64},
 
     # 3) Ricardian selection, for every (variety, sector, buyer): the winning cell (−1 when
     #    imported, 0 in a sector without cells) and its delivered price.
-    winners_all, prices_all = ricardian_selection(z_inv_by_sector, tau, p_F, psi)
-    # The RoW region of Ḡ_s: varieties the foreign competitor wins for at least one buyer.
-    foreign_won_flat = dropdims(any(==(-1), winners_all; dims = 3); dims = 3)
+    winners_all, prices_all = ricardian_selection(z_inv_by_sector, tau, p_F)
+    # The RoW region of Ḡ_s: varieties a foreign supplier wins for at least one buyer.
+    foreign_won_flat = dropdims(any(<(0), winners_all; dims = 3); dims = 3)
 
     if return_firm_level
         firm_exp_rho = Int[]; firm_exp_s = Int[]; firm_exp_g = Int[]; firm_exp_r = Int[]
@@ -720,10 +753,12 @@ function solve_network(params; u_draws::Matrix{Float64},
                 winner = winner_good_idx[rho, s]
                 winner == 0 && continue
                 if winner < 0
-                    X_F_by_r[s, dr] += w_rho_s[rho, s] * chi_s[s] * (1-chi_L) *
+                    import_value = w_rho_s[rho, s] * chi_s[s] * (1-chi_L) *
                         (p_rho_s[rho, s] / P_sr_value)^(1 - nu_within) *
                         (P_sr_value / P_r)^(1 - nu) *
                         (P_r / c_r)^(1 - lambda)
+                    X_F_by_r[s, dr] += import_value
+                    X_F_supplier_by_r[-winner, dr] += import_value
                     continue
                 end
                 linkages_flat[rho, winner] = true
@@ -751,6 +786,7 @@ function solve_network(params; u_draws::Matrix{Float64},
     # 7) Trade flows: each buyer's spending shares times its total cost μ Y_r.
     X_ls_flat = zeros(n_good)
     X_F_flat  = zeros(S)
+    X_F_supplier_flat = zeros(N_FOREIGN_SUPPLIERS)
     for dr in 1:R_downstream
         total_cost_r = mu * Y_r[dr]
         for g in 1:n_good
@@ -759,13 +795,17 @@ function solve_network(params; u_draws::Matrix{Float64},
         for s in 1:S
             X_F_flat[s] += X_F_by_r[s, dr] * total_cost_r
         end
+        for k in 1:N_FOREIGN_SUPPLIERS
+            X_F_supplier_flat[k] += X_F_supplier_by_r[k, dr] * total_cost_r
+        end
     end
     c_tilde_r_full = zeros(R); c_tilde_r_full[DOWNSTREAM_REGIONS] = c_tilde_r
     Y_r_full       = zeros(R); Y_r_full[DOWNSTREAM_REGIONS]       = Y_r
 
     # X_F_by_r: foreign spending per unit of the buyer's cost (S × R_downstream), the
     # imported part of the intermediate share; X_F_flat: in the units of X_ls_flat.
-    network = (X_ls_flat = X_ls_flat, X_F_flat = X_F_flat, X_F_by_r = X_F_by_r, X_dom_by_r = X_dom_by_r,
+    network = (X_ls_flat = X_ls_flat, X_F_flat = X_F_flat, X_F_supplier_flat = X_F_supplier_flat,
+               X_F_by_r = X_F_by_r, X_F_supplier_by_r = X_F_supplier_by_r, X_dom_by_r = X_dom_by_r,
                c_tilde_r = c_tilde_r_full, Y_r = Y_r_full,
                linkages_flat = linkages_flat, foreign_won_flat = foreign_won_flat,
                sample_weights = sample_weights)
@@ -1054,9 +1094,10 @@ Blocks 1–6 (labour share, industry shares, π_r, [β_d ; β_κ], γ_{s,a}, Ḡ
 non-moment diagnostics. `N_fixed` pins the variety count (finite differences: N̂_s is a
 step function of θ). `perms` replaces the block-4 network permutations (default: the
 estimation's `cell_perms`), so a draw set other than the estimation's carries its own.
-The field `gamma_ls` holds the AREA-level shares γ (T_COL_DIM × S), foreign row included;
-`buyer_import_share` (R_d) the realised import share of each buyer's purchases from the importing sectors,
-matched exactly by the profile of ψ in closed form and reported, not targeted.
+The field `gamma_ls` holds the AREA-level shares γ (T_COL_DIM × S), foreign columns included
+(global and by country); `foreign_share` (S) the sector's import share; `buyer_import_share`
+(R_d) the realised import share of each buyer's purchases from the importing sectors, an
+untargeted outcome of the foreign geography (reported).
 """
 function compute_moments(network, params; N_fixed::Union{Nothing, Vector{Int}}=nothing,
                          perms::Union{Nothing, Vector{Matrix{Int32}}}=nothing)
@@ -1078,10 +1119,10 @@ function compute_moments(network, params; N_fixed::Union{Nothing, Vector{Int}}=n
     X_s = sum(X_ls, dims=1) .+ reshape(network.X_F_flat, 1, S)
     model_industry_share = X_s ./ sum(X_s)
 
-    # 5. Sourcing shares of total purchases: areas, and the import share on the foreign row
-    gamma_area = gamma_T_from_flows(X_ls, network.X_F_flat)
+    # 5. Sourcing shares of total purchases: areas, and each foreign supplier's share on its column
+    gamma_area = gamma_T_from_flows(X_ls, network.X_F_supplier_flat)
 
-    # 5b. Each buyer's import share of its intermediate purchases (the customs moment).
+    # 5b. Each buyer's import share of its purchases from the importing sectors (reported).
     buyer_import_share = buyer_import_shares(network)
 
     # 4b/6. Win counts → N̂_s (bisection) → Ḡ_s(0), Ḡ_s(K); all closed form in k.
@@ -1124,7 +1165,7 @@ function compute_moments(network, params; N_fixed::Union{Nothing, Vector{Int}}=n
     return (agg_labor_share = [model_labor_share], agg_industry_share = vec(model_industry_share),
             pi_r = pi_r, reg_coef = reg_coef, gamma_ls = gamma_area, G0 = G0,
             N_hat = N_hat, N_hat_free = N_hat_free, clamped = clamped, q_hat = q_hat,
-            q_french = q_french, foreign_share = gamma_area[FOREIGN_COL, :],
+            q_french = q_french, foreign_share = sector_import_share(gamma_area),
             buyer_import_share = buyer_import_share, G_curve = G_curve, k_counts = k_counts, k_foreign = k_foreign, n_draw = n_draw, reg_fail = reg_fail)
 end
 
@@ -1133,8 +1174,8 @@ end
 
 Imports over the buyer's purchases (domestic + imported) from the IMPORTING sectors
 (`FOREIGN_ACTIVE`), from the realised flows of `solve_network` (both per unit of the buyer's
-cost): the same concept as the profile's target (`buyer_import_targets`), so a fake world's
-shares play the customs shares; 0 for a buyer with no such purchases.
+cost); 0 for a buyer with no such purchases. Untargeted: its variation across buyers comes
+from the foreign geography (entry points, domestic distance, country shares).
 """
 function buyer_import_shares(network)
     imports_r  = vec(sum(network.X_F_by_r; dims = 1))
@@ -1244,5 +1285,5 @@ function granular_report(params; u_draws=U_DRAWS, sample_weights=SAMPLE_WEIGHTS,
             G0 = moments.G0, N_count = N_count, EK = expected_suppliers, G_curve = moments.G_curve,
             k_counts = moments.k_counts, k_foreign = moments.k_foreign, n_draw = moments.n_draw,
             q_french = moments.q_french, N_lo = N_lo, N_hi = N_hi, foreign_share = moments.foreign_share,
-            buyer_import_share = moments.buyer_import_share)
+            gamma_area = moments.gamma_ls, buyer_import_share = moments.buyer_import_share)
 end

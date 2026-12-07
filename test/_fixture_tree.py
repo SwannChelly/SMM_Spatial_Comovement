@@ -19,7 +19,11 @@ CATEGORY_DISTANCE = {4: 30.0, 5: 70.0, 6: 160.0, 7: 40.0}
 INTERNAL_DISTANCE = 12.0
 
 
-def build(seed=11, alpha=(0.4,), category_geometry=False):
+COUNTRIES = ["BE", "DE"]     # the foreign countries of the fixture (foreign_countries.csv)
+THETA_ALPHA_FOREIGN = 0.5    # theta alpha*, the elasticity of the foreign kernel
+
+
+def build(seed=11, alpha=(0.4,), category_geometry=False, foreign_geography=False):
     """`alpha` is the trade-cost block: one entry (the power law) or 3 segment elasticities
     (binned tau, block-4 specification 4); it is the only thing that sets N_TAU.
 
@@ -27,7 +31,11 @@ def build(seed=11, alpha=(0.4,), category_geometry=False):
     sample (needed by the knots of binned tau): all 8 ZE are simulated cells, ZE 4..7 are
     controls at CATEGORY_DISTANCE of their area's downstream ZE, the downstream ZE are at
     INTERNAL_DISTANCE of themselves and every other pair at least 250 km apart. The RNG
-    stream, the T layout and the observed suppliers are those of the default tree."""
+    stream, the T layout and the observed suppliers are those of the default tree.
+
+    `foreign_geography` gives sector 0 a foreign geography (two countries, COUNTRIES, entering
+    at ZE 2 and ZE 3, gamma* = (0.6, 0.4)): its global Phi^F is replaced by T_ps per country.
+    Default: every sector imports through ONE global supplier Phi^F_s, as before."""
     alpha = tuple(float(a) for a in alpha)
     S, R, R_D, coef_spec = 3, 8, 4, 4
     n_distance_coef = 3                      # ]0,50], ]50,100], >100 against the downstream ZE
@@ -84,6 +92,21 @@ def build(seed=11, alpha=(0.4,), category_geometry=False):
                    "has_sup": int(emp_gamma[s, r] > 0)}
                   for s in range(S) for r in range(R if category_geometry else 6)]).to_csv(f"{inp}/cells_ls.csv",
                                                                index=False)
+    # The foreign block (build_moments): theta alpha*, the countries, gamma*_ps, which sectors
+    # have a foreign geography and the entry distances (R, S, P; NaN where gamma* = 0).
+    P = len(COUNTRIES)
+    pd.DataFrame({"stats": ["theta_alpha_foreign"], "value": [THETA_ALPHA_FOREIGN]}).to_csv(
+        f"{inp}/foreign_parameters.csv", index=False)
+    pd.DataFrame({"PYOD": COUNTRIES}).to_csv(f"{inp}/foreign_countries.csv", index=False)
+    gamma_star = np.zeros((S, P)); geography = np.zeros(S, dtype=int)
+    entry_distance = np.full((R, S, P), np.nan)
+    if foreign_geography:
+        gamma_star[0] = [0.6, 0.4]; geography[0] = 1
+        for p, entry_zone in enumerate((2, 3)):
+            entry_distance[:, 0, p] = _D[entry_zone, :]
+    np.save(f"{inp}/gamma_ps.npy", gamma_star)
+    np.save(f"{inp}/foreign_geography_sector.npy", geography)
+    np.save(f"{inp}/entry_distance.npy", entry_distance)
     np.save(f"{run}/n_reg_coef.npy", np.array(coef_spec))
     np.save(f"{run}/n_tau.npy", np.array(len(alpha)))
 
@@ -94,16 +117,18 @@ def build(seed=11, alpha=(0.4,), category_geometry=False):
     for s in range(S):
         AA_ACTIVE[s, aa_of_ze[sup_cells[s]]] = True
     # T block in Julia's layout: per sector its active areas, then Phi^F_s (every sector
-    # imports here, domestic_share = 0.8), s-major. The area values are drawn exactly as
-    # before the foreign column existed and Phi^F from its own stream, so the Python
-    # economy (which has no foreign competitor) sees the same T.
+    # imports here, domestic_share = 0.8) or, with a foreign geography, T_ps per country,
+    # s-major. The area values are drawn exactly as before the foreign column existed and
+    # the foreign scales from their own streams.
     n_T = int(AA_ACTIVE.sum())
     head = np.concatenate([[0.31], rng.uniform(.2, .5, S), rng.uniform(.8, 1.2, R_D),
                            list(alpha), [KAPPA]])
     T_area = np.zeros((S, R_D)); T_area[AA_ACTIVE] = rng.lognormal(0, .3, n_T)
     phi_f = np.random.default_rng(99).lognormal(-1, .3, S)
-    T_blk = [np.append(T_area[s, AA_ACTIVE[s]], phi_f[s]) for s in range(S) if AA_ACTIVE[s].any()]
-    theta_hat = np.concatenate([head] + T_blk + [np.ones(R_D)])     # psi = 1 for every buyer
+    T_country = np.random.default_rng(98).lognormal(-1, .3, (S, P))
+    T_blk = [np.append(T_area[s, AA_ACTIVE[s]], T_country[s, gamma_star[s] > 0] if geography[s] else [phi_f[s]])
+             for s in range(S) if AA_ACTIVE[s].any()]
+    theta_hat = np.concatenate([head] + T_blk)
     np.save(f"{run}/step3/best_parameters_list.npy", theta_hat[:, None])
     np.save(f"{run}/step3/post_hoc_N_hat.npy", np.array([4, 7, 5]))
 

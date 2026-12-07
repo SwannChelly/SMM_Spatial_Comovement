@@ -305,6 +305,44 @@ print(f"6c ok  D_r's two channels: deviations add up, variance shares cost share
       f"{channels.attrs['share_cost_share']:+.2f} / leakage {channels.attrs['share_leakage']:+.2f}, "
       f"corr {channels.attrs['corr_channels']:+.2f} ({channels.attrs['dropped_economies']} buyer-economies with F_r = 1 dropped)")
 
+# --- 6d. the foreign geography: one supplier per country --------------------------
+#   Sector 0 of this fixture imports from two countries entering at different zones
+#   (`build(foreign_geography=True)`): buyer r sees country p at T_ps K_rps, K = d^(-theta alpha*)
+#   from the entry zone, so its import share varies across buyers. The loader lays the
+#   countries out as Julia does, the per-supplier scales add up to Phi^F_rs, the simulated
+#   import frequency matches the closed form, and a counterfactual holds it.
+TMP6d, KW6d = build_tree(foreign_geography=True)
+data6d = utils.load_granular_data("test", mu=2, parts=("core", "geography"), **KW6d)
+assert data6d["n_Tcol"] == data6d["n_AA"] + 1 + 2
+assert not data6d["T_ACTIVE"][0, data6d["n_AA"]] and data6d["T_ACTIVE"][0, data6d["n_AA"] + 1:].all()
+assert data6d["T_ACTIVE"][1:, data6d["n_AA"]].all() and not data6d["T_ACTIVE"][1:, data6d["n_AA"] + 1:].any()
+assert np.allclose(data6d["emp_gamma_T"][0, data6d["n_AA"] + 1:], data6d["foreign_share"][0] * np.array([0.6, 0.4]))
+assert [l for l in data6d["param_labels"] if l.startswith("TF[")] == ["TF[A-BE]", "TF[A-DE]"]
+assert [l for l in data6d["moment_labels"] if l.startswith("gamma_F[")] == ["gamma_F[A-BE]", "gamma_F[A-DE]"]
+estimate6d = utils.unpack_estimated_T(data6d)
+geom6d = utils.sourcing_geometry(data6d)
+sector0 = geom6d["by_sector"][0]
+assert np.allclose(sector0["foreign_scale_kr"].sum(axis=0), sector0["PhiF_r"], rtol=1e-14)
+assert np.allclose(estimate6d["PhiF_sr"][1:], estimate6d["PhiF"][1:, None])   # global sectors: common to buyers
+assert np.ptp(sector0["f"]) > 0.01, sector0["f"]                                # the geography moves f_rs
+xp6d = utils.extended_parameters(data6d, verbose=False)
+worst6d = 0.0
+for kw in ({}, {"equalise_T": True}):
+    econ6d = utils.simulate_economy(data6d, xp6d, n_rep=n6, seed=13, verbose=False,
+                                    geometry=utils.sourcing_geometry(data6d, **kw))
+    utils.economy_identities(econ6d, xp6d, verbose=False)
+    for s, blk in econ6d.items():
+        imp = (blk["winner"] == 0).astype(float)
+        f = geom6d["by_sector"][s]["f"]
+        worst6d = max(worst6d, float((np.abs(imp.mean(axis=0) - f) / np.sqrt(f * (1 - f) / imp.shape[0])).max()))
+assert worst6d < 5.0, worst6d
+shutil.rmtree(TMP6d, ignore_errors=True)
+print(f"6d ok  foreign geography: countries laid out as Julia's T columns (TF/gamma_F), the "
+      f"suppliers' scales add up to Phi^F_rs, f_rs of the spatial sector spans "
+      f"[{sector0['f'].min():.3f}, {sector0['f'].max():.3f}] across buyers, and the simulated "
+      f"import frequency matches it within {worst6d:.2f} binomial sd at the estimate and under "
+      f"equal T (held)")
+
 # --- 7. the two layers of comparative advantage, removed one at a time ---------------
 #   T_ls = T_a n_ls^kappa. kappa = kappa_hat is the estimate exactly; "area" at kappa = 0
 #   is the full equalisation; each regime holds f_rs at the estimate and moves rho.
