@@ -94,8 +94,6 @@ the statistics computed on it as on the real data:
   * `sales_shares` — downstream sales shares π_r (R_d), `DOWNSTREAM_REGIONS` order;
   * `labor_share`, `sector_shares` — the labour share and the sector shares (S) of
               intermediate spending (blocks 1–2), targets of the profile with `sales_shares`;
-  * `buyer_import_share` — each buyer's import share within its purchases from importing
-              sectors (R_d), reported only;
   * `ref_empty` — true when some sector's reference area wins nothing (the world cannot
               be normalised and is excluded).
 """
@@ -138,8 +136,7 @@ function draw_world(theta::AbstractVector, N_hat::Vector{Int}, seed::Integer)
     Y_downstream = network.Y_r[DOWNSTREAM_REGIONS]
     ref_empty = any(s -> T_REF_REGION[s] > 0 && gamma_area[T_REF_REGION[s], s] <= 0, 1:S)
     return (beta = beta, ok = ok, G = G, gamma = gamma_area, sales_shares = Y_downstream ./ sum(Y_downstream), ref_empty = ref_empty,
-            labor_share = labor_share(network.c_tilde_r, theta), sector_shares = X_s ./ sum(X_s),
-            buyer_import_share = buyer_import_shares(network))
+            labor_share = labor_share(network.c_tilde_r, theta), sector_shares = X_s ./ sum(X_s))
 end
 
 """

@@ -563,38 +563,6 @@ function aggregate_moment_residuals(chi_L, chi_s, A, T_ls::AbstractMatrix, tau::
 end
 
 """
-    buyer_import_fit(theta_vec) -> (model, total_share, foreign_scale, amplification) (each R_d,
-    `foreign_scale` S × R_d)
-
-The buyers' import shares in closed form at a level vector (expected prices, the spending
-weights of the full price solve): `model` = g_r, the import share within the buyer's purchases
-from the importing sectors (f̂_s > 0), and `total_share` = f_r, within all its purchases. With
-the foreign geography they vary across buyers through the entry points, the domestic leg
-d^{−θα*} and the country shares; with only global suppliers, through Φ^dom_rs alone. Not targeted.
-`foreign_scale` is Φ^F_rs (`foreign_scale_by_buyer`), and `amplification` the closed-form
-coefficient `D_r = 1 + (1 − ℓ_r) Σ_s s_rs (1 − f_rs)`: the sales of DOMESTIC suppliers generated
-by one euro of final demand for buyer r (imports leak abroad), on top of the buyer's own euro.
-"""
-function buyer_import_fit(theta_vec::AbstractVector)
-    chi_L, chi_s, A, alpha, T_vec, foreign_scale = unpack_params(theta_vec)
-    T_ls = reshape(collect(T_vec), S, R)
-    PhiF_sr = foreign_scale_by_buyer(foreign_scale)
-    prices = compute_prices_analytical(chi_L, chi_s, A, T_ls, build_tau(alpha); PhiF = PhiF_sr)
-    # Spending of buyer r on sector s, and the shares of its unit cost.
-    intermediate_share_r = (1 - chi_L) .* (prices.P_r ./ prices.c_r) .^ (1 - lambda)       # 1 − ℓ_r
-    s_rs = [chi_s[s] * (prices.P_sr[s, dr] / prices.P_r[dr])^(1 - nu) for s in 1:S, dr in 1:R_downstream]
-    omega_sr = s_rs .* reshape(intermediate_share_r .* prices.mu .* prices.Y_r, 1, :)
-    f_sr = [PhiF_sr[s, dr] > 0 ? PhiF_sr[s, dr] / prices.Phi[s, dr] : 0.0 for s in 1:S, dr in 1:R_downstream]
-    imports_r = vec(sum(omega_sr .* f_sr; dims = 1))
-    importable_r = [sum(omega_sr[s, dr] for s in 1:S if FOREIGN_ACTIVE[s]; init = 0.0) for dr in 1:R_downstream]
-    total_r = vec(sum(omega_sr; dims = 1))
-    model = [importable_r[dr] > 0 ? imports_r[dr] / importable_r[dr] : 0.0 for dr in 1:R_downstream]
-    total_share = [total_r[dr] > 0 ? imports_r[dr] / total_r[dr] : 0.0 for dr in 1:R_downstream]
-    amplification = 1 .+ intermediate_share_r .* vec(sum(s_rs .* (1 .- f_sr); dims = 1))
-    return (model = model, total_share = total_share, foreign_scale = PhiF_sr, amplification = amplification)
-end
-
-"""
     profile_theta(theta_vec) -> (theta_vec, converged, max_residual, iterations, alpha)
 
 The full level vector at the (α, κ) read from `theta_vec`: (χ^L, χ^s, A, T) come from

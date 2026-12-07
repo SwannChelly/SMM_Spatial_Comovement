@@ -138,8 +138,6 @@ for k in 1:N_FOREIGN_SUPPLIERS
             foreign_scale[k], g_theta[FOREIGN_SUPPLIER_COL[k], s], EMP_GAMMA_T[FOREIGN_SUPPLIER_COL[k], s])
 end
 check("closed-form foreign and area shares on target (1e-7)", profile.converged && max(import_error, gamma_error) < 1e-7)
-fit = buyer_import_fit(theta_vec)
-@printf("  buyers' import shares g_r: %s (sd %.4f)\n", string(round.(fit.model, digits = 3)), std(fit.model))
 
 # ── (4) Ricardian consistency ───────────────────────────────────────────────
 println("\n(4) Simulated import shares per (sector, buyer) and (country, buyer) vs closed form (20 000 i.i.d. draws)")

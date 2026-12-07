@@ -1095,9 +1095,7 @@ non-moment diagnostics. `N_fixed` pins the variety count (finite differences: N�
 step function of θ). `perms` replaces the block-4 network permutations (default: the
 estimation's `cell_perms`), so a draw set other than the estimation's carries its own.
 The field `gamma_ls` holds the AREA-level shares γ (T_COL_DIM × S), foreign columns included
-(global and by country); `foreign_share` (S) the sector's import share; `buyer_import_share`
-(R_d) the realised import share of each buyer's purchases from the importing sectors, an
-untargeted outcome of the foreign geography (reported).
+(global and by country); `foreign_share` (S) the sector's import share.
 """
 function compute_moments(network, params; N_fixed::Union{Nothing, Vector{Int}}=nothing,
                          perms::Union{Nothing, Vector{Matrix{Int32}}}=nothing)
@@ -1121,9 +1119,6 @@ function compute_moments(network, params; N_fixed::Union{Nothing, Vector{Int}}=n
 
     # 5. Sourcing shares of total purchases: areas, and each foreign supplier's share on its column
     gamma_area = gamma_T_from_flows(X_ls, network.X_F_supplier_flat)
-
-    # 5b. Each buyer's import share of its purchases from the importing sectors (reported).
-    buyer_import_share = buyer_import_shares(network)
 
     # 4b/6. Win counts → N̂_s (bisection) → Ḡ_s(0), Ḡ_s(K); all closed form in k.
     n_draw = size(linkages_flat, 1)
@@ -1166,22 +1161,7 @@ function compute_moments(network, params; N_fixed::Union{Nothing, Vector{Int}}=n
             pi_r = pi_r, reg_coef = reg_coef, gamma_ls = gamma_area, G0 = G0,
             N_hat = N_hat, N_hat_free = N_hat_free, clamped = clamped, q_hat = q_hat,
             q_french = q_french, foreign_share = sector_import_share(gamma_area),
-            buyer_import_share = buyer_import_share, G_curve = G_curve, k_counts = k_counts, k_foreign = k_foreign, n_draw = n_draw, reg_fail = reg_fail)
-end
-
-"""
-    buyer_import_shares(network) -> g_r (R_d)
-
-Imports over the buyer's purchases (domestic + imported) from the IMPORTING sectors
-(`FOREIGN_ACTIVE`), from the realised flows of `solve_network` (both per unit of the buyer's
-cost); 0 for a buyer with no such purchases. Untargeted: its variation across buyers comes
-from the foreign geography (entry points, domestic distance, country shares).
-"""
-function buyer_import_shares(network)
-    imports_r  = vec(sum(network.X_F_by_r; dims = 1))
-    importable_r = imports_r .+ [sum(network.X_dom_by_r[s, dr] for s in 1:S if FOREIGN_ACTIVE[s]; init = 0.0)
-                                 for dr in 1:R_downstream]
-    return [importable_r[dr] > 0 ? imports_r[dr] / importable_r[dr] : 0.0 for dr in 1:R_downstream]
+            G_curve = G_curve, k_counts = k_counts, k_foreign = k_foreign, n_draw = n_draw, reg_fail = reg_fail)
 end
 
 """
@@ -1285,5 +1265,5 @@ function granular_report(params; u_draws=U_DRAWS, sample_weights=SAMPLE_WEIGHTS,
             G0 = moments.G0, N_count = N_count, EK = expected_suppliers, G_curve = moments.G_curve,
             k_counts = moments.k_counts, k_foreign = moments.k_foreign, n_draw = moments.n_draw,
             q_french = moments.q_french, N_lo = N_lo, N_hi = N_hi, foreign_share = moments.foreign_share,
-            gamma_area = moments.gamma_ls, buyer_import_share = moments.buyer_import_share)
+            gamma_area = moments.gamma_ls)
 end

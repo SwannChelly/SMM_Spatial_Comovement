@@ -174,11 +174,10 @@ supplies, so the target is `L_s/(L_s + 1) · Ĝ_s(0)` (`G_TARGET`; the French-ce
 `G_K.csv` is `G_TARGET_FRANCE`). The fake worlds measure Ḡ_s(0) the same way. The count
 curve Ḡ_s(K) stays on French cells, as `G_K.csv`.
 
-**Buyers' import shares and amplification.** The buyers' import shares are not targeted
-(the customs shares are no longer read): they are predicted by the foreign geography and the
-domestic supplier pool, and reported per buyer with the domestic amplification
-`D_r = 1 + (1 − ℓ_r) Σ_s s_rs (1 − f_rs)` (`report.txt`, `granular_diagnostics`). The
-counterfactuals hold every buyer's import share at its estimate, so they move the domestic
+**Buyers' import shares.** The buyers' import shares are neither targeted nor reported by
+the Julia code (the customs shares are no longer read); they follow from the foreign
+geography and the domestic supplier pool (the Python reporting computes them, with the
+domestic amplification D_r, in `diffusion_lib`). The counterfactuals hold every buyer's import share at its estimate, so they move the domestic
 network only; α* stays fixed in them.
 
 1. **Step 1** — identity-weighted PSO over `[α ; κ]` on blocks 4–6. At each (α, κ), T and

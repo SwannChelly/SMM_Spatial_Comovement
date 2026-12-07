@@ -124,8 +124,6 @@ function generate_report(folder::String, params::Vector{Float64}; variable::Stri
             @printf(io, "%-10s Empirical: %8.3f | Simulated: %8.3f\n", SECTOR_NAMES[s], agg_industry_share[s], simulated[2][s])
         end
         print(io, foreign_supplier_table(params, simulated[5]))
-        println(io, "\n>> Buyers' import shares (predicted by the foreign geography and the domestic supplier pool; not targeted):")
-        print(io, buyer_import_table(params; simulated_share = granular === nothing ? nothing : granular.buyer_import_share))
         println(io, "\n>> Block 4 — cell-level cloglog:")
         for (i, lab) in enumerate(REG_COEF_LABELS)
             @printf(io, "%-10s Empirical: %8.3f | Simulated: %8.3f\n", lab, reg_coef[i], simulated[4][i])
@@ -215,7 +213,6 @@ networks / `β̂(E[y])`. Reporting only; never blocks estimation.
 function report_granular(theta::Vector{Float64}, folder::String; industry::String = "", label::String = "")
     try
         granular = granular_report(theta)
-        import_fit = buyer_import_fit(theta)
         mkpath(folder)
         lines = String[]
         push!(lines, "GRANULAR DIAGNOSTICS $(industry) $(label)")
@@ -229,8 +226,6 @@ function report_granular(theta::Vector{Float64}, folder::String; industry::Strin
         end
         push!(lines, "  N_LO = N^obs_s / (R_d q_FR), N_HI = N^obs_s / q_FR (q_FR: varieties won by France for ≥ 1 buyer); f: import share")
         push!(lines, rstrip(foreign_supplier_table(theta, granular.gamma_area)))
-        push!(lines, "  Buyers' import shares (not targeted):")
-        push!(lines, rstrip(buyer_import_table(theta; simulated_share = granular.buyer_import_share)))
         push!(lines, "  Block 4 (R = $R_CELL_REG networks, $(granular.reg_fail) failed fits)")
         push!(lines, @sprintf("  %-10s %10s %12s %10s %12s", "coef", "data", "E[β̂(y)]", "sd_j", "β̂(E[y])"))
         for (i, lab) in enumerate(REG_COEF_LABELS)
@@ -251,12 +246,7 @@ function report_granular(theta::Vector{Float64}, folder::String; industry::Strin
                  "N_count" => Float64.(granular.N_count), "q_hat" => Float64.(granular.q_hat),
                  "reg_coef_model" => Float64.(granular.reg_coef), "reg_coef_sd_reps" => Float64.(granular.reg_sd),
                  "reg_coef_expected" => Float64.(granular.beta_expected),
-                 "reg_fail" => [Float64(granular.reg_fail)], "EK" => Float64.(granular.EK),
-                 "import_share_fit" => import_fit.model,
-                 "import_share_total_fit" => import_fit.total_share,
-                 "import_share_fit_simulated" => Float64.(granular.buyer_import_share),
-                 "foreign_scale_by_buyer" => import_fit.foreign_scale,
-                 "amplification_r" => import_fit.amplification))
+                 "reg_fail" => [Float64(granular.reg_fail)], "EK" => Float64.(granular.EK)))
         return granular
     catch e
         @warn "granular diagnostics skipped: $e"
@@ -289,29 +279,6 @@ function foreign_supplier_table(params::AbstractVector, gamma_simulated::Abstrac
                     EMP_GAMMA_T[column, s], gamma_simulated[column, s], T_area[s, column])
         end
     end
-    return String(take!(io))
-end
-
-"""
-    buyer_import_table(params; simulated_share = nothing) -> String
-
-One row per buyer ZE: the model's import share g_r within the purchases from importing
-sectors in closed form (and on the estimation draws when `simulated_share` is given), the
-import share f_r in total purchases, and the closed-form amplification coefficient D_r (sales
-of domestic suppliers per euro of final demand, the buyer's own euro included). None of them
-is targeted: they vary across buyers through the foreign geography (entry points, the
-domestic leg d^{−θα*}, the country shares) and the domestic supplier pool Φ^dom_rs.
-"""
-function buyer_import_table(params::AbstractVector; simulated_share = nothing)
-    fit = buyer_import_fit(params)
-    io = IOBuffer()
-    @printf(io, "  %-10s %10s %10s %10s %8s\n", "buyer ZE", "g_r model", "g_r sim", "f_r total", "D_r")
-    for dr in 1:R_downstream
-        @printf(io, "  %-10s %10.4f %10s %10.4f %8.4f\n", BUYER_NAMES[dr], fit.model[dr],
-                simulated_share === nothing ? "-" : @sprintf("%.4f", simulated_share[dr]),
-                fit.total_share[dr], fit.amplification[dr])
-    end
-    @printf(io, "  g_r = imports / purchases from importing sectors; sd across buyers %.4f\n", std(fit.model))
     return String(take!(io))
 end
 
