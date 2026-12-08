@@ -2,9 +2,15 @@
 Amplification and the spatial diffusion of a downstream shock -- part of the library
 behind `tests_counterfactuals.ipynb`.
 
-The amplification coefficient D_r, the local share L_r(d) and its map, the counterfactual
-regimes, the sourcing barycentre, where the response LANDS (the incidence vector, its
-concentration and its commonality), and the input-output benchmark for D_r.
+The amplification coefficient D_r - 1, the local share L_r(d) and its map, the
+counterfactual regimes, the sourcing barycentre, where the response LANDS (the incidence
+vector, its concentration and its commonality), and the input-output benchmark for it.
+
+Convention: the AMPLIFICATION COEFFICIENT is `D_r - 1 = sum_l X_lr`, the upstream sales
+in FRENCH cells that one euro of final demand in region r generates -- the euro itself
+excluded. `D_r` (domestic, the euro included) stays the name of the model object
+(`econ.value["D_r"]`); the column `amplification` everywhere in this module is `D_r - 1`,
+and `amplification_total` is the whole intermediate bill `D_total_r - 1`.
 """
 
 import os
@@ -37,7 +43,7 @@ from utils import (
 # Amplification and the local share
 # ============================================================================
 
-# The two objects of Figure 6 — the amplification coefficient D_r and the share of
+# The two objects of Figure 6 — the amplification coefficient D_r - 1 and the share of
 # the upstream sales it generates that stays within a radius of the shock. Both are
 # read off the simulated firm-level economy, so `mu` selects them. The conventions
 # that set the LEVEL of D_r are in the markdown above; the radius is a free
@@ -130,7 +136,8 @@ def build_diffusion_frame(data, value_col="share", per_replication=False):
 def amplification_summary(data, radii=(AMPLIFICATION_RADIUS_KM,), value_col="share",
                           diffusion=None):
     """
-    One row per shocked downstream region: the amplification coefficient and the
+    One row per shocked downstream region: the amplification coefficient
+    `D_r - 1 = sum_l X_lr` (column `amplification`, equal to `upstream_sales`) and the
     share of the upstream sales it generates that stays within each radius.
 
     `radii` is a tuple, so 100 km and 200 km (or any other) come out of one pass.
@@ -140,7 +147,7 @@ def amplification_summary(data, radii=(AMPLIFICATION_RADIUS_KM,), value_col="sha
     summary = pd.DataFrame({
         "region": df.groupby("ze2010_downstream")["shocked_name"].first(),
         "upstream_sales": upstream_total,
-        "amplification": 1.0 + upstream_total,          # DOMESTIC: the parquet has French rows only
+        "amplification": upstream_total,                # D_r - 1, DOMESTIC: the parquet has French rows only
         "supplier_cells": df.assign(hit=df["upstream_sales"] > 0)
                             .groupby("ze2010_downstream")["hit"].sum(),
         "mean_upstream_distance": df.eval("upstream_sales * distance")
@@ -321,11 +328,11 @@ def counterfactual_amplification(data, regimes=CF_REGIMES, radii=None, value_col
         spread = float((amplification[list(frames)].max(axis=1) - amplification[list(frames)].min(axis=1)).max())
         headline_column = f"share_within_{int(radii[0])}km"
         if spread < 1e-9:
-            print(f"  [counterfactual] D_r is identical across regimes to {spread:.2e} "
+            print(f"  [counterfactual] D_r - 1 is identical across regimes to {spread:.2e} "
                   "-- because these frames hold the upstream spend fixed, not because "
                   "the model says so; see `amplification_decomposition`")
         else:
-            print(f"  [counterfactual] D_r RANGES {spread:.4f} across regimes: these "
+            print(f"  [counterfactual] D_r - 1 RANGES {spread:.4f} across regimes: these "
                   "frames come from re-solved economies, so the intermediate "
                   "expenditure share has responded")
     return detail
@@ -437,10 +444,10 @@ def amplification_decomposition(economies, regimes=None, radii=None,
 
     Returns one row per (regime, shocked region) with
 
-        amplification        D_r (DOMESTIC), from the regime's own value block -- channel (a)
-        amplification_total  1 + the total intermediate share, imports included
+        amplification        D_r - 1 (DOMESTIC), from the regime's own value block -- channel (a)
+        amplification_total  D_total_r - 1, the total intermediate share, imports included
         import_share         m_r, the import share of the intermediate bill, so that
-                             D_r - 1 = (amplification_total - 1)(1 - import_share)
+                             amplification = amplification_total * (1 - import_share)
         mean_upstream_distance, share_within_*km
                              the TOTAL effect, mix and geography both at the regime
         *_geography          the same statistics with the sector MIX held at the baseline,
@@ -485,10 +492,10 @@ def amplification_decomposition(economies, regimes=None, radii=None,
         for column in total_effect.columns:
             regime_rows[f"{column}_geography"] = geography_only[column]
             regime_rows[f"{column}_mix"] = mix_only[column]
-        regime_rows["amplification"] = econ.value["D_r"].mean(axis=0)
+        regime_rows["amplification"] = econ.value["D_r"].mean(axis=0) - 1.0         # D_r - 1
         D_total = econ.value.get("D_total_r", econ.value["D_r"])
         imports_r = econ.value["M_rs"].sum(axis=1) if "M_rs" in econ.value else np.zeros_like(D_total)
-        regime_rows["amplification_total"] = D_total.mean(axis=0)
+        regime_rows["amplification_total"] = D_total.mean(axis=0) - 1.0              # D_total_r - 1
         regime_rows["import_share"] = (imports_r / np.where(D_total > 1.0, D_total - 1.0, np.nan)).mean(axis=0)
         regime_rows["region"] = _region_labels(data_like).set_index("index")["ze2010_name"].reindex(buyers).to_numpy()
         regime_rows["regime"] = regime
@@ -509,7 +516,7 @@ def decomposition_report(detail, radii=None, baseline="Both forces"):
     amplification = detail["amplification"].unstack("regime")
     base_amp = amplification[baseline]
     print(f"  [decomposition] baseline = {baseline!r}; means across shocked regions\n")
-    print(f"    {'regime':<28s} {'D_r':>8s} {'dD_r':>8s} | "
+    print(f"    {'regime':<28s} {'D_r-1':>8s} {'d(D_r)':>8s} | "
           f"{'total':>8s} {'geogr.':>8s} {'mix':>8s} {'resid':>8s}   (share within "
           f"{int(radii[0])} km, deviation from baseline)")
     headline_column = f"share_within_{int(radii[0])}km"
@@ -527,9 +534,9 @@ def decomposition_report(detail, radii=None, baseline="Both forces"):
         total_share = detail["amplification_total"].unstack("regime")
         print("\n    domestic D_r - 1 = (total intermediate share) x (1 - leakage to imports):")
         for regime in amplification.columns:
-            intermediate_share, domestic_share = total_share[regime].mean() - 1.0, amplification[regime].mean() - 1.0
+            intermediate_share, domestic_share = total_share[regime].mean(), amplification[regime].mean()
             print(f"    {str(regime):<28s} {intermediate_share:8.4f}  x  (1 - {1.0 - domestic_share / intermediate_share:.4f})  =  {domestic_share:8.4f}")
-    print("\n    D_r moves through the LEVEL channel alone -- the labour-against-"
+    print("\n    D_r - 1 moves through the LEVEL channel alone -- the labour-against-"
           "intermediates\n    margin, which responds because equalising T raises P_r and "
           "lambda < 1 makes\n    the two complements. The counterfactuals hold every "
           "buyer's import share at\n    its estimate, so the leakage moves only with the "
@@ -755,17 +762,17 @@ def granularity_report(data, radii=None, value_col="share", verbose=True,
 
 def plot_amplification(data, value_col="share", summary=None, figsize=None,
                        save_to=None):
-    """Top panel of Figure 6: the amplification coefficient D_r, by commuting zone."""
+    """Top panel of Figure 6: the amplification coefficient D_r - 1, by commuting zone."""
     s = (amplification_summary(data, value_col=value_col) if summary is None
          else summary).sort_values("amplification")
     fig, ax = plt.subplots(figsize=figsize or (8, max(3.0, 0.28 * len(s))))
     ax.barh(s["region"].astype(str), s["amplification"], color=toulouse_color)
     set_name_axis_fontsize(ax, len(s))
-    ax.set_xlabel(r"Amplification measure $D_r$")
-    ax.set_xlim(left=1.0)
+    ax.set_xlabel(r"Amplification coefficient $D_r - 1$")
+    ax.set_xlim(left=0.0)
     ax.grid(alpha=0.2, axis="x")
     ax.set_title(f"{data['industry']}, " rf"$\hat\mu_{data['mu']}$"
-                 f"   mean $D_r$ = {s['amplification'].mean():.3f}", fontsize=fs(11))
+                 f"   mean $D_r - 1$ = {s['amplification'].mean():.3f}", fontsize=fs(11))
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
     fig.tight_layout()
@@ -1015,7 +1022,7 @@ def plot_amplification_channels(data, channels=None, figsize=None, save_to=None)
     ax.set_yticks(y)
     ax.set_yticklabels(order["region"].astype(str))
     set_name_axis_fontsize(ax, len(order))
-    ax.set_xlabel(r"Deviation of $D_r$ from the mean across zones")
+    ax.set_xlabel(r"Deviation of $D_r - 1$ from the mean across zones")
     ax.grid(alpha=0.2, axis="x")
     ax.set_title(f"{data['industry']}, " rf"$\hat\mu_{data['mu']}$"
                  f"   corr(channels) = {channels.attrs['corr_channels']:+.2f}", fontsize=fs(11))
@@ -1325,7 +1332,7 @@ def plot_amplification_vs_local(data, radius_km=AMPLIFICATION_RADIUS_KM,
         adjust_text(texts, ax=ax, arrowprops=dict(arrowstyle="-", lw=0.5, color="black"))
     except ImportError:
         pass
-    ax.set_xlabel(r"Amplification measure $D_r$")
+    ax.set_xlabel(r"Amplification coefficient $D_r - 1$")
     ax.set_ylabel(f"Share of upstream sales within {radius_km:g} km")
     ax.set_title(f"{data['industry']}, " rf"$\hat\mu_{data['mu']}$", fontsize=fs(11))
     _despine(ax)
@@ -1539,8 +1546,8 @@ def amplification_report(data, radii=None, value_col="share", out_folder=None, s
     except (FileNotFoundError, KeyError, ValueError) as e:
         print(f"  variety-count check skipped: {type(e).__name__}: {e}")
 
-    print(f"[{industry}, mu = {mu}]  mean D_r = {summary['amplification'].mean():.3f} "
-          f"(one euro of demand -> {summary['upstream_sales'].mean():.3f} upstream), "
+    print(f"[{industry}, mu = {mu}]  mean D_r - 1 = {summary['amplification'].mean():.3f} "
+          f"(French upstream sales per euro of final demand), "
           f"p90 = {summary['amplification'].quantile(0.9):.3f}")
     for radius in radii:
         column = f"share_within_{int(radius)}km"
@@ -1623,7 +1630,7 @@ def amplification_report(data, radii=None, value_col="share", out_folder=None, s
                 except (FileNotFoundError, KeyError, ValueError) as e:
                     print(f"  {_figure_name} skipped: {type(e).__name__}: {e}")
             print("\n  the shock with one force switched off "
-                  "(D_r is the same in every regime by construction):")
+                  "(D_r - 1 is the same in every regime by construction):")
             print(counterfactual_summary(data, regimes=regimes, radii=radii,
                                          detail=detail_table).round(3).to_string())
             print("\n  the distribution of d_r behind that mean, and how each force "
@@ -3174,8 +3181,9 @@ def io_downstream_column(data, io_folder=None, summary=None):
 def io_amplification_benchmark(data, summary=None, intermediate_share=None,
                                kinds=("dom",), io_folder=None, verbose=True):
     """
-    The model's D_r against the input-output benchmarks: the first round, and the whole
-    Leontief cascade — the latter on TWO supports, since restricting the economy to the
+    The model's amplification coefficient D_r - 1 against the input-output benchmarks,
+    read on the same footing (multiplier - 1: output induced UPSTREAM per euro of final
+    demand, the euro itself excluded): the first round, and the whole Leontief cascade — the latter on TWO supports, since restricting the economy to the
     modelled sectors is a judgement call rather than a fact.
 
       FULL     every A129 sector in the table: the true aggregate multiplier;
@@ -3183,6 +3191,9 @@ def io_amplification_benchmark(data, summary=None, intermediate_share=None,
                could in principle represent, so the honest ceiling for it.
 
     Returns a one-row-per-support table plus the per-sector multipliers for the figure.
+    `round1`, `rounds_2`, `leontief_total` are the IO multipliers (euro included, the IO
+    convention); `model_amplification` is D_r - 1, and the two ratios compare it with
+    `multiplier - 1`.
     """
     downstream_code = data["d"]                                    # C29A (auto) / C30C (aero)
     X = io_flow_matrix(data, kinds=kinds, io_folder=io_folder)
@@ -3220,20 +3231,21 @@ def io_amplification_benchmark(data, summary=None, intermediate_share=None,
     cov_tot = float(column_table.loc[column_table["modelled"], "total"].sum() / column_table["total"].sum())
     dom_share = float(column_table["dom"].sum() / column_table["total"].sum())
 
-    # the model side: D_r - 1 IS the intermediate share of downstream unit cost
+    # the model side: the amplification coefficient D_r - 1 IS the domestic intermediate
+    # share of downstream unit cost
     summary_table = amplification_summary(data) if summary is None else summary
-    D_mean = float(summary_table["amplification"].mean())
-    benchmark["model_D_r"] = D_mean
-    benchmark["captured_of_aggregate"] = (D_mean - 1.0) / (benchmark["leontief_total"] - 1.0)
-    benchmark["model_over_round1"] = (D_mean - 1.0) / (benchmark["round1"] - 1.0)
+    amplification_mean = float(summary_table["amplification"].mean())
+    benchmark["model_amplification"] = amplification_mean
+    benchmark["captured_of_aggregate"] = amplification_mean / (benchmark["leontief_total"] - 1.0)
+    benchmark["model_over_round1"] = amplification_mean / (benchmark["round1"] - 1.0)
     benchmark.attrs.update(intermediate_share=intermediate_share_used, downstream=downstream_code, kinds=tuple(kinds),
                      io_folder=X.attrs["io_folder"], per_sector=per_sector,
                      missing_sectors=missing, downstream_column=column_table,
                      scalar_m=scalar_m,
                      coverage_modelled_dom=cov_dom, coverage_modelled_total=cov_tot,
                      domestic_share_of_column=dom_share,
-                     implied_intermediate_share=D_mean - 1.0,
-                     implied_total_intermediate_share=(D_mean - 1.0) / cov_dom
+                     implied_intermediate_share=amplification_mean,
+                     implied_total_intermediate_share=amplification_mean / cov_dom
                      if cov_dom > 0 else np.nan,
                      data_intermediate_share=1.0 - float(data["agg_labor_share"]))
 
@@ -3241,13 +3253,13 @@ def io_amplification_benchmark(data, summary=None, intermediate_share=None,
         print(f"[{data['industry']}]  downstream industry {downstream_code}, TES from "
               f"{X.attrs['io_folder']} ({'+'.join(kinds)}), "
               f"intermediate share m = {intermediate_share_used if np.isscalar(intermediate_share_used) else 'per sector'}")
-        print(f"  model  : mean D_r = {D_mean:.3f}  -> the modelled domestic sectors are "
-              f"{D_mean - 1:.3f} of downstream unit cost")
+        print(f"  model  : mean D_r - 1 = {amplification_mean:.3f}  -> the modelled domestic "
+              f"sectors are {amplification_mean:.3f} of downstream unit cost")
         print(f"  IO     : those sectors are {100 * cov_dom:.1f}% of the industry's "
               f"DOMESTIC intermediate purchases ({100 * cov_tot:.1f}% of dom + imp; "
               f"the column is {100 * dom_share:.1f}% domestic)")
         print(f"           => implied TOTAL intermediate share of unit cost = "
-              f"{(D_mean - 1) / cov_dom:.3f}" if cov_dom > 0 else "")
+              f"{amplification_mean / cov_dom:.3f}" if cov_dom > 0 else "")
         print(f"           1 - aggregate labor share (the targeted moment) = "
               f"{1 - float(data['agg_labor_share']):.3f}")
         if scalar_m:
@@ -3257,9 +3269,9 @@ def io_amplification_benchmark(data, summary=None, intermediate_share=None,
                   "per-sector `intermediate_share` (value added / gross output) for an "
                   "informative comparison.")
         for support_label, r in benchmark.iterrows():
-            print(f"  IO {support_label:<6}: round 1 = {r['round1']:.3f}, "
-                  f"two rounds = {r['rounds_2']:.3f}, Leontief total = "
-                  f"{r['leontief_total']:.3f}   "
+            print(f"  IO {support_label:<6}: round 1 - 1 = {r['round1'] - 1:.3f}, "
+                  f"two rounds - 1 = {r['rounds_2'] - 1:.3f}, Leontief total - 1 = "
+                  f"{r['leontief_total'] - 1:.3f}   "
                   f"(model captures {100 * r['captured_of_aggregate']:.0f}% of the "
                   f"aggregate, {100 * r['model_over_round1']:.0f}% of round 1)")
         if missing:
@@ -3270,14 +3282,16 @@ def io_amplification_benchmark(data, summary=None, intermediate_share=None,
 
 def plot_io_benchmark(data, benchmark=None, figsize=None, save_to=None, **kw):
     """
-    Is D_r large? The distribution of the Leontief total multiplier across ALL sectors,
-    with the downstream industry, the model's mean D_r and the first-round benchmark
-    marked on it. A number is high or low relative to that distribution, not in itself.
+    Is D_r - 1 large? The distribution of the Leontief total multiplier minus one (upstream
+    output per euro of final demand) across ALL sectors, with the downstream industry, the
+    model's mean D_r - 1 and the first-round benchmark marked on it. A number is high or
+    low relative to that distribution, not in itself.
     """
     benchmark_table = io_amplification_benchmark(data, verbose=False, **kw) if benchmark is None \
         else benchmark
-    mult = benchmark_table.attrs["per_sector"]["full"]["total"].sort_values()
-    downstream_code, D_mean = benchmark_table.attrs["downstream"], float(benchmark_table["model_D_r"].iloc[0])
+    mult = benchmark_table.attrs["per_sector"]["full"]["total"].sort_values() - 1.0     # upstream part
+    downstream_code = benchmark_table.attrs["downstream"]
+    amplification_mean = float(benchmark_table["model_amplification"].iloc[0])
     if benchmark_table.attrs.get("scalar_m", False):
         print("plot_io_benchmark: the cross-sector distribution is degenerate under a "
               "common intermediate share (every sector at 1/(1-m)). The figure still "
@@ -3286,19 +3300,21 @@ def plot_io_benchmark(data, benchmark=None, figsize=None, save_to=None, **kw):
 
     fig, ax = plt.subplots(figsize=figsize or get_figsize(width_fraction=0.85, height_fraction=0.6))
     ax.plot(mult.to_numpy(), np.linspace(0, 1, len(mult)), color=sim_color, lw=1.6,
-            label="all A129 sectors (Leontief total)")
+            label="all A129 sectors (Leontief total $-$ 1)")
+    round1_upstream = float(benchmark_table.loc["full", "round1"]) - 1.0
     for line_x, line_color, legend_label in ((mult.get(downstream_code, np.nan), reference_color,
-                       f"{downstream_code} Leontief total = {mult.get(downstream_code, np.nan):.2f}"),
-                      (float(benchmark_table.loc["full", "round1"]), "0.45",
-                       f"{downstream_code} round 1 = {benchmark_table.loc['full', 'round1']:.2f}"),
-                      (D_mean, toulouse_color, rf"model mean $D_r$ = {D_mean:.2f}")):
+                       f"{downstream_code} Leontief total $-$ 1 = {mult.get(downstream_code, np.nan):.2f}"),
+                      (round1_upstream, "0.45",
+                       f"{downstream_code} round 1 $-$ 1 = {round1_upstream:.2f}"),
+                      (amplification_mean, toulouse_color,
+                       rf"model mean $D_r - 1$ = {amplification_mean:.2f}")):
         if np.isfinite(line_x):
             ax.axvline(line_x, color=line_color, linestyle="--", lw=1.3, label=legend_label)
-    percentile_rank = float((mult <= D_mean).mean())
-    ax.set_xlabel("Total output per euro of final demand")
+    percentile_rank = float((mult <= amplification_mean).mean())
+    ax.set_xlabel("Upstream output per euro of final demand")
     ax.set_ylabel("Share of sectors below")
     ax.set_title(f"{data['industry']}, " rf"$\hat\mu_{data['mu']}$"
-                 f"   model $D_r$ at the {100 * percentile_rank:.0f}th percentile of sectors",
+                 f"   model $D_r - 1$ at the {100 * percentile_rank:.0f}th percentile of sectors",
                  fontsize=fs(11))
     ax.legend(frameon=False, fontsize=fs(8), loc="lower right")
     _despine(ax)

@@ -87,8 +87,8 @@ for reg, (econ, dl) in regs.items():
     assert dl["suppliers"] is not None and len(dl["suppliers"]) > 0
     utils.economy_identities(econ, theta_plus, verbose=False)
     summ = diffusion_lib.amplification_summary(dl, radii=(200,))
-    # the identity the section quotes: D_r = 1 + sum over upstream cells
-    hand = 1.0 + econ.value["D_r"].mean(axis=0) - 1.0
+    # the identity the section quotes: D_r - 1 = sum over upstream cells
+    hand = econ.value["D_r"].mean(axis=0) - 1.0
     assert np.allclose(np.sort(summ["amplification"].to_numpy()), np.sort(hand),
                        rtol=1e-10), (summ["amplification"].to_numpy(), hand)
     D_of[reg] = float(summ["amplification"].mean())
@@ -180,7 +180,7 @@ amp = det["amplification"].unstack("regime")
 assert float(amp.max(axis=1).sub(amp.min(axis=1)).max()) > 1e-6, amp
 for lab, dl in ECON.items():
     assert np.allclose(amp[lab].to_numpy(),
-                       dl["economy"].value["D_r"].mean(axis=0), atol=1e-12)
+                       dl["economy"].value["D_r"].mean(axis=0) - 1.0, atol=1e-12)
 
 # (d) both channels are live: neither is identically the baseline under every regime
 moved = {}

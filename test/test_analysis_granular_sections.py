@@ -1116,7 +1116,7 @@ def gate_amplification():
 
     # ------------------------------------------------------------------ the summary
     summ = NS["amplification_summary"](data, radii=(100, 200), diffusion=diff)
-    assert np.allclose(summ["amplification"], 1.0 + TOTAL_INPUT_SHARE)
+    assert np.allclose(summ["amplification"], TOTAL_INPUT_SHARE)
     assert {"share_within_100km", "share_within_200km"} <= set(summ.columns)
     assert (summ["share_within_100km"] <= summ["share_within_200km"] + 1e-12).all()
     assert ((summ["share_within_200km"] >= 0) & (summ["share_within_200km"] <= 1)).all()
@@ -1210,7 +1210,7 @@ def gate_amplification():
     det = NS["counterfactual_amplification"](data, radii=(100, 200), diffusion=diff,
                                              frames=frames, verbose=False)
     amp = det["amplification"].unstack("regime")
-    assert np.allclose(amp.to_numpy(), 1.0 + TOTAL_INPUT_SHARE, atol=1e-12), amp
+    assert np.allclose(amp.to_numpy(), TOTAL_INPUT_SHARE, atol=1e-12), amp
     # the duplicate "Realised" row is gone -- every regime is a re-solved economy, so
     # the reported set is exactly CF_REGIMES and nothing else
     assert set(amp.columns) == set(NS["CF_REGIMES"]), list(amp.columns)
@@ -1235,7 +1235,7 @@ def gate_amplification():
             < uni.loc["Neither", "mean_upstream_distance"])
     assert (cfs.loc["Equal comparative advantage", "share_within_100km"]
             > uni.loc["Neither", "share_within_100km"])
-    assert np.allclose(cfs["amplification"].to_numpy(), 1.0 + TOTAL_INPUT_SHARE)
+    assert np.allclose(cfs["amplification"].to_numpy(), TOTAL_INPUT_SHARE)
 
     # and the allocation itself is the closed form, recomputed here from T and D without
     # going through `sourcing_geometry` — the independent path
@@ -1651,7 +1651,7 @@ def gate_amplification():
 
     per = NS["replication_summaries"](gdata, radii=(100, 200))
     assert per.index.get_level_values("replication").nunique() == B
-    assert np.allclose(per["amplification"].to_numpy(), 1.0 + TOTAL_INPUT_SHARE)
+    assert np.allclose(per["amplification"].to_numpy(), TOTAL_INPUT_SHARE)
     band = NS["granular_band"](gdata, radii=(100, 200))
     assert (band["n_replications"] == B).all()
     # D_r is linear in the euros, so it cannot move across realisations; the local share
@@ -1665,7 +1665,7 @@ def gate_amplification():
     # a ratio within a regime and would not, which is why D_r is what is asserted here.
     gdet = NS["counterfactual_amplification"](gdata, radii=(100,), verbose=False)
     g_amp = gdet["amplification"].unstack("regime")
-    assert np.allclose(g_amp.to_numpy(), 1.0 + TOTAL_INPUT_SHARE, atol=1e-9), \
+    assert np.allclose(g_amp.to_numpy(), TOTAL_INPUT_SHARE, atol=1e-9), \
         g_amp.describe()
     # --- the realised (finite-variety) incidence, and the Jensen directions -------
     # These are gated as INEQUALITIES with a known sign, not as numbers: n_eff is
