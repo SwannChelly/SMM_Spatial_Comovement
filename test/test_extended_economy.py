@@ -113,7 +113,10 @@ assert np.allclose(V["c_tilde_r"], h_c / XP["A"][None, :], atol=1e-13)
 # D_r is the closed form the section quotes; it follows ONLY because the two CES
 # identities collapse, so this single number fixes the whole expenditure chain
 h_D = 1 + (1 - XP["Omega_L"]) * (P_r / V["c_r"]) ** (1 - XP["lam"])
-assert np.allclose(V["D_r"], h_D, atol=1e-13)
+assert np.allclose(V["D_tot_r"], h_D, atol=1e-13)
+# no foreign competitor in this theta+: the whole bill is bought in France
+assert np.allclose(V["D_r"], V["D_tot_r"], atol=1e-13)
+assert (V["f_rs"] == 0).all() and (V["X_F_rs"] == 0).all()
 h_mix = XP["Omega_s"][None, :, None] * (P_sr / P_r[:, None, :]) ** (1 - XP["nu"])
 assert np.allclose(V["theta_rs"], h_mix, atol=1e-13)
 mu = XP["epsilon"] / (XP["epsilon"] - 1)
@@ -423,5 +426,85 @@ except KeyError:
 print("12 ok  economy_by_regime reads theta+ once and returns every regime with its own "
       "frame, N held fixed, the caller's data untouched, and the counterfactuals moving "
       "D_r where the two-route arrangement had to hold it at the baseline")
+
+# --- 13. the foreign competitor ---------------------------------------------------------
+# One foreign supplier per sector bids p^F = (-log(1-u^F)/Phi^F)^(1/theta) for each variety,
+# the same for every buyer, and wins where strictly cheaper than the best French cell.
+# Under Frechet the winner's identity is independent of the winning price, so a variety is
+# imported with probability f_rs = Phi^F_s / (sum_l T_l d_lr^(-theta alpha) + Phi^F_s) --
+# EXACTLY, whatever N_s -- and, by the same independence, that is also the expected share of
+# the sector's spending that goes abroad. Both are checked against the closed form computed
+# here from the fixture's primitives, along with the factorisation of the domestic D_r.
+PHIF = np.array([0.0, 0.3, 2.0])                  # sector 0 does not import
+XPF = dict(XP, PhiF=PHIF)
+BF = 400
+ef = simulate_economy(data, XPF, n_rep=BF, seed=5)
+resf = economy_identities(ef, XPF, verbose=False)
+assert max(resf.values()) < 1e-12, resf
+VF = ef.value
+f_cf = np.zeros((S, buyers.size))
+for s in range(S):
+    cells = np.flatnonzero(CELL_MASK[s])
+    psi = Tcell[s][:, None] * np.maximum(D[np.ix_(cells, buyers - 1)], 1.0) ** (-THETA * ALPHA)
+    f_cf[s] = PHIF[s] / (psi.sum(0) + PHIF[s])
+assert np.ptp(f_cf[2]) > 0.01, "the fixture must make the import share differ across buyers"
+worst_z = 0.0
+for s in range(S):
+    imp = np.isnan(ef[s]["winner"])                              # (B * N, buyer)
+    if PHIF[s] == 0:
+        assert not imp.any() and (VF["f_rs"][:, s] == 0).all()
+        continue
+    n = imp.shape[0]
+    z_freq = (imp.mean(0) - f_cf[s]) / np.sqrt(f_cf[s] * (1 - f_cf[s]) / n)
+    # the spending share: one draw per replication, independent across them
+    fs_ = VF["f_rs"][:, s]
+    z_val = (fs_.mean(0) - f_cf[s]) / (fs_.std(0, ddof=1) / np.sqrt(BF))
+    worst_z = max(worst_z, float(np.abs(z_freq).max()), float(np.abs(z_val).max()))
+    # imported varieties carry no French linkage and no productivity
+    assert (ef[s]["exp_val"][imp] == 0).all() and np.isnan(ef[s]["z"][imp]).all()
+assert worst_z < 4.5, worst_z
+# the domestic coefficient is the whole bill times the share bought in France, exactly
+F_r = (VF["theta_rs"] * VF["f_rs"]).sum(1)
+assert np.allclose(VF["D_r"] - 1, (VF["D_tot_r"] - 1) * (1 - F_r), atol=1e-14)
+assert (VF["D_r"] < VF["D_tot_r"]).all()
+assert np.allclose(VF["theta_dom_rs"].sum(1), 1.0, atol=1e-14)
+# the frame carries French linkages only: per (replication, buyer) it sums to D_r - 1
+fr = economy_frame(ef, XPF)
+tot = fr.groupby(["replication", "ze2010_downstream"])["share"].sum().unstack()
+assert np.allclose(tot.to_numpy(), VF["D_r"] - 1, atol=1e-13)
+assert fr["ze2010"].dtype.kind == "i" and (fr["ze2010"] >= 1).all()
+# no imports -> the economy is the one drawn before the foreign competitor existed, to the
+# bit: the foreign draw is only taken for an importing sector, so the stream is untouched
+e0a = simulate_economy(data, XP, n_rep=3, seed=9)
+e0b = simulate_economy(data, dict(XP, PhiF=np.zeros(S)), n_rep=3, seed=9)
+for s in range(S):
+    assert np.array_equal(e0a[s]["exp_val"], e0b[s]["exp_val"])
+    assert np.array_equal(e0a[s]["winner"], e0b[s]["winner"], equal_nan=True)
+# Julia's draws: with imports a cell matrix alone is refused, both together are accepted
+gs_, _ = _good_order(data)
+uu = np.random.default_rng(1).random((int(N_HAT.max()), gs_.size))
+try:
+    simulate_economy(data, XPF, u=[uu], n_rep=1)
+    raise AssertionError("cell draws without foreign draws were accepted")
+except ValueError:
+    pass
+uf = np.random.default_rng(2).random((int(N_HAT.max()), S))
+ej = simulate_economy(data, XPF, u=[uu], u_foreign=[uf], n_rep=1)
+# a hand recomputation of the import decision for sector 2 from those two matrices
+s = 2
+cells = np.flatnonzero(CELL_MASK[s]); N = int(N_HAT[s])
+cols = np.flatnonzero(gs_ == s)
+uc = uu[:N, cols]
+logz = np.log(Tcell[s])[None, :] / THETA - np.log(-np.log1p(-uc)) / THETA
+pd_ = np.exp((ALPHA * np.log(np.maximum(D[np.ix_(cells, buyers - 1)], 1.0)).T)[None]
+             - logz[:, None, :]).min(2)
+pF = PHIF[s] ** (-1 / THETA) * (-np.log1p(-uf[:N, s])) ** (1 / THETA)
+assert np.array_equal(np.isnan(ej[s]["winner"]), pF[:, None] < pd_)
+print(f"13 ok  the foreign competitor: imported varieties match Phi^F/Phi_rs in frequency "
+      f"and in spending share (worst |z| {worst_z:.2f}, the import share ranges "
+      f"{f_cf[2].min():.3f}-{f_cf[2].max():.3f} across buyers), D_r - 1 = "
+      f"(D_tot_r - 1)(1 - F_r) exactly, the frame keeps French linkages only, an economy "
+      f"without imports is drawn bit for bit as before, and Julia's foreign draws are "
+      f"required and used")
 
 print("\nall gates pass")

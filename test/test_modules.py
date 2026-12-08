@@ -143,12 +143,14 @@ print(f"3 ok  every regime is built from theta+ with no parquet in the tree; D_r
 # expenditure share. Equalising comparative advantage therefore changes how much leaves
 # for upstream, not only where it goes.
 #
-# What has to hold is the factorisation the three channels rest on, and it is EXACT:
+# What has to hold is the factorisation the channels rest on, and it is EXACT:
 #
-#     X_{lr} = (D_r - 1) * sum_s theta_{rs} * rho_{lrs},
+#     X_{lr} = (D_tot_r - 1) * sum_s theta_{rs} (1 - f_rs) rho_{lrs}
+#            = (D_r - 1)     * sum_s theta^dom_{rs} rho_{lrs},
 #
-# so D_r moves through the LEVEL channel alone, while L_r(d) and d_r are ratios in which
-# (D_r - 1) cancels and move through the sector MIX and the GEOGRAPHY alone.
+# so the domestic D_r moves through the LEVEL and FOREIGN channels alone, while L_r(d) and
+# d_r are ratios in which (D_r - 1) cancels and move through the domestic sector MIX and the
+# GEOGRAPHY alone. The fixture imports (domestic_share = 0.8), so f_rs > 0 here.
 RAD = 300
 # `economy_by_regime` hands back (economy, data_like); `reporting_data` the flattened
 # form. Normalise once so the gate reads the same either way.
@@ -160,13 +162,19 @@ col = f"share_within_{RAD}km"
 worst = 0.0
 for lab, dl in ECON.items():
     ec = dl["economy"]
-    D, th = ec.value["D_r"], ec.value["theta_rs"]
+    D, Dt = ec.value["D_r"], ec.value["D_tot_r"]
+    th, thd, f = ec.value["theta_rs"], ec.value["theta_dom_rs"], ec.value["f_rs"]
+    assert (f > 0).any(), "the fixture imports: some f_rs must be positive"
     for s in sorted(ec):
         rep_of = np.asarray(ec[s]["replication"])
         for b in range(ec.meta["n_rep"]):
             got = ec[s]["exp_val"][rep_of == b].sum(axis=0)
-            worst = max(worst, float(np.abs(got - th[b, s] * (D[b] - 1.0)).max()))
+            worst = max(worst, float(np.abs(got - thd[b, s] * (D[b] - 1.0)).max()),
+                        float(np.abs(got - th[b, s] * (1 - f[b, s]) * (Dt[b] - 1.0)).max()))
 assert worst < 1e-12, worst
+# and the coefficient is the whole bill times the French share, buyer by buyer
+assert np.allclose(det["amplification"],
+                   det["intermediate_share"] * (1 - det["import_share"]), atol=1e-12)
 
 # (b) the baseline row is its own reference: holding either channel at the baseline
 #     cannot move it

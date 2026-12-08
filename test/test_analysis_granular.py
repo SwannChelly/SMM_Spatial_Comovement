@@ -209,12 +209,16 @@ def _build_industry(ROOT, industry, sectors):
     sim_G0 = np.array([_gbar0(K_COUNTS[_cell_s == s], int(N_HAT[s])).mean()
                        for s in range(S)])
 
+    # the gamma block is Julia's (S, n_AA + 1): the areas, then the import share
+    # (FOREIGN_COL); every sector imports here (domestic_share < 1), and the planted
+    # import share closes each sector's row to one, as the model's gamma does
+    sim_f = 1.0 - domestic_share
     final = np.concatenate([sim_labor, sim_industry, sim_pi, sim_reg,
-                            sim_gamma_aa.ravel(), sim_G0])
+                            np.column_stack([sim_gamma_aa, sim_f]).ravel(), sim_G0])
     stages = np.column_stack([final * (0.7 + 0.15 * k) for k in range(N_STAGES - 1)] + [final])
     np.save(f"{RUN}/step1/best_simulated_moments.npy", stages * 0.95)
     np.save(f"{RUN}/step3/best_simulated_moments.npy", stages)
-    n_par = 1 + S + R_D + 1 + 1 + int(AA_ACTIVE.sum())      # ... alpha | kappa | T
+    n_par = 1 + S + R_D + 1 + 1 + int(AA_ACTIVE.sum()) + S  # ... alpha | kappa | T + Phi^F
     PAR = {st: RNG.random((n_par, N_STAGES)) + 0.1 for st in ("step1", "step3")}
     for st in PAR:
         np.save(f"{RUN}/{st}/best_parameters_list.npy", PAR[st])
@@ -225,8 +229,8 @@ def _build_industry(ROOT, industry, sectors):
     gam_free = AA_ACTIVE.copy()
     for s in range(S):
         gam_free[s, T_REF[s]] = False
-    n_gb = N_REG + 1 + int(gam_free.sum()) + S
-    n_mom_kept = 1 + (S - 1) + (R_D - 1) + N_REG + 1 + int(gam_free.sum()) + S
+    n_gb = N_REG + 1 + int(gam_free.sum()) + S + S           # + the S import shares
+    n_mom_kept = 1 + (S - 1) + (R_D - 1) + N_REG + 1 + int(gam_free.sum()) + S + S
 
     for st in ("step1", "step2", "step3"):
         np.savez(f"{RUN}/{st}/granular_diagnostics.npz",
@@ -282,9 +286,11 @@ def _build_industry(ROOT, industry, sectors):
     os.makedirs(SD, exist_ok=True)
     s_lbl = (["Omega_L"] + [f"Omega_s[{x}]" for x in sectors[1:]]
              + [f"A[{ze[down_idx[a]]}]" for a in range(1, R_D)] + ["alpha", "kappa"]
-             + [f"T[{x}]" for x in range(int(gam_free.sum()))] + [f"N_s[{x}]" for x in sectors])
-    s_kind = ([1.0] * (1 + (S - 1) + (R_D - 1)) + [2.0, 3.0] + [4.0] * int(gam_free.sum())
-              + [5.0] * S)
+             + [f"T[{x}]" for x in range(int(gam_free.sum()))]
+             + [f"PhiF[{x}]" for x in sectors] + [f"N_s[{x}]" for x in sectors])
+    # the T columns are the identified areas AND each sector's Phi^F (kind 4 in Julia)
+    s_kind = ([1.0] * (1 + (S - 1) + (R_D - 1)) + [2.0, 3.0]
+              + [4.0] * (int(gam_free.sum()) + S) + [5.0] * S)
     K_S = 4
     Jd = RNG.normal(size=(K_S, n_mom_kept, len(s_lbl)))
     Jd[:, :, -S:] = 0.0
@@ -331,7 +337,7 @@ def _build_industry(ROOT, industry, sectors):
         "CELL_MASK": CELL_MASK.tolist(),
         "T_REF_AA": T_REF.tolist(),
         "emp_gamma_aa": emp_gamma_aa.tolist(),
-        "sim_gamma_aa": sim_gamma_aa.tolist(),
+        "sim_gamma_aa": sim_gamma_aa.tolist(), "sim_f": sim_f.tolist(),
         "emp_pi_r": emp_pi_r.tolist(),
         "reg_coef": reg_coef_emp.tolist(),
         "G_target": G_target.tolist(),
@@ -340,7 +346,7 @@ def _build_industry(ROOT, industry, sectors):
                       "pi": sim_pi.tolist(), "reg": sim_reg.tolist(), "G0": sim_G0.tolist()},
         "domestic_share": domestic_share.tolist(),
         "agg_labor_share": agg_labor_share,
-        "n_gamma_kept": int(gam_free.sum()),
+        "n_gamma_kept": int(gam_free.sum()) + S,
         "industry": industry,
         "n_mom_kept": n_mom_kept,
         "ze": ze,
@@ -661,13 +667,14 @@ def run_checks(ns, ROOT, exp):
     print("\n=== 3. moment mask (must reproduce load_parameters.jl) ===")
     mask, S, nAA = d2["moment_mask"], d2["S"], d2["n_AA"]
     off_gam = 1 + S + len(exp["emp_pi_r"]) + exp["n_coef"] + 1      # + beta_kappa
-    gam_mask = mask[off_gam:off_gam + S * nAA].reshape(S, nAA)
-    free = np.array(exp["AA_ACTIVE"])
+    gam_mask = mask[off_gam:off_gam + S * (nAA + 1)].reshape(S, nAA + 1)
+    free = np.column_stack([np.array(exp["AA_ACTIVE"]), np.ones(S, dtype=bool)])
     for s in range(S):
         free[s, exp["T_REF_AA"][s]] = False
     check("first industry share dropped", not mask[1])
     check("first pi_r dropped", not mask[1 + S])
-    check("gamma mask = active & non-reference", (gam_mask == free).all())
+    check("gamma mask = active & non-reference, the import share of every importer kept",
+          (gam_mask == free).all())
     check("kept gamma count", int(gam_mask.sum()) == exp["n_gamma_kept"])
     check("G0 block never masked", mask[-S:].all())
     check("kept total = n_gb + labor + industry + pi_r pieces",
@@ -680,6 +687,9 @@ def run_checks(ns, ROOT, exp):
     check("pi_r", close(sim["emp_pi_r"], exp["sim_final"]["pi"]))
     check("reg_coef", close(sim["reg_coef"], exp["sim_final"]["reg"]))
     check("gamma (S x n_AA, s-major)", close(sim["gamma_aa"], exp["sim_gamma_aa"]))
+    check("import share (the foreign column)", close(sim["f_foreign"], exp["sim_f"])
+          and close(d2["empirical_moments_dict"]["f_foreign"],
+                    1 - np.array(exp["domestic_share"])))
     check("G0", close(sim["G0"], exp["sim_final"]["G0"]))
 
     d1 = ns["load_granular_data"]("test", mu=1, base=ROOT)
@@ -735,7 +745,8 @@ def run_checks(ns, ROOT, exp):
     print("\n=== 6. gamma scatter: reference reconstruction ===")
     x_free, y_free, x_ref, y_ref = ns["gamma_aa_points"](d2)
     emp_aa, sim_aa = np.array(exp["emp_gamma_aa"]), np.array(exp["sim_gamma_aa"])
-    check("free points = active & non-reference", x_free.size == exp["n_gamma_kept"])
+    free = free[:, :-1]                         # the areas; the import share is not drawn
+    check("free points = active & non-reference", x_free.size == exp["n_gamma_kept"] - S)
     check("free points carry the right values",
           close(sorted(x_free), sorted(emp_aa[free])) and close(sorted(y_free), sorted(sim_aa[free])))
     ref_x_expected = [emp_aa[s, exp["T_REF_AA"][s]] for s in range(S) if free[s].any()]
@@ -839,7 +850,7 @@ def run_checks(ns, ROOT, exp):
                  "emp_gamma_aa", "aa_names", "AA_ACTIVE", "G_target"):
         check(f"data['{name}'] present", name in g)
     check("empirical_moments is a column vector",
-          g["empirical_moments"].shape == (len(exp["emp_gamma_aa"]) * exp["n_AA"]
+          g["empirical_moments"].shape == (len(exp["emp_gamma_aa"]) * (exp["n_AA"] + 1)
                                            + 1 + exp["S"] + len(exp["emp_pi_r"])
                                            + exp["n_coef"] + 1 + exp["S"], 1))
     check("best_simulated_moments_dict keeps the stage axis LAST (old [..., K] layout)",

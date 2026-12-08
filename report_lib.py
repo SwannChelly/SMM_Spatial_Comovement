@@ -23,7 +23,7 @@ from utils import (
     EMPIRICAL_MEAN_LOG_D, NU_S_DEFAULT, THETA_DEFAULT,
     _despine, _read_named_value, fs, get_figsize, load_granular_data, pct,
     reference_color, set_name_axis_fontsize, sim_color, toulouse_color,
-    unpack_estimated_T,
+    t_active, unpack_estimated_T,
 )
 
 
@@ -325,12 +325,17 @@ def gamma_aa_points(data):
       * free      — active, non-reference (sector, AA) pairs, i.e. the moments that
                     actually enter the criterion;
       * reference — each sector's dropped reference area, RECONSTRUCTED from the
-                    within-sector adding-up constraint
-                        gamma_ref,s = domestic_share_s - sum_{a != ref} gamma_{s,a},
-                    applied to the SIMULATED gammas; its x is the observed share.
+                    within-sector adding-up constraint over TOTAL purchases
+                        gamma_ref,s = 1 - f_s - sum_{a != ref} gamma_{s,a},
+                    applied to the SIMULATED gammas and import share f_s (the foreign
+                    column); its x is the observed share.
+    The import shares themselves are moments too (`f_foreign`), not drawn here.
     """
     emp, sim = data["empirical_moments_dict"]["gamma_aa"], data["simulated_moments_dict"]["gamma_aa"]
-    S, ref, act, c = data["S"], data["T_REF_AA"], data["AA_ACTIVE"], data["domestic_share"]
+    S, ref, act = data["S"], data["T_REF_AA"], data["AA_ACTIVE"]
+    f_sim = data["simulated_moments_dict"].get("f_foreign")
+    c = (np.asarray(data["domestic_share"], dtype=float) if f_sim is None
+         else 1.0 - np.asarray(f_sim, dtype=float))          # the simulated domestic total
 
     free = act.copy()
     for s in range(S):
@@ -2330,7 +2335,7 @@ def theta_alpha(data):
     bp = np.asarray(bp, dtype=float).ravel()
     S, n_tau = data["S"], data["n_tau"]
     R_d = len(data["aa_names"])
-    expected = 1 + S + R_d + n_tau + 1 + int(data["AA_ACTIVE"].sum())   # + kappa
+    expected = 1 + S + R_d + n_tau + 1 + int(t_active(data).sum())   # + kappa, T + Phi^F
     if bp.size != expected:
         raise ValueError(f"best_params has {bp.size} entries, layout rebuilt here is "
                          f"{expected} — the run's flags and the ones passed here disagree.")
@@ -2597,11 +2602,9 @@ def attach_lambda(data, panel, min_distance_km=1.0):
     loader's `regional_wage` is the DOWNSTREAM wage and is a different object — it must not
     be used here.)
 
-    KNOWN APPROXIMATION. `Phi_{rs}` is summed over the modelled domestic cells only: the
-    foreign origin enters the model's own price index but is not recoverable from the
-    artefacts loaded here. Excluding it UNDERSTATES Phi, hence understates Lambda, hence
-    understates |eta_ext^struct| — the structural moment reported below is a lower bound in
-    that respect.
+    `Phi_{rs}` includes the foreign competitor, `Phi_rs = sum_l T_ls (w tau)^{-theta} +
+    Phi^F_s` (`unpack_estimated_T`'s `PhiF`): a domestic cell must beat the foreign bid too,
+    so leaving it out would understate Lambda and |eta_ext^struct|.
 
     Raises when the panel was built with an aggregating `firm_key`: a pooled firm's
     `productivity` is a mean of draws, and Lambda is not defined pair by pair for it.
@@ -2640,7 +2643,8 @@ def attach_lambda(data, panel, min_distance_km=1.0):
     T_ze = est["T_cell"]
     contrib = np.where(CELL_MASK[:, :, None], (T_ze[:, :, None]
                                                * wtau[None, :, :] ** (-theta)), 0.0)
-    Phi = contrib.sum(axis=1)                                 # (S, R) over origins
+    # + the foreign competitor, common to every buyer (zero where the sector does not import)
+    Phi = contrib.sum(axis=1) + np.asarray(est["PhiF"], dtype=float)[:, None]   # (S, R)
     Phi_minus = Phi[:, None, :] - contrib                     # (S, R_origin, R_buyer)
 
     s_idx = panel["A129"].to_numpy() - 1

@@ -11,6 +11,7 @@ import pandas as pd
 
 
 KAPPA = 0.3          # the density elasticity planted in theta_hat (after alpha)
+PHI_F = 0.5          # the foreign Frechet scale planted for every sector (raw, before the gauge)
 
 
 def build(seed=11):
@@ -71,8 +72,17 @@ def build(seed=11):
     for s in range(S):
         AA_ACTIVE[s, aa_of_ze[sup_cells[s]]] = True
     n_T = int(AA_ACTIVE.sum())
+    T_areas = rng.lognormal(0, .3, n_T)
+    # T block, s-major over (S, n_AA + 1): each sector's active areas, then its foreign
+    # competitor Phi^F_s (domestic_share = 0.8 < 1, so every sector imports). PHI_F is a
+    # constant, so the RNG stream is the one the fixture drew before imports existed.
+    T_block, k = [], 0
+    for s in range(S):
+        n_s = int(AA_ACTIVE[s].sum())
+        T_block += list(T_areas[k:k + n_s]) + [PHI_F]
+        k += n_s
     theta_hat = np.concatenate([[0.31], rng.uniform(.2, .5, S), rng.uniform(.8, 1.2, R_D),
-                                [0.4], [KAPPA], rng.lognormal(0, .3, n_T)])
+                                [0.4], [KAPPA], T_block])
     np.save(f"{run}/step3/best_parameters_list.npy", theta_hat[:, None])
     np.save(f"{run}/step3/post_hoc_N_hat.npy", np.array([4, 7, 5]))
 

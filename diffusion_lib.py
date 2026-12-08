@@ -6,10 +6,19 @@ The amplification coefficient D_r - 1, the local share L_r(d) and its map, the
 counterfactual regimes, the sourcing barycentre, where the response LANDS (the incidence
 vector, its concentration and its commonality), and the input-output benchmark for it.
 
-Convention: the AMPLIFICATION COEFFICIENT is `D_r - 1 = sum_l X_lr`, the upstream sales
-that one euro of final demand in region r generates -- the euro itself excluded. `D_r`
-(total sales per euro, the euro included) stays the name of the model object
-(`econ.value["D_r"]`); the column `amplification` everywhere in this module is `D_r - 1`.
+Convention: the AMPLIFICATION COEFFICIENT is `D_r - 1 = sum_l X_lr`, the FRENCH upstream
+sales that one euro of final demand in region r generates -- the euro itself excluded, and
+the imported part of the intermediate bill excluded. With one foreign competitor per sector
+(Phi^F_s) it factorises as
+
+    D_r - 1 = (D_tot_r - 1) * (1 - F_r),     F_r = sum_s theta_rs f_rs,
+
+`D_tot_r - 1 = (1-Omega_L)(P_r/c_r)^(1-lambda)` the whole intermediate bill and `f_rs` the
+import share of the buyer's purchases from sector s, `Phi^F_s/Phi_rs` in closed form. F_r
+is heterogeneous: a buyer with poor access to French suppliers (small domestic `Phi_rs`)
+imports more, so less of its euro stays in France. `econ.value["D_r"]` is this domestic
+`D_r` (as Julia's post-hoc prints it), `econ.value["D_tot_r"]` the whole bill; the column
+`amplification` everywhere in this module is `D_r - 1`.
 """
 
 import os
@@ -116,11 +125,18 @@ def build_diffusion_frame(data, value_col="share", per_replication=False):
 
 
 def amplification_summary(data, radii=(AMPLIFICATION_RADIUS_KM,), value_col="share",
-                          diffusion=None):
+                          diffusion=None, economy=None):
     """
-    One row per shocked downstream region: the amplification coefficient
+    One row per shocked downstream region: the (domestic) amplification coefficient
     `D_r - 1 = sum_l X_lr` (column `amplification`, equal to `upstream_sales`) and the
     share of the upstream sales it generates that stays within each radius.
+
+    Given the simulated `economy` the frame was built from, two columns say where the euro
+    went that does NOT show up as French upstream sales: `intermediate_share` =
+    `D_tot_r - 1`, the whole intermediate bill, and `import_share` = `F_r` =
+    1 - (D_r - 1)/(D_tot_r - 1), the part of it bought abroad. Omitted, `data["economy"]`
+    is used when the frame is `data`'s own (`diffusion=None`); a frame passed without its
+    economy gets no such column, since `data`'s economy need not be the one behind it.
 
     `radii` is a tuple, so 100 km and 200 km (or any other) come out of one pass.
     """
@@ -139,6 +155,13 @@ def amplification_summary(data, radii=(AMPLIFICATION_RADIUS_KM,), value_col="sha
         near = df.loc[df["distance"] <= d].groupby("ze2010_downstream")["upstream_sales"].sum()
         out[f"share_within_{int(d)}km"] = (near.reindex(out.index).fillna(0.0)
                                            / tot.replace(0, np.nan))
+    econ = economy if economy is not None else (data.get("economy") if diffusion is None
+                                                 else None)
+    if econ is not None and "D_tot_r" in econ.value:
+        buyers = np.asarray(econ.meta.get("value_buyers", econ.meta["buyers"])).astype(int)
+        bill = pd.Series(econ.value["D_tot_r"].mean(axis=0) - 1.0, index=buyers)
+        out["intermediate_share"] = bill.reindex(out.index).to_numpy()
+        out["import_share"] = 1.0 - out["amplification"] / out["intermediate_share"]
     out.attrs["value_col"] = value_col
     out.attrs["radii"] = tuple(radii)
     return out.sort_values("amplification", ascending=False)
@@ -366,21 +389,28 @@ def counterfactual_summary(data, regimes=CF_REGIMES, radii=None, value_col="shar
 # `simulate_economy` gives. The fixed-spend reallocation is kept, demoted to what it
 # actually is: one CHANNEL of the answer, not the answer.
 #
-# The three channels are EXACT, not an approximation, because the model factorises:
+# The channels are EXACT, not an approximation, because the model factorises:
 #
-#     X_{lr} = (D_r - 1) * sum_s theta_{rs} * rho_{lrs}
+#     X_{lr} = (D_tot_r - 1) * sum_s theta_{rs} (1 - f_{rs}) rho_{lrs}
+#            = (D_r - 1)     * sum_s theta^dom_{rs}        rho_{lrs}
 #
-# with `theta_rs` the sector's share of the intermediate bill (it sums to one over
-# sectors -- gated by `economy_identities`) and `rho` the within-sector geography. Hence
+# with `theta_rs` the sector's share of the whole intermediate bill (it sums to one over
+# sectors -- gated by `economy_identities`), `f_rs` the import share of the buyer's
+# purchases from sector s, `theta^dom_rs` the sector mix of its FRENCH purchases and `rho`
+# the within-sector geography of those purchases. Hence
 #
-#   (a) LEVEL       D_r - 1        how much of the euro leaves for upstream at all;
-#   (b) MIX         theta_rs       which upstream SECTORS it goes to;
+#   (a) LEVEL       D_tot_r - 1    how much of the euro leaves for intermediates at all;
+#   (a') FOREIGN    1 - F_r        how much of that stays in France, F_r = sum_s theta f;
+#   (b) MIX         theta^dom_rs   which upstream SECTORS the French part goes to;
 #   (c) GEOGRAPHY   rho_lrs        where inside a sector it lands.
 #
-# and each statistic is moved by a known subset of them. `D_r` moves through (a) ALONE.
-# `L_r(d)` and `d_r` are RATIOS in which `(D_r - 1)` cancels exactly, so they move through
+# and each statistic is moved by a known subset of them. The amplification coefficient
+# `D_r - 1 = (D_tot_r - 1)(1 - F_r)` moves through (a) and (a') ALONE -- the foreign
+# exposure is what makes it heterogeneous beyond the cost-share term. `L_r(d)` and `d_r`
+# are RATIOS over French sales in which `(D_r - 1)` cancels exactly, so they move through
 # (b) and (c) alone -- and (b) is a channel the fixed-spend route also shut down, since
-# equalising `T` changes relative sector price indices and sectors differ in geography.
+# equalising `T` changes relative sector price indices (and import shares, Phi^F_s being
+# held at its estimate) and sectors differ in geography.
 
 
 def _regime_profile(data, geom, mix, radii):
@@ -419,13 +449,17 @@ def amplification_decomposition(economies, regimes=None, radii=None,
 
     Returns one row per (regime, shocked region) with
 
-        amplification        D_r - 1, from the regime's own value block  -- channel (a) alone
+        amplification        D_r - 1, the DOMESTIC coefficient, from the regime's own
+                             value block = intermediate_share * (1 - import_share)
+                                                                     -- channels (a), (a')
+        intermediate_share   D_tot_r - 1, the whole intermediate bill  -- channel (a)
+        import_share         F_r = sum_s theta_rs f_rs                -- channel (a')
         mean_upstream_distance, share_within_*km
                              the TOTAL effect, mix and geography both at the regime
         *_geography          the same statistics with the sector MIX held at the baseline,
                              so only rho moves                       -- channel (c) alone
-        *_mix                with the geometry held at the baseline, so only theta moves
-                             -- channel (b) alone
+        *_mix                with the geometry held at the baseline, so only the domestic
+                             sector mix theta^dom moves          -- channel (b) alone
 
     `total - baseline` is not in general `geography + mix - 2*baseline`: the two channels
     interact through the weights, and the residual is reported by `decomposition_report`
@@ -451,7 +485,9 @@ def amplification_decomposition(economies, regimes=None, radii=None,
         kw = regs.get(lab, {"alpha": econ.meta.get("alpha"),
                             "equalise_T": econ.meta.get("equalise_T", False)})
         geo[lab] = sourcing_geometry(dl, **kw)
-        mix[lab] = econ.value["theta_rs"].mean(axis=0)          # (S, n_buyer)
+        # the mix of FRENCH purchases: the local share and the distance are statistics of
+        # French upstream sales, so the sectors are weighted by what each sells in France
+        mix[lab] = econ.value["theta_dom_rs"].mean(axis=0)      # (S, n_buyer)
 
     rows = []
     for lab, dl in economies.items():
@@ -464,7 +500,9 @@ def amplification_decomposition(economies, regimes=None, radii=None,
         for c in tot.columns:
             blk[f"{c}_geography"] = gch[c]
             blk[f"{c}_mix"] = mch[c]
-        blk["amplification"] = econ.value["D_r"].mean(axis=0) - 1.0      # D_r - 1
+        blk["amplification"] = econ.value["D_r"].mean(axis=0) - 1.0      # domestic D_r - 1
+        blk["intermediate_share"] = econ.value["D_tot_r"].mean(axis=0) - 1.0
+        blk["import_share"] = 1.0 - blk["amplification"] / blk["intermediate_share"]
         blk["region"] = _region_labels(dl).set_index("index")["ze2010_name"].reindex(buyers).to_numpy()
         blk["regime"] = lab
         rows.append(blk.reset_index())
@@ -484,6 +522,21 @@ def decomposition_report(detail, radii=None, baseline="Both forces"):
     amp = detail["amplification"].unstack("regime")
     base_amp = amp[baseline]
     print(f"  [decomposition] baseline = {baseline!r}; means across shocked regions\n")
+    if "intermediate_share" in detail.columns:
+        bill = detail["intermediate_share"].unstack("regime")
+        imp = detail["import_share"].unstack("regime")
+        print(f"    {'regime':<28s} {'D_r-1':>8s} {'bill':>8s} {'F_r':>8s} | "
+              f"{'dlog(D_r-1)':>11s} = {'dlog bill':>9s} + {'dlog(1-F)':>9s}   "
+              f"(F_r sd across buyers)")
+        for lab in amp.columns:
+            dl_a = float(np.log(amp[lab] / base_amp).mean())
+            dl_b = float(np.log(bill[lab] / bill[baseline]).mean())
+            print(f"    {str(lab):<28s} {amp[lab].mean():8.4f} {bill[lab].mean():8.4f} "
+                  f"{imp[lab].mean():8.4f} | {dl_a:+11.4f} = {dl_b:+9.4f} + "
+                  f"{dl_a - dl_b:+9.4f}   ({imp[lab].std():.4f})")
+        print("    the domestic coefficient is the whole bill times the share bought in "
+              "France;\n    F_r varies across buyers with their access to French "
+              "suppliers.\n")
     print(f"    {'regime':<28s} {'D_r-1':>8s} {'d(D_r)':>8s} | "
           f"{'total':>8s} {'geogr.':>8s} {'mix':>8s} {'resid':>8s}   (share within "
           f"{int(radii[0])} km, deviation from baseline)")
@@ -498,11 +551,12 @@ def decomposition_report(detail, radii=None, baseline="Both forces"):
         print(f"    {str(lab):<28s} {amp[lab].mean():8.4f} "
               f"{float((amp[lab] - base_amp).mean()):+8.4f} | "
               f"{d_tot:+8.4f} {d_geo:+8.4f} {d_mix:+8.4f} {d_tot - d_geo - d_mix:+8.4f}")
-    print("\n    D_r - 1 moves through the LEVEL channel alone -- the labour-against-"
-          "intermediates\n    margin, which responds because equalising T raises P_r and "
-          "lambda < 1 makes\n    the two complements. The local share is a ratio in which "
-          "(D_r - 1) cancels\n    exactly, so it moves through the sector MIX and the "
-          "within-sector GEOGRAPHY only.")
+    print("\n    D_r - 1 moves through the LEVEL channel (the labour-against-intermediates"
+          "\n    margin, which responds because equalising T raises P_r and lambda < 1 makes"
+          "\n    the two complements) and the FOREIGN channel (the import share, Phi^F_s held"
+          "\n    at its estimate) alone. The local share is a ratio over French sales in which"
+          "\n    (D_r - 1) cancels exactly, so it moves through the domestic sector MIX and"
+          " the\n    within-sector GEOGRAPHY only.")
 
 # --- The economy is FINITE-VARIETY, and the parquet has to say so ------------
 #
@@ -735,6 +789,47 @@ def plot_amplification(data, value_col="share", summary=None, figsize=None,
                  f"   mean $D_r - 1$ = {s['amplification'].mean():.3f}", fontsize=fs(11))
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
+    fig.tight_layout()
+    if save_to:
+        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
+        fig.savefig(save_to, bbox_inches="tight")
+    return ax
+
+
+def plot_amplification_vs_imports(data, summary=None, n_label=5, figsize=None,
+                                  save_to=None):
+    """
+    The domestic amplification coefficient against the buyer's import exposure F_r.
+
+    `D_r - 1 = (D_tot_r - 1)(1 - F_r)`: along a given intermediate bill the points fall on
+    a line through (1, 0), so the spread ACROSS that line is the cost-share term and the
+    spread ALONG it the foreign exposure. The dashed line is that relation at the mean
+    bill. Labelled: the `n_label` most and least exposed regions. Needs the summary's
+    `import_share`, i.e. a simulated economy (`reporting_data`).
+    """
+    s = (amplification_summary(data, economy=data.get("economy")) if summary is None
+         else summary).copy()
+    if "import_share" not in s.columns:
+        raise KeyError("no `import_share` in the summary: build it with the simulated "
+                       "economy (`amplification_summary(data, economy=data['economy'])`).")
+    fig, ax = plt.subplots(figsize=figsize or get_figsize(wf=0.8, hf=0.7))
+    ax.scatter(s["import_share"], s["amplification"], s=30, color=toulouse_color, alpha=0.8)
+    flagged = set(s.nsmallest(n_label, "import_share").index) | \
+        set(s.nlargest(n_label, "import_share").index)
+    texts = [ax.text(r["import_share"], r["amplification"], str(r["region"]), fontsize=fs(8))
+             for i, r in s.iterrows() if i in flagged]
+    try:
+        from adjustText import adjust_text
+        adjust_text(texts, ax=ax, arrowprops=dict(arrowstyle="-", lw=0.5, color="black"))
+    except ImportError:
+        pass
+    f = np.linspace(s["import_share"].min(), s["import_share"].max(), 50)
+    ax.plot(f, s["intermediate_share"].mean() * (1.0 - f), color=reference_color, ls="--",
+            lw=1.2, label=rf"$(D^{{tot}} - 1)(1 - F_r)$ at the mean bill")
+    ax.set_xlabel(r"Import share of the intermediate bill $F_r$")
+    ax.set_ylabel(r"Amplification coefficient $D_r - 1$")
+    ax.legend(frameon=False, fontsize=fs(8))
+    _despine(ax)
     fig.tight_layout()
     if save_to:
         os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
@@ -1188,7 +1283,8 @@ def amplification_report(data, radii=None, value_col="share", out_folder=None, s
     """
     radii = _DEFAULT_RADII if radii is None else tuple(radii)
     diff = build_diffusion_frame(data, value_col)
-    summ = amplification_summary(data, radii=radii, value_col=value_col, diffusion=diff)
+    summ = amplification_summary(data, radii=radii, value_col=value_col, diffusion=diff,
+                                 economy=data.get("economy"))
     prof = local_share_profile(data, value_col=value_col, diffusion=diff)
 
     ind, mu = data["industry"], data["mu"]
@@ -1210,8 +1306,14 @@ def amplification_report(data, radii=None, value_col="share", out_folder=None, s
         print(f"  variety-count check skipped: {type(e).__name__}: {e}")
 
     print(f"[{ind}, mu = {mu}]  mean D_r - 1 = {summ['amplification'].mean():.3f} "
-          f"(upstream sales per euro of final demand), "
+          f"(French upstream sales per euro of final demand), "
           f"p90 = {summ['amplification'].quantile(0.9):.3f}")
+    if "import_share" in summ.columns:
+        print(f"                 whole intermediate bill {summ['intermediate_share'].mean():.3f}"
+              f", of which imported F_r: mean {summ['import_share'].mean():.3f}, "
+              f"range [{summ['import_share'].min():.3f}, {summ['import_share'].max():.3f}]; "
+              f"corr(D_r - 1, F_r) = "
+              f"{summ[['amplification', 'import_share']].corr().iloc[0, 1]:+.2f}")
     for d in radii:
         c = f"share_within_{int(d)}km"
         print(f"                 share of upstream sales within {d:g} km: "
@@ -1227,6 +1329,11 @@ def amplification_report(data, radii=None, value_col="share", out_folder=None, s
     plot_amplification(data, summary=summ, save_to=tag("amplification"))
     if show:
         plt.show()
+    if "import_share" in summ.columns:
+        plot_amplification_vs_imports(data, summary=summ,
+                                      save_to=tag("amplification_vs_imports"))
+        if show:
+            plt.show()
     plot_local_share(data, radii=radii, summary=summ, save_to=tag("local_share"))
     if show:
         plt.show()
@@ -2910,6 +3017,8 @@ def io_amplification_benchmark(data, summary=None, intermediate_share=None,
                      implied_intermediate_share=amp_mean,
                      implied_total_intermediate_share=amp_mean / cov_dom
                      if cov_dom > 0 else np.nan,
+                     data_domestic_intermediate_share=(1.0 - float(data["agg_labor_share"]))
+                     * dom_share,
                      data_intermediate_share=1.0 - float(data["agg_labor_share"]))
 
     if verbose:
@@ -2921,10 +3030,12 @@ def io_amplification_benchmark(data, summary=None, intermediate_share=None,
         print(f"  IO     : those sectors are {100 * cov_dom:.1f}% of the industry's "
               f"DOMESTIC intermediate purchases ({100 * cov_tot:.1f}% of dom + imp; "
               f"the column is {100 * dom_share:.1f}% domestic)")
-        print(f"           => implied TOTAL intermediate share of unit cost = "
-              f"{amp_mean / cov_dom:.3f}" if cov_dom > 0 else "")
-        print(f"           1 - aggregate labor share (the targeted moment) = "
-              f"{1 - float(data['agg_labor_share']):.3f}")
+        print(f"           => implied DOMESTIC intermediate share of unit cost, all "
+              f"sectors = {amp_mean / cov_dom:.3f}" if cov_dom > 0 else "")
+        print(f"           against (1 - labor share) x domestic share of the column = "
+              f"{(1 - float(data['agg_labor_share'])) * dom_share:.3f} "
+              f"(1 - labor share alone, the targeted moment, = "
+              f"{1 - float(data['agg_labor_share']):.3f}, imports included)")
         if scalar_m:
             print("  NOTE: a COMMON intermediate share was used, so every sector's "
                   f"Leontief total is exactly 1/(1-m) = {1 / (1 - m):.3f} and the "
