@@ -4,7 +4,7 @@ Gates for the reporting sections, now in `utils.py`, `report_lib.py`,
   1. Identification / sensitivity  — the variety-count columns and the noise mask,
   2. Untargeted moment             — the PPML distance elasticity of comovement,
   3. Comparative advantage         — T against distance, within sector,
-  4. Amplification                 — D_r - 1 and the share of upstream sales within d km,
+  4. Amplification                 — D_r and the share of upstream sales within d km,
   5. IO benchmark                  — the TES parser and the Leontief multipliers.
 
 No Julia and no real data: each gate writes a synthetic run tree with the exact file
@@ -119,7 +119,7 @@ def gate_identification():
         "moment_block_names": ["Labor share", "Industry shares", "Downstream sales",
                                "Extensive margin", "Regional sourcing shares",
                                "Zero-supplier share"],
-        "param_block_names": ["Omega_L", "Industry shares", "Productivity",
+        "param_block_names": ["chi_L", "Industry shares", "Productivity",
                               "Trade cost", "Comparative advantage", "Variety count"],
         "moment_labels": [f"m{i}" for i in range(n_rows)],
         "param_labels": [f"p{i}" for i in range(n_par - S)]
@@ -138,8 +138,8 @@ def gate_identification():
     df = NS["identification_summary"](data)
     assert df["share_exact_zero"].loc["Extensive margin", "Variety count"] == 1.0
     assert df["share_above"].loc["Zero-supplier share", "Variety count"] > 0
-    assert df["share_readable"].loc["Labor share", "Omega_L"] < 1.0
-    assert df["share_live"].loc["Labor share", "Omega_L"] == 0.0   # large but unmeasured
+    assert df["share_readable"].loc["Labor share", "chi_L"] < 1.0
+    assert df["share_live"].loc["Labor share", "chi_L"] == 0.0   # large but unmeasured
     print("identification summary: structural zeros, weak channels and noise separated")
 
     # the channel figure must not let an unmeasurable entry produce a bar
@@ -355,7 +355,8 @@ def gate_untargeted():
               "step_dir": "step1", "folder": TMP, "input_folder": inp_l,
               "aa_names": ["a", "b", "c"], "aa_of_ze": aa_of_ze,
               "AA_ACTIVE": np.ones((S_l, 3), dtype=bool), "CELL_MASK": cell_mask,
-              "T_REF_AA": np.array([0, 0]), "best_params": bp_l,
+              "T_ACTIVE": np.hstack([np.ones((S_l, 3), dtype=bool), np.zeros((S_l, 1), dtype=bool)]),
+              "T_REF_AA": np.array([0, 0]), "best_params": bp_l, "emp_pi_r": np.full(R_d_l, 1.0 / R_d_l),
               "coefs": pd.DataFrame({"stat": ["theta"], "value": [th_l]}),
               "sector_names": ["s0", "s1"]}
 
@@ -501,14 +502,15 @@ def gate_untargeted():
     print("specification ladder: five rows, delta/gamma only, baseline reproduced")
 
     # theta*alpha is read off the RUN's own best_params, not carried in the markdown:
-    # layout [Omega_L(1) | Omega_s(S) | A(R_d) | alpha(N_TAU) | T(active (s,AA))]
+    # layout [chi_L(1) | chi_s(S) | A(R_d) | alpha(N_TAU) | kappa(1) | T(active (s,AA))]
     S_t, R_t, n_AA_t, alpha_t = 3, 4, 5, 0.37
     aa_active = np.zeros((S_t, n_AA_t), dtype=bool)
     aa_active[:, :2] = True
     bp = np.concatenate([[0.1], np.full(S_t, 0.2), np.full(R_t, 0.3), [alpha_t], [0.0],
                          np.full(int(aa_active.sum()), 1.0)])
     d_ta = {"best_params": bp, "S": S_t, "n_tau": 1, "aa_names": ["a"] * R_t,
-            "AA_ACTIVE": aa_active, "coefs": None, "folder": ".", "step_dir": "step1"}
+            "AA_ACTIVE": aa_active, "coefs": None, "folder": ".", "step_dir": "step1",
+            "T_ACTIVE": np.hstack([aa_active, np.zeros((S_t, 1), dtype=bool)])}
     assert abs(NS["theta_alpha"](d_ta) - NS["THETA_DEFAULT"] * alpha_t) < 1e-12
     try:                                   # a flag mismatch must be an error, not a number
         NS["theta_alpha"](dict(d_ta, best_params=bp[:-1]))
@@ -555,11 +557,11 @@ def gate_untargeted():
     gp["cluster"] = gp["cell"].astype(str)
     gp["sample_weight"] = 1.0
 
-    b_tot = float(NS["fepois_fit"](gp, "a_ir", fe=NS["BASELINE_FE"],
+    b_tot = float(NS["fepois_fit"](gp, "a_ir", fixed_effects=NS["BASELINE_FE"],
                                    cluster=None).coef()["log_distance"])
-    b_ext = float(NS["fepois_fit"](gp, "served", fe=NS["BASELINE_FE"],
+    b_ext = float(NS["fepois_fit"](gp, "served", fixed_effects=NS["BASELINE_FE"],
                                    cluster=None).coef()["log_distance"])
-    b_int = float(NS["fepois_fit"](gp[gp["a_ir"] > 0], "a_ir", fe=NS["BASELINE_FE"],
+    b_int = float(NS["fepois_fit"](gp[gp["a_ir"] > 0], "a_ir", fixed_effects=NS["BASELINE_FE"],
                                    cluster=None).coef()["log_distance"])
     print(f"\ngranular economy: theta*alpha = {th * al:.3f}, (1-nu_s)*alpha = "
           f"{(1 - nus) * al:.3f}")
@@ -597,7 +599,7 @@ def gate_untargeted():
     gp2["a_ir"] = gp2["X"] / gp2["SIREN"].map(gp2.groupby("SIREN")["X"].sum())
     gp2["served"] = (gp2["a_ir"] > 0).astype(float)
     gp2["sample_weight"] = 1.0
-    p_ext = float(NS["fepois_fit"](gp2, "served", fe=NS["BASELINE_FE"],
+    p_ext = float(NS["fepois_fit"](gp2, "served", fixed_effects=NS["BASELINE_FE"],
                                    cluster=None).coef()["log_distance"])
     assert abs(b_tot) > abs(b_ext + b_int) + 1e-3, (b_tot, b_ext + b_int)
     assert abs(p_ext) < abs(b_ext), (p_ext, b_ext)        # pooled cells serve everyone
@@ -652,12 +654,12 @@ def gate_comparative_advantage():
 
     n_T = int(AA_ACTIVE.sum())
     best_params = np.concatenate([
-        [0.4],                                     # Omega_L
-        rng.uniform(0.5, 1.5, S),                  # Omega_s
+        [0.4],                                     # chi_L
+        rng.uniform(0.5, 1.5, S),                  # chi_s
         rng.uniform(0.5, 1.5, n_AA),               # A (R_downstream == n_AA)
         [ALPHA],                                   # alpha
         [0.0],                                     # kappa = 0: T_ls = T_a
-        T_true[AA_ACTIVE],                         # T, s-major over (S, n_AA)
+        T_true[AA_ACTIVE],                         # T, s-major over (S, n_AA); no foreign supplier here
     ])
 
     # sector codes deliberately NOT in the model's 0..S order, so a table that comes
@@ -674,6 +676,7 @@ def gate_comparative_advantage():
         "france": pd.DataFrame({"ze2010": ze_codes,
                                 "ze2010_name": [f"Zone {c}" for c in ze_codes]}),
         "aa_of_ze": aa_of_ze, "AA_ACTIVE": AA_ACTIVE, "CELL_MASK": CELL_MASK,
+        "T_ACTIVE": np.hstack([AA_ACTIVE, np.zeros((S, 1), dtype=bool)]),   # no import here
         "T_REF_AA": T_REF_AA, "N_downstream": N_down,
         "emp_pi_r": rng.dirichlet(np.ones(n_AA)),
         # observed AA-level sourcing shares: what the Sinkhorn inversion targets, and
@@ -1002,15 +1005,28 @@ def gate_comparative_advantage():
     NS["plt"].close(ax_al.figure)
     print("spatial-alignment figure: the drawn line IS the reported slope, hubs named")
 
-    # a binned trade cost has no single elasticity and must say so
-    try:
-        bad = dict(data, n_tau=2,
-                   best_params=np.insert(best_params, 1 + S + n_AA + 1, 0.2))
-        NS["sourcing_geometry"](bad)
-    except ValueError as e:
-        print("\nexpected under N_TAU > 1:", str(e)[:70], "...")
-    else:
-        raise AssertionError("should have raised")
+    # Binned trade costs (N_TAU = K) go through the same geometry. With every alpha_k equal
+    # to alpha, ln tau = alpha (ln d - ln dbar_0): the shift is common to a buyer's
+    # origins, so rho must be the power law's EXACTLY; and alpha = 0 (scalar, broadcast
+    # to every segment) must remove distance altogether, as under the power law.
+    # The knots (mean ln d of each distance category) are given: this tree has no
+    # cells_ls.csv to rebuild the regression sample from.
+    K = 3
+    binned = dict(data, n_tau=K, n_coef=K, _tau_log_knots=np.log([12.0, 35.0, 75.0, 200.0]),
+                  best_params=np.insert(best_params, 1 + S + n_AA + 1, [ALPHA] * (K - 1)))
+    g1, gK = NS["sourcing_geometry"](data), NS["sourcing_geometry"](binned)
+    assert gK["alpha"].size == K and gK["knots"].size == K + 1
+    for s_ in g1["by_sector"]:
+        assert np.allclose(gK["by_sector"][s_]["rho"], g1["by_sector"][s_]["rho"],
+                           atol=1e-12), s_
+    assert np.isclose(gK["theta_alpha"], g1["theta_alpha"], rtol=1e-12)
+    g0 = NS["sourcing_geometry"](binned, alpha=0.0)
+    for s_, blk in g0["by_sector"].items():
+        assert np.allclose(blk["log_tau"], 0.0)
+        T_ = blk["T_cell"]
+        assert np.allclose(blk["rho"], (T_ / T_.sum())[:, None] * np.ones(blk["rho"].shape[1]))
+    print("binned tau: equal alpha_k reproduce the power law's rho to 1e-12; alpha = 0 "
+          "removes distance in every segment")
 
     print("\nALL OK")
 
@@ -1081,7 +1097,8 @@ def gate_amplification():
             "n_AA": n_AA, "n_tau": n_tau, "sector_names": [f"C{s}" for s in range(S)],
             "aa_names": [codes[a] for a in range(n_AA)], "aa_of_ze": aa_of_ze,
             "AA_ACTIVE": AA_ACTIVE, "CELL_MASK": CELL_MASK, "T_REF_AA": T_REF_AA,
-            "N_downstream": N_down, "best_params": best_params,
+            "T_ACTIVE": np.hstack([AA_ACTIVE, np.zeros((S, 1), dtype=bool)]),   # no import here
+            "N_downstream": N_down, "best_params": best_params, "emp_pi_r": np.full(R_d, 1.0 / R_d),
             "coefs": pd.DataFrame({"value": [1.0]})}     # no `theta` entry -> the default
 
     # ------------------------------------------------------------------- the frame
@@ -1099,7 +1116,7 @@ def gate_amplification():
 
     # ------------------------------------------------------------------ the summary
     summ = NS["amplification_summary"](data, radii=(100, 200), diffusion=diff)
-    assert np.allclose(summ["amplification"], TOTAL_INPUT_SHARE)     # D_r - 1
+    assert np.allclose(summ["amplification"], TOTAL_INPUT_SHARE)
     assert {"share_within_100km", "share_within_200km"} <= set(summ.columns)
     assert (summ["share_within_100km"] <= summ["share_within_200km"] + 1e-12).all()
     assert ((summ["share_within_200km"] >= 0) & (summ["share_within_200km"] <= 1)).all()
@@ -1108,7 +1125,7 @@ def gate_amplification():
         sub = diff[diff["ze2010_downstream"] == r]
         want = sub.loc[sub["distance"] <= 100, "upstream_sales"].sum() / sub["upstream_sales"].sum()
         assert abs(summ.loc[r, "share_within_100km"] - want) < 1e-12
-    print("summary: D_r - 1 = upstream sales; radii nested; shares match a direct count")
+    print("summary: D_r = 1 + upstream sales; radii nested; shares match a direct count")
     print(summ.round(3).to_string())
 
     # a radius beyond the country keeps everything; a radius of zero keeps only own region

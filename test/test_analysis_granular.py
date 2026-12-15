@@ -21,13 +21,16 @@ import matplotlib
 matplotlib.use("Agg")
 import numpy as np
 import pandas as pd
+import statsmodels.api as sm
+import pyfixest as pf
 
 RNG = np.random.default_rng(20260805)
 
 
 
 S, R, R_D = 4, 12, 3          # sectors, ZE, downstream regions (= n_AA)
-N_REG = 4
+N_REG = 3          # distance coefficients: ]0,50], ]50,100], >100 against the downstream ZE
+COEF_SPEC = 4      # block-4 specification, the suffix of the input files
 N_STAGES = 3
 
 
@@ -112,39 +115,61 @@ def _build_industry(ROOT, industry, sectors):
     np.save(f"{BASE}/emp_gamma_ls.npy", emp_gamma_ls)
     np.save(f"{BASE}/filter_N_upstream.npy", filter_N)
     np.save(f"{BASE}/domestic_share.npy", domestic_share)
+    # The foreign block with NO country (P = 0): every importing sector keeps one global
+    # supplier Phi^F_s, so the T layout is areas + the global column.
+    pd.DataFrame({"stats": ["theta_alpha_foreign"], "value": [0.5]}).to_csv(
+        f"{BASE}/foreign_parameters.csv", index=False)
+    pd.DataFrame({"PYOD": pd.Series([], dtype=str)}).to_csv(f"{BASE}/foreign_countries.csv", index=False)
+    np.save(f"{BASE}/gamma_ps.npy", np.zeros((S, 0)))
+    np.save(f"{BASE}/foreign_geography_sector.npy", np.zeros(S, dtype=int))
+    np.save(f"{BASE}/entry_distance.npy", np.zeros((R, S, 0)))
     np.save(f"{BASE}/N_downstream_per_region.npy", N_downstream)
     np.save(f"{BASE}/attraction_area_linkages.npy", AA_link)
+    # distances: the nearest downstream region of every ZE is its attraction area (as
+    # load_parameters.jl asserts), at distances spread over the distance categories; a
+    # downstream ZE is at 8 km from itself, the reference category. Own stream, so RNG
+    # is not consumed.
+    _near = np.array([8, 12, 60, 110, 160, 8, 30, 260, 75, 8, 40, 180], float)
+    _D = 400.0 + np.random.default_rng(5).uniform(0, 100, (R, R))
+    _D = (_D + _D.T) / 2
+    np.fill_diagonal(_D, 0.0)
+    for _l in range(R):
+        _j = down_idx[aa_of_ze[_l]]
+        _D[_l, _j] = _D[_j, _l] = _near[_l]
+    np.save(f"{BASE}/distances.npy", _D)
     # block 4 = [beta_d (N_REG) ; beta_kappa (1)], two files as the data notebook writes
-    reg_coef_emp = np.array([-0.35, -0.62, -0.81, -1.05, 0.48])
-    np.save(f"{BASE}/beta_d_{N_REG}.npy", reg_coef_emp[:N_REG])
-    np.save(f"{BASE}/beta_kappa_{N_REG}.npy", reg_coef_emp[N_REG:])
+    reg_coef_emp = np.array([-0.35, -0.62, -0.81, 0.48])
+    np.save(f"{BASE}/beta_d_{COEF_SPEC}.npy", reg_coef_emp[:N_REG])
+    np.save(f"{BASE}/beta_kappa_{COEF_SPEC}.npy", reg_coef_emp[N_REG:])
+    # data covariance of block 4 (cluster-robust in the data notebook); first industry
+    # only, so the second exercises the no-file path. Deterministic: RNG is not consumed.
+    reg_coef_se = np.array([0.08, 0.10, 0.12, 0.05])
+    reg_coef_cov = 0.3 * np.outer(reg_coef_se, reg_coef_se) + 0.7 * np.diag(reg_coef_se ** 2)
+    if industry == "test":
+        np.save(f"{BASE}/beta_cov_{COEF_SPEC}.npy", reg_coef_cov)
 
     # ---- G_K.csv --------------------------------------------------------------
-    # G = Pr(K_ls <= K), so the curve must be non-decreasing in K and bounded by 1:
-    # the reporting reads K = 0 as the targeted moment and K >= 1 as the untargeted
-    # continuation, and both are checked for monotonicity.
+    # As the data pipeline writes it (`t_G`): G = Pr(K_ls == K), the pmf, and G_cs
+    # its cumulative sum. K = 0 is the targeted moment, K >= 1 the untargeted shape.
     G_target = np.array([0.30, 0.45, 0.20, 0.55])
     N_sup = np.array([40, 26, 51, 18])
     K_ROWS = 4
-    G_curve_emp = np.minimum(1.0, G_target[:, None] + 0.1 * np.arange(K_ROWS)[None, :])
+    # decreasing in K in some sectors, which a CDF could not be
+    G_pmf_true = G_target[:, None] * np.array([1.0, 0.8, 0.5, 0.25])[None, :] \
+        + np.array([0.0, 0.10, 0.05, 0.02])[None, :]
+    G_curve_emp = G_pmf_true
     rows = []
     for s in range(S):
         for k in range(K_ROWS):
             # Real column layout: group, A129, G, K, N_supplier_s — `G` is the value
             # column, G = Pr(K_ls <= K), and the K = 0 row is the targeted moment.
             rows.append({"group": s + 1, "A129": sectors[s], "G": G_curve_emp[s, k],
+                         "G_cs": G_curve_emp[s, :k + 1].sum(),
                          "K": k, "N_supplier_s": N_sup[s]})
     pd.DataFrame(rows).to_csv(f"{BASE}/G_K.csv", index=False)
 
-    # ---- G_K_var.csv: bootstrap variance of the INCREMENTS p_s(K) --------------
-    # Optional file. Its K = 0 column is the SAME object as the G block of Sigma_data
-    # (p_s(0) = G_s(0)), which is what makes it a free consistency check rather than an
-    # extra assumption — planted consistent here, and deliberately broken in one gate.
-    G_pmf_emp = np.diff(G_curve_emp, axis=1, prepend=0.0)
-    G_pmf_se  = np.array([0.03, 0.05, 0.02, 0.04])[:, None] * (1.0 + 0.2 * np.arange(K_ROWS))
-    pd.DataFrame([{"A129": sectors[s], "K": k, "var": G_pmf_se[s, k] ** 2}
-                  for s in range(S) for k in range(K_ROWS)]
-                 ).to_csv(f"{BASE}/G_K_var.csv", index=False)
+    # No G_K_var.csv: the empirical G carries no interval and the file is not read.
+    G_pmf_emp = G_curve_emp
 
     # ---- the model-side structures the loader must rebuild ---------------------
     supplier = (filter_N == 1) & (emp_gamma_ls > 0)
@@ -162,6 +187,12 @@ def _build_industry(ROOT, industry, sectors):
         act = np.flatnonzero(AA_ACTIVE[s])
         T_REF[s] = act[np.argmax(emp_gamma_aa[s, act])]
 
+    # the foreign competitor (load_parameters.jl): f_s = 1 - domestic_share, a last T
+    # column Phi^F_s and a foreign row of the gamma block for every importing sector
+    foreign_share = 1.0 - domestic_share
+    FOREIGN_ACTIVE = (foreign_share > 1e-12) & AA_ACTIVE.any(axis=1)
+    T_ACTIVE = np.hstack([AA_ACTIVE, FOREIGN_ACTIVE[:, None]])
+
     # cells_ls.csv: n_ls (establishments) and has_sup on every simulated cell
     N_LS = RNG.integers(1, 40, (S, R))
     pd.DataFrame([{"A129": sectors[s], "ze2010": int(ze[r]), "n_ls": int(N_LS[s, r]),
@@ -173,13 +204,15 @@ def _build_industry(ROOT, industry, sectors):
     emp_pi_r = emp_pi_r / emp_pi_r.sum()
 
     # ---- the SIMULATED moment vector, with a KNOWN answer ---------------------
-    # gamma: per sector, an active-only split of domestic_share[s] -> the
-    # reconstruction  gamma_ref = c_s - sum_{a != ref}  must return sim[s, ref] exactly.
+    # gamma: per sector, a simulated import share f_s near the target and an active-only
+    # split of 1 - f_s over the areas -> the reconstruction on total purchases
+    # gamma_ref = 1 - f_s - sum_{a != ref}  must return sim[s, ref] exactly.
+    sim_foreign = np.where(FOREIGN_ACTIVE, foreign_share * RNG.uniform(0.9, 1.1, S), 0.0)
     sim_gamma_aa = np.zeros((S, R_D))
     for s in range(S):
         act = np.flatnonzero(AA_ACTIVE[s])
         w = RNG.uniform(0.3, 1.0, act.size)
-        sim_gamma_aa[s, act] = w / w.sum() * domestic_share[s]
+        sim_gamma_aa[s, act] = w / w.sum() * (1.0 - sim_foreign[s])
 
     sim_labor = np.array([agg_labor_share * 1.05])
     sim_industry = agg_industry_share * RNG.uniform(0.9, 1.1, S)
@@ -206,31 +239,38 @@ def _build_industry(ROOT, industry, sectors):
         return out
 
     _cell_s = np.flatnonzero(CELL_MASK.ravel(order="F")) % S
-    sim_G0 = np.array([_gbar0(K_COUNTS[_cell_s == s], int(N_HAT[s])).mean()
-                       for s in range(S)])
+    sim_G0_france = np.array([_gbar0(K_COUNTS[_cell_s == s], int(N_HAT[s])).mean()
+                              for s in range(S)])
+    # Block 6 counts the rest of the world as region L_s + 1 in importing sectors
+    # (load_parameters.jl / model_CP.jl `gbar_sector(...; k_foreign)`): plant its win
+    # counts so its empty probability (1 - q^F)^N is not negligible, from an own stream
+    # so every other planted number is unchanged.
+    ROW_IN_G = FOREIGN_ACTIVE.copy()
+    N_CELLS_S = CELL_MASK.sum(axis=1)
+    K_FOREIGN = np.random.default_rng(4242).integers(0, 12, S)
+    row_empty = _gbar0(K_FOREIGN, N_HAT)
+    sim_G0 = np.where(ROW_IN_G, (N_CELLS_S * sim_G0_france + row_empty) / (N_CELLS_S + 1.0),
+                      sim_G0_france)
+    G_target_row = np.where(ROW_IN_G, N_CELLS_S / (N_CELLS_S + 1.0) * G_target, G_target)
 
-    # the gamma block is Julia's (S, n_AA + 1): the areas, then the import share
-    # (FOREIGN_COL); every sector imports here (domestic_share < 1), and the planted
-    # import share closes each sector's row to one, as the model's gamma does
-    sim_f = 1.0 - domestic_share
     final = np.concatenate([sim_labor, sim_industry, sim_pi, sim_reg,
-                            np.column_stack([sim_gamma_aa, sim_f]).ravel(), sim_G0])
+                            np.hstack([sim_gamma_aa, sim_foreign[:, None]]).ravel(), sim_G0])
     stages = np.column_stack([final * (0.7 + 0.15 * k) for k in range(N_STAGES - 1)] + [final])
     np.save(f"{RUN}/step1/best_simulated_moments.npy", stages * 0.95)
     np.save(f"{RUN}/step3/best_simulated_moments.npy", stages)
-    n_par = 1 + S + R_D + 1 + 1 + int(AA_ACTIVE.sum()) + S  # ... alpha | kappa | T + Phi^F
+    n_par = 1 + S + R_D + 1 + 1 + int(T_ACTIVE.sum())       # ... alpha | kappa | T (+ Phi^F)
     PAR = {st: RNG.random((n_par, N_STAGES)) + 0.1 for st in ("step1", "step3")}
     for st in PAR:
         np.save(f"{RUN}/{st}/best_parameters_list.npy", PAR[st])
 
-    np.save(f"{RUN}/n_reg_coef.npy", np.array(N_REG))
+    np.save(f"{RUN}/n_reg_coef.npy", np.array(COEF_SPEC))
     np.save(f"{RUN}/n_tau.npy", np.array(1))
 
-    gam_free = AA_ACTIVE.copy()
+    gam_free = T_ACTIVE.copy()                              # areas + foreign, minus references
     for s in range(S):
         gam_free[s, T_REF[s]] = False
-    n_gb = N_REG + 1 + int(gam_free.sum()) + S + S           # + the S import shares
-    n_mom_kept = 1 + (S - 1) + (R_D - 1) + N_REG + 1 + int(gam_free.sum()) + S + S
+    n_gb = N_REG + 1 + int(gam_free.sum()) + S
+    n_mom_kept = 1 + (S - 1) + (R_D - 1) + N_REG + 1 + int(gam_free.sum()) + S
 
     for st in ("step1", "step2", "step3"):
         np.savez(f"{RUN}/{st}/granular_diagnostics.npz",
@@ -238,7 +278,9 @@ def _build_industry(ROOT, industry, sectors):
                  N_LO=np.array([14.0, 9.0, 17.0, 6.0]),
                  N_HI=N_sup.astype(float),
                  clamped=np.array([0.0, 0.0, 0.0, -1.0]),
-                 G0_fit=sim_G0, G0_target=G_target,
+                 G0_fit=sim_G0, G0_target=G_target_row, G0_target_france=G_target,
+                 row_in_G=ROW_IN_G.astype(float), k_foreign=K_FOREIGN.astype(float),
+                 n_draw=np.array([float(N_RHO)]),
                  N_count=np.array([690.0, 120.0, 55.0, 33.0]),
                  q_hat=q_hat_plant, EK=RNG.uniform(0.1, 3, S),
                  reg_coef_model=sim_reg, reg_coef_sd_reps=np.abs(sim_reg) * 0.1,
@@ -253,13 +295,13 @@ def _build_industry(ROOT, industry, sectors):
     np.savez(f"{RUN}/step2/world_residuals.npz", e=e, beta_world=beta_sim_w + e,
              beta_sim=beta_sim_w, N_hat_world=np.tile(N_HAT, (B_W, 1)).astype(float),
              N_hat=N_HAT.astype(float), e_data=reg_coef_emp - sim_reg * 0.95,
-             G_world=np.clip(G_target[None, :] + RNG.normal(0, 0.03, (B_W, S)), 0, 1))
+             G_world=np.clip(G_target_row[None, :] + RNG.normal(0, 0.03, (B_W, S)), 0, 1))
     np.save(f"{RUN}/step2/Omega_world.npy", Omega_w)
     np.save(f"{RUN}/step2/W_world.npy", np.linalg.inv(Omega_w))
 
     # ---- inference from fake worlds: step2 (theta_1, W = I) and step3 (theta_2) ----
-    t_lbl = [f"T[{sectors[s]}-AA{ze[down_idx[a]]}]" for s in range(S) for a in range(R_D)
-             if AA_ACTIVE[s, a]]
+    t_lbl = [(f"PhiF[{sectors[s]}]" if a == R_D else f"T[{sectors[s]}-AA{ze[down_idx[a]]}]")
+             for s in range(S) for a in range(R_D + 1) if T_ACTIVE[s, a]]
     w_lbl = (["alpha[1]", "kappa"] + [f"N_s[{x}]" for x in sectors] + t_lbl
              + [f"A[{i + 1}]" for i in range(R_D)])
     B_I = 200
@@ -284,13 +326,11 @@ def _build_industry(ROOT, industry, sectors):
     # ---- sensitivity.jl: the CRN Jacobian and two profiles, at theta_hat_2 ------
     SD = f"{RUN}/step3/sensitivity"
     os.makedirs(SD, exist_ok=True)
-    s_lbl = (["Omega_L"] + [f"Omega_s[{x}]" for x in sectors[1:]]
+    s_lbl = (["chi_L"] + [f"chi_s[{x}]" for x in sectors[1:]]
              + [f"A[{ze[down_idx[a]]}]" for a in range(1, R_D)] + ["alpha", "kappa"]
-             + [f"T[{x}]" for x in range(int(gam_free.sum()))]
-             + [f"PhiF[{x}]" for x in sectors] + [f"N_s[{x}]" for x in sectors])
-    # the T columns are the identified areas AND each sector's Phi^F (kind 4 in Julia)
-    s_kind = ([1.0] * (1 + (S - 1) + (R_D - 1)) + [2.0, 3.0]
-              + [4.0] * (int(gam_free.sum()) + S) + [5.0] * S)
+             + [f"T[{x}]" for x in range(int(gam_free.sum()))] + [f"N_s[{x}]" for x in sectors])
+    s_kind = ([1.0] * (1 + (S - 1) + (R_D - 1)) + [2.0, 3.0] + [4.0] * int(gam_free.sum())
+              + [5.0] * S)
     K_S = 4
     Jd = RNG.normal(size=(K_S, n_mom_kept, len(s_lbl)))
     Jd[:, :, -S:] = 0.0
@@ -324,7 +364,7 @@ def _build_industry(ROOT, industry, sectors):
     expected = {
         "S": S, "R": R, "n_AA": R_D, "n_coef": N_REG, "n_gb": n_gb,
         "G_curve_emp": G_curve_emp.tolist(), "K_rows": list(range(K_ROWS)),
-        "G_pmf_emp": G_pmf_emp.tolist(), "G_pmf_se": G_pmf_se.tolist(),
+        "G_pmf_emp": G_pmf_emp.tolist(),
         "world_e": e.tolist(), "world_labels": w_lbl, "world_draws": W_DRAWS,
         "q_hat": q_hat_plant.tolist(), "N_LS": N_LS.tolist(),
         "sens_labels": s_lbl, "sens_K": K_S, "sens_Jd": Jd.tolist(), "sens_m": m_base.tolist(),
@@ -334,19 +374,25 @@ def _build_industry(ROOT, industry, sectors):
         "sector_names": sectors,
         "aa_of_ze": aa_of_ze.tolist(),
         "AA_ACTIVE": AA_ACTIVE.tolist(),
+        "T_ACTIVE": T_ACTIVE.tolist(),
+        "foreign_share": foreign_share.tolist(),
+        "sim_foreign": sim_foreign.tolist(),
+        "n_gamma_area_kept": int(gam_free[:, :R_D].sum()),
         "CELL_MASK": CELL_MASK.tolist(),
         "T_REF_AA": T_REF.tolist(),
         "emp_gamma_aa": emp_gamma_aa.tolist(),
-        "sim_gamma_aa": sim_gamma_aa.tolist(), "sim_f": sim_f.tolist(),
+        "sim_gamma_aa": sim_gamma_aa.tolist(),
         "emp_pi_r": emp_pi_r.tolist(),
         "reg_coef": reg_coef_emp.tolist(),
-        "G_target": G_target.tolist(),
+        "G_target": G_target_row.tolist(), "G_target_france": G_target.tolist(),
+        "row_in_G": ROW_IN_G.tolist(), "n_cells_s": N_CELLS_S.tolist(),
+        "sim_G0_france": sim_G0_france.tolist(),
         "N_supplier_s": N_sup.astype(float).tolist(),
         "sim_final": {"labor": sim_labor.tolist(), "industry": sim_industry.tolist(),
                       "pi": sim_pi.tolist(), "reg": sim_reg.tolist(), "G0": sim_G0.tolist()},
         "domestic_share": domestic_share.tolist(),
         "agg_labor_share": agg_labor_share,
-        "n_gamma_kept": int(gam_free.sum()) + S,
+        "n_gamma_kept": int(gam_free.sum()),
         "industry": industry,
         "n_mom_kept": n_mom_kept,
         "ze": ze,
@@ -384,8 +430,14 @@ def run_checks(ns, ROOT, exp):
           close(np.array(exp["emp_gamma_aa"]).sum(1), exp["domestic_share"], 1e-12))
     check("pi_r", close(d2["empirical_moments_dict"]["emp_pi_r"], exp["emp_pi_r"]))
     check("reg_coef target", close(d2["empirical_moments_dict"]["reg_coef"], exp["reg_coef"]))
-    check("G0 target from G_K.csv (K = 0 rows)",
-          close(d2["empirical_moments_dict"]["G0"], exp["G_target"]))
+    check("G0 target = G_K.csv at K = 0, times L_s/(L_s + 1) where the RoW is region L_s + 1",
+          close(d2["empirical_moments_dict"]["G0"], exp["G_target"])
+          and close(d2["G_target_france"], exp["G_target_france"])
+          and list(d2["row_in_G"]) == exp["row_in_G"] and list(d2["n_cells_s"]) == exp["n_cells_s"])
+    check("the RoW moves the target in importing sectors only, and down",
+          any(exp["row_in_G"]) and all(
+              (t < f) if r else (t == f) for t, f, r in
+              zip(exp["G_target"], exp["G_target_france"], exp["row_in_G"])))
     check("labor share", close(d2["empirical_moments_dict"]["agg_labor_share"],
                                [exp["agg_labor_share"]]))
 
@@ -402,7 +454,7 @@ def run_checks(ns, ROOT, exp):
     g1 = ns["g0_consistency"](d1, verbose=False)
     check("consistency table is indexed by sector, one row each",
           list(g2.index) == exp["sector_names"])
-    check("target column is G_K.csv at K = 0",
+    check("target column is the targeted G0 (G_K.csv at K = 0 with the RoW)",
           close(g2["target (G_K.csv)"], exp["G_target"]))
     check("target agrees with the diagnostics' frozen G_TARGET",
           close(g2["d_target"], np.zeros(exp["S"])))
@@ -438,6 +490,23 @@ def run_checks(ns, ROOT, exp):
     finally:
         open(gk_path, "w").write(gk_orig)
 
+    # G_cs pins the convention: a file whose G_cs is not the cumsum of G is refused.
+    gk_path3 = os.path.join(ROOT, "baseline_test", "G_K.csv")
+    gk_orig3 = open(gk_path3).read()
+    try:
+        g = pd.read_csv(io.StringIO(gk_orig3))
+        g["G_cs"] = g["G"]
+        g.to_csv(gk_path3, index=False)
+        raised = False
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                ns["load_granular_data"]("test", mu=2, base=ROOT)
+        except ValueError as e:
+            raised = "not the cumulative sum" in str(e)
+        check("a G_K.csv whose G_cs is not the cumsum of G is refused", raised)
+    finally:
+        open(gk_path3, "w").write(gk_orig3)
+
     print("\n=== 2c. the count curve Gbar_s(K), K = 0..3 ===")
     # K = 0 is block 6 of the moment vector and N_hat_s is calibrated on it; K >= 1 is
     # untargeted and exists nowhere on the Julia side, so the notebook rebuilds it from
@@ -447,19 +516,22 @@ def run_checks(ns, ROOT, exp):
     cc = ns["count_curve"](d2, K_values=(0, 1, 2, 3))
     check("curve is indexed by (sector, K)", list(cc.index.names) == ["A129", "K"] and
           len(cc) == exp["S"] * 4)
-    # The panels are INCREMENTS: p_s(K) = Pr[K_ls = K] = G(K) - G(K-1). G_K.csv stores
-    # the CDF, so the empirical series must be its first difference, with p_s(0) = G(0)
-    # — the targeted moment is the same number under either convention.
-    check("empirical curve is the INCREMENT of G_K.csv, p_s(K) = G(K) - G(K-1)",
-          close(cc["empirical"].values.reshape(exp["S"], 4),
-                np.diff(np.array(exp["G_curve_emp"]), axis=1, prepend=0.0)))
+    # G_K.csv stores the pmf p_s(K) = Pr[K_ls = K] (G_cs is its cumsum): read as is,
+    # never differenced -- differencing gave negative "shares" on the real data.
+    emp_cc = cc["empirical"].values.reshape(exp["S"], 4)
+    check("empirical curve is G of G_K.csv as is (the pmf), not its difference",
+          close(emp_cc, np.array(exp["G_curve_emp"])) and bool((emp_cc >= 0).all()))
     check("the unbiased estimator was used (no fallback)",
           cc.attrs["estimator"].startswith("unbiased"))
-    check("N_rho recovered from N_HI as load_parameters.jl fixes it",
+    check("N_rho read from the diagnostics' n_draw",
           cc.attrs["n_rho"] == exp["n_rho"])
-    check("K = 0 column reproduces block 6 of the moment vector",
-          close(cc.xs(0, level="K")["simulated"].values,
-                d2["simulated_moments_dict"]["G0"], 1e-12))
+    check("K = 0 column is the French-cell share (the curve of G_K.csv)",
+          close(cc.xs(0, level="K")["simulated"].values, exp["sim_G0_france"], 1e-12))
+    check("K = 0 column with the RoW as region L_s + 1 reproduces block 6",
+          close([ns["_with_rest_of_world"](d2, d2["granular_diagnostics"], s,
+                                           cc.xs(0, level="K")["simulated"].values[s], exp["n_rho"],
+                                           exp["N_hat"][s], ns["_logfact"](exp["n_rho"]))
+                 for s in range(exp["S"])], d2["simulated_moments_dict"]["G0"], 1e-12))
     check("K = 0 gap is reported and is machine zero",
           cc.attrs["K0_gap_vs_moment_vector"] <= 1e-12)
     sim_w = cc["simulated"].values.reshape(exp["S"], 4)
@@ -475,13 +547,11 @@ def run_checks(ns, ROOT, exp):
           close(cc.xs(0, level="K")["N_hat"].values, exp["N_hat"]))
     check("residual is simulated - empirical",
           close(cc["residual"].values, cc["simulated"].values - cc["empirical"].values))
-    # ---- bands on both series ------------------------------------------------
-    # The simulated band is the fake-world one: the variety counts each world
-    # re-calibrates (step3/inference_world for mu = 2), pushed through the closed form at
-    # q_hat. The empirical band is the bootstrap variance of the increments (G_K_var.csv).
-    check("empirical SE read from G_K_var.csv as sqrt(var)",
-          close(cc["se_empirical"].values.reshape(exp["S"], 4),
-                np.array(exp["G_pmf_se"])))
+    # ---- the band, on the simulated series only -------------------------------
+    # The variety counts each simulated economy re-calibrates (step3/inference_world for
+    # mu = 2), pushed through the closed form at q_hat. The empirical series has none.
+    check("the count curve carries no empirical interval column",
+          "se_empirical" not in cc.columns)
     P3 = np.array(exp["world_draws"]["step3"][0])
     Nw = np.rint(P3[:, 2:2 + exp["S"]]).astype(int)
     lgf = ns["_logfact"](exp["n_rho"])
@@ -494,6 +564,15 @@ def run_checks(ns, ROOT, exp):
     check("simulated band = 2.5/97.5% quantiles of the curve at the worlds' N_s",
           close(sub["sim_lo"].values, np.quantile(manual, 0.025, axis=0))
           and close(sub["sim_hi"].values, np.quantile(manual, 0.975, axis=0)))
+    lo_row, hi_row = ns["g_curve_world_band"](d2, K_values=(0,), with_rest_of_world=True)
+    manual_row = np.array([ns["_with_rest_of_world"](d2, d2["granular_diagnostics"], s0, g0, exp["n_rho"], n, lgf)
+                           for g0, n in zip(manual[:, 0], Nw[:, s0])])
+    check("plot_G0's K = 0 band adds the RoW region at each world's N_s",
+          close(lo_row[s0, 0], np.quantile(manual_row, 0.025))
+          and close(hi_row[s0, 0], np.quantile(manual_row, 0.975)))
+    check("the draw count is n_draw when written, not the N_HI rule (wrong under N_MAX)",
+          ns["_diag_draw_count"]({"n_draw": np.array([3000.0]), "N_HI": np.array([10.0])}) == 3000
+          and ns["_diag_draw_count"]({"N_HI": np.array([10.0])}) == 100)
     check("the band brackets the fitted K = 0 point in every sector",
           bool(np.all(cc.xs(0, level="K")["sim_lo"] <= cc.xs(0, level="K")["simulated"] + 1e-12)
                and np.all(cc.xs(0, level="K")["simulated"] <= cc.xs(0, level="K")["sim_hi"] + 1e-12)))
@@ -521,128 +600,54 @@ def run_checks(ns, ROOT, exp):
     except KeyError as e:
         check("an absent K raises", "7" in str(e))
 
-    # p_s(0) = G_s(0), so a G_K_var.csv whose K = 0 column disagrees with the G block of
-    # Sigma_data is measuring a different object — most likely the CDF's variance. That
-    # must be SAID, not silently plotted.
+    # G_K_var.csv (a bootstrap variance) is NOT read: one left in the input folder changes
+    # nothing -- no key, no column, and no empirical bar on any count-curve panel.
     gkv_path = os.path.join(ROOT, "baseline_test", "G_K_var.csv")
-    gkv_orig = open(gkv_path).read()
-
-    # A sector whose bootstrap variance is 0 (or missing) must keep its POINT and simply
-    # lose its bar: the value is known, only its uncertainty is not. Drawing it through
-    # errorbar with a zero yerr would put a bare cap on the marker; a NaN yerr drops the
-    # point entirely. Both are wrong, and the second is what makes a point look absent.
     try:
-        z = pd.read_csv(io.StringIO(gkv_orig))
-        z.loc[z["K"] == 2, "var"] = 0.0
-        z.to_csv(gkv_path, index=False)
-        d_z = ns["load_granular_data"]("test", mu=2, base=ROOT)
-        cc_z = ns["count_curve"](d_z, K_values=(0, 1, 2, 3))
-        check("a zero bootstrap variance keeps the empirical VALUE",
-              bool(np.isfinite(cc_z.xs(2, level="K")["empirical"].values).all()) and
-              close(cc_z.xs(2, level="K")["se_empirical"].values, np.zeros(exp["S"])))
-        axs_z = ns["plot_count_curve"](d_z, K_values=(0, 1, 2, 3))
-        ax_k2 = axs_z[2]               # one figure per K, keyed by K
-        emp = [c for c in ax_k2.containers if c.get_label() == "Empirical"]
-        n_pts = sum(len(c[0].get_xdata()) for c in emp)
-        check("every sector is still plotted at K = 2 despite a zero variance",
-              n_pts == exp["S"])
-        check("and none of them carries an error bar",
-              not any(getattr(c, "has_yerr", False) for c in emp))
-        # the K = 0 panel, where the variances are nonzero, must still show bars
-        emp0 = [c for c in axs_z[0].containers if c.get_label() == "Empirical"]
-        check("a panel with nonzero variances still draws its bars",
-              any(getattr(c, "has_yerr", False) for c in emp0))
+        pd.DataFrame([{"A129": c, "K": k, "var": 0.01} for c in exp["sector_names"]
+                      for k in range(4)]).to_csv(gkv_path, index=False)
+        d_v = ns["load_granular_data"]("test", mu=2, base=ROOT)
+        cc_v = ns["count_curve"](d_v, K_values=(0, 1, 2, 3))
+        axs_v = ns["plot_count_curve"](d_v, K_values=(0, 1, 2, 3))
+        emp_all = [c for ax_ in axs_v.values() for c in ax_.containers
+                   if c.get_label() == "Empirical"]
+        check("G_K_var.csv is ignored: no G_pmf_se, no se_empirical, no empirical bar",
+              "G_pmf_se" not in d_v and "se_empirical" not in cc_v.columns
+              and emp_all and not any(getattr(c, "has_yerr", False) for c in emp_all)
+              and sum(len(c[0].get_xdata()) for c in emp_all if c[0] is not None)
+              == 4 * exp["S"])
     finally:
-        open(gkv_path, "w").write(gkv_orig)
-
-    # A G_K_var.csv written off G_K.csv's own schema keeps the value column called `G`,
-    # which names the object measured, not the statistic. It must still be read, as a
-    # variance, and the fallback must SAY so rather than guess silently.
-    try:
-        gcol = pd.read_csv(io.StringIO(gkv_orig)).rename(columns={"var": "G"})
-        gcol.to_csv(gkv_path, index=False)
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            cc_g = ns["count_curve"](ns["load_granular_data"]("test", mu=2, base=ROOT),
-                                     K_values=(0, 1, 2, 3))
-        check("a value column named `G` is read as the variance, and the choice announced",
-              "as the VARIANCE" in buf.getvalue() and
-              close(cc_g["se_empirical"].values.reshape(exp["S"], 4),
-                    np.array(exp["G_pmf_se"])))
-    finally:
-        open(gkv_path, "w").write(gkv_orig)
-
-    # An ambiguous file (two spare columns) must refuse rather than pick one.
-    try:
-        amb = pd.read_csv(io.StringIO(gkv_orig)).rename(columns={"var": "G"})
-        amb["other"] = 1.0
-        amb.to_csv(gkv_path, index=False)
-        raised = False
-        try:
-            ns["load_granular_data"]("test", mu=2, base=ROOT)
-        except KeyError as e:
-            raised = "cannot tell which column holds the variance" in str(e)
-        check("an ambiguous G_K_var.csv is refused, not guessed", raised)
-    finally:
-        open(gkv_path, "w").write(gkv_orig)
+        if os.path.exists(gkv_path):
+            os.remove(gkv_path)
 
     # k_max truncates every count-curve input at once, so raising the constant is the
     # single place that widens the reporting.
     d_k1 = ns["load_granular_data"]("test", mu=2, base=ROOT, k_max=1)
-    check("k_max truncates the empirical curve and its bootstrap SE together",
-          d_k1["G_curve_K"] == [0, 1] and d_k1["G_pmf"].shape[1] == 2
-          and d_k1["G_pmf_se"].shape[1] == 2)
+    check("k_max truncates the empirical curve",
+          d_k1["G_curve_K"] == [0, 1] and d_k1["G_pmf"].shape[1] == 2)
     check("k_max leaves G_target (the K = 0 targeted moment) untouched",
           close(d_k1["G_target"], d2["G_target"]))
 
-    # Sectors are matched by VALUE on the A129 code. A file whose codes do not line up
-    # (a renamed sector, or an int64 column against a string one) would otherwise hand
-    # back an all-NaN band with no complaint.
-    try:
-        wrong = pd.read_csv(io.StringIO(gkv_orig))
-        wrong["A129"] = wrong["A129"].replace({exp["sector_names"][0]: "ZZZZ"})
-        wrong.to_csv(gkv_path, index=False)
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            cc_w = ns["count_curve"](ns["load_granular_data"]("test", mu=2, base=ROOT),
-                                     K_values=(0, 1, 2, 3))
-        check("an A129 code absent from G_K_var.csv is named, not silently NaN",
-              "G_K_var.csv has no row for A129" in buf.getvalue() and
-              bool(np.isnan(cc_w["se_empirical"].values.reshape(exp["S"], 4)[0]).all()) and
-              bool(np.isfinite(cc_w["se_empirical"].values.reshape(exp["S"], 4)[1]).all()))
-    finally:
-        open(gkv_path, "w").write(gkv_orig)
-
-    # Absent the optional file, the empirical band must be empty rather than guessed.
-    os.rename(gkv_path, gkv_path + ".off")
-    try:
-        cc_nb = ns["count_curve"](ns["load_granular_data"]("test", mu=2, base=ROOT),
-                                  K_values=(0, 1, 2, 3))
-        check("no G_K_var.csv => empirical SE is all NaN, never invented",
-              bool(np.isnan(cc_nb["se_empirical"].values).all()))
-    finally:
-        os.rename(gkv_path + ".off", gkv_path)
-
-    # G is CUMULATIVE, so a (sector, K) row absent from G_K.csv means no mass was added
-    # there, not that the level is unknown. Differencing a NaN would poison TWO
-    # increments (K and K+1) and erase two empirical points from the figure.
+    # A (sector, K) row absent from G_K.csv is a K no cell has: a share of 0, announced,
+    # rather than a NaN that erases the point from the figure.
     gk_path2 = os.path.join(ROOT, "baseline_test", "G_K.csv")
     gk_orig2 = open(gk_path2).read()
     try:
         g = pd.read_csv(io.StringIO(gk_orig2))
         g = g[~((g["K"] == 2) & (g["A129"] == exp["sector_names"][0]))]
+        g = g.drop(columns="G_cs")   # a dropped row breaks the cumsum by construction
         g.to_csv(gk_path2, index=False)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             cc_gap = ns["count_curve"](ns["load_granular_data"]("test", mu=2, base=ROOT),
                                        K_values=(0, 1, 2, 3))
         emp_gap = cc_gap["empirical"].values.reshape(exp["S"], 4)
-        ref = np.diff(np.array(exp["G_curve_emp"]), axis=1, prepend=0.0)
-        check("a missing K row is read as a flat CDF (increment 0), not two NaNs",
+        ref = np.array(exp["G_curve_emp"])
+        check("a missing K row is read as a share of 0, the neighbours untouched",
               bool(np.isfinite(emp_gap).all()) and abs(emp_gap[0, 2]) < 1e-12
-              and abs(emp_gap[0, 3] - (ref[0, 2] + ref[0, 3])) < 1e-12)
+              and abs(emp_gap[0, 3] - ref[0, 3]) < 1e-12)
         check("and the fill is announced rather than silent",
-              "the CDF is flat there" in buf.getvalue())
+              "read as a share of 0" in buf.getvalue())
         check("other sectors are untouched by one sector's gap",
               close(emp_gap[1:], ref[1:]))
     finally:
@@ -653,8 +658,7 @@ def run_checks(ns, ROOT, exp):
     cc9 = ns["count_curve"](d2, K_values=(0, 9))
     check("a K absent from G_K.csv comes back NaN, not shifted",
           bool(np.isnan(cc9.xs(9, level="K")["empirical"].values).all())
-          and close(cc9.xs(0, level="K")["simulated"].values,
-                    d2["simulated_moments_dict"]["G0"], 1e-12))
+          and close(cc9.xs(0, level="K")["simulated"].values, exp["sim_G0_france"], 1e-12))
     # The cell -> sector map: Julia's findall over the (S, R) CELL_MASK is
     # COLUMN-major, so reading q_hat in C order would shuffle cells between sectors.
     cs = ns["_cell_sectors"](d2)
@@ -668,13 +672,15 @@ def run_checks(ns, ROOT, exp):
     mask, S, nAA = d2["moment_mask"], d2["S"], d2["n_AA"]
     off_gam = 1 + S + len(exp["emp_pi_r"]) + exp["n_coef"] + 1      # + beta_kappa
     gam_mask = mask[off_gam:off_gam + S * (nAA + 1)].reshape(S, nAA + 1)
-    free = np.column_stack([np.array(exp["AA_ACTIVE"]), np.ones(S, dtype=bool)])
+    free_T = np.array(exp["T_ACTIVE"])                 # areas + the foreign column
     for s in range(S):
-        free[s, exp["T_REF_AA"][s]] = False
+        free_T[s, exp["T_REF_AA"][s]] = False
+    free = free_T[:, :nAA]
     check("first industry share dropped", not mask[1])
     check("first pi_r dropped", not mask[1 + S])
-    check("gamma mask = active & non-reference, the import share of every importer kept",
-          (gam_mask == free).all())
+    check("gamma mask = active & non-reference, foreign row kept for importers", (gam_mask == free_T).all())
+    check("foreign target row = 1 - domestic_share",
+          close(d2["emp_gamma_T"][:, nAA], np.array(exp["foreign_share"])))
     check("kept gamma count", int(gam_mask.sum()) == exp["n_gamma_kept"])
     check("G0 block never masked", mask[-S:].all())
     check("kept total = n_gb + labor + industry + pi_r pieces",
@@ -687,9 +693,7 @@ def run_checks(ns, ROOT, exp):
     check("pi_r", close(sim["emp_pi_r"], exp["sim_final"]["pi"]))
     check("reg_coef", close(sim["reg_coef"], exp["sim_final"]["reg"]))
     check("gamma (S x n_AA, s-major)", close(sim["gamma_aa"], exp["sim_gamma_aa"]))
-    check("import share (the foreign column)", close(sim["f_foreign"], exp["sim_f"])
-          and close(d2["empirical_moments_dict"]["f_foreign"],
-                    1 - np.array(exp["domestic_share"])))
+    check("import share split off the gamma block", close(sim["foreign_share"], exp["sim_foreign"]))
     check("G0", close(sim["G0"], exp["sim_final"]["G0"]))
 
     d1 = ns["load_granular_data"]("test", mu=1, base=ROOT)
@@ -745,14 +749,13 @@ def run_checks(ns, ROOT, exp):
     print("\n=== 6. gamma scatter: reference reconstruction ===")
     x_free, y_free, x_ref, y_ref = ns["gamma_aa_points"](d2)
     emp_aa, sim_aa = np.array(exp["emp_gamma_aa"]), np.array(exp["sim_gamma_aa"])
-    free = free[:, :-1]                         # the areas; the import share is not drawn
-    check("free points = active & non-reference", x_free.size == exp["n_gamma_kept"] - S)
+    check("free points = active & non-reference areas", x_free.size == exp["n_gamma_area_kept"])
     check("free points carry the right values",
           close(sorted(x_free), sorted(emp_aa[free])) and close(sorted(y_free), sorted(sim_aa[free])))
     ref_x_expected = [emp_aa[s, exp["T_REF_AA"][s]] for s in range(S) if free[s].any()]
     ref_y_expected = [sim_aa[s, exp["T_REF_AA"][s]] for s in range(S) if free[s].any()]
     check("reference x = observed reference share", close(sorted(x_ref), sorted(ref_x_expected)))
-    check("reference y = c_s - sum of the free simulated gammas == sim at the reference",
+    check("reference y = 1 - f_s - sum of the free simulated gammas == sim at the reference",
           close(sorted(y_ref), sorted(ref_y_expected), 1e-12))
 
     print("\n=== 7. WLS through the origin matches the Julia dashboard formula ===")
@@ -784,16 +787,98 @@ def run_checks(ns, ROOT, exp):
         except Exception as e:
             check(f"{fn} -> pdf", False, f"{type(e).__name__}: {e}")
 
-    check("reg bin labels for n_coef=4 drop the base bin",
-          ns["reg_bin_labels"](4) == ns["reg_bin_labels"](5)[1:])
-    check("reg bin labels for n_coef=5 keep all", len(ns["reg_bin_labels"](5)) == 5)
+    check("reg bin labels: three categories against the downstream ZE",
+          ns["reg_bin_labels"](3) == [r"$]0,50]$", r"$]50,100]$", r"$>100$"])
     check("with_kappa appends ln n", ns["reg_bin_labels"](1, with_kappa=True)[-1] == r"$\ln n_{ls}$")
-    axs4 = ns["plot_reg_coef"](d2)
-    sims = [c for c in axs4[1].containers if c.get_label().startswith("Simulated")]
-    yerr = sims[0][2][0].get_segments()[0] if sims and sims[0][2] else None
-    check("plot_reg_coef: distance panel + density panel, the band drawn on beta_kappa",
-          len(axs4) == 2 and yerr is not None
-          and close(sorted([yerr[0][1], yerr[1][1]]), [wt["band_lo"].iloc[-1], wt["band_hi"].iloc[-1]], 1e-9))
+    ax4 = ns["plot_reg_coef"](d2)
+    nd = d2["n_coef"]
+    sims = [c for c in ax4.containers if c.get_label().startswith("Simulated")]
+    seg = sims[0][2][0].get_segments() if sims and sims[0][2] else []
+    check("plot_reg_coef: one panel, beta_d only, the band drawn on each distance bin",
+          len(ax4.get_xticks()) == nd and len(seg) == nd
+          and close(sorted([seg[-1][0][1], seg[-1][1][1]]),
+                    [wt["band_lo"].iloc[nd - 1], wt["band_hi"].iloc[nd - 1]], 1e-9))
+    # the data point's sampling interval, from beta_cov_<n_coef>.npy
+    cov4 = np.load(os.path.join(ROOT, "baseline_test", f"beta_cov_{COEF_SPEC}.npy"))
+    se4 = np.sqrt(np.diag(cov4))
+    emp4 = np.array(exp["reg_coef"])
+    check("beta_cov loaded as reg_coef_cov, block-4 sized",
+          d2["reg_coef_cov"] is not None and close(d2["reg_coef_cov"], cov4))
+    check("block-4 table: data interval = beta_hat -/+ 1.96 se",
+          close(wt["data_se"].values, se4)
+          and close(wt["data_lo"].values, emp4 - 1.959963984540054 * se4, 1e-12)
+          and close(wt["data_hi"].values, emp4 + 1.959963984540054 * se4, 1e-12))
+    emps = [c for c in ax4.containers if c.get_label().startswith("Empirical")]
+    seg_e = emps[0][2][0].get_segments() if emps and emps[0][2] else []
+    check("plot_reg_coef: the empirical point carries its CI on each distance bin",
+          len(seg_e) == nd and close(sorted([seg_e[-1][0][1], seg_e[-1][1][1]]),
+                                     [wt["data_lo"].iloc[nd - 1], wt["data_hi"].iloc[nd - 1]], 1e-9)
+          and "CI" in emps[0].get_label())
+    d_second = ns["load_granular_data"]("test2", mu=2, base=ROOT)
+    check("no beta_cov file: no data interval, empirical point without bar",
+          d_second["reg_coef_cov"] is None and ns["data_reg_coef_interval"](d_second) is None
+          and "data_lo" not in ns["reg_coef_world_table"](d_second))
+
+    # block 4 as average marginal effects in pp (Fig. 4, Panel A's reading)
+    smp = ns["reg_cell_sample"](d2)
+    nd = exp["n_coef"]
+    xb = ns["_index_no_fe"](smp, d2["empirical_moments_dict"]["reg_coef"], nd)
+    a_g = ns["calibrate_cloglog_fe"](smp, xb)
+    gsum = np.bincount(smp["group"], smp["y"])
+    check("AME: the calibrated fixed effects close every group's supplier count",
+          close(np.bincount(smp["group"], ns["_cloglog_F"](a_g[smp["group"]] + xb)), gsum, 1e-9))
+    check("AME: every group of the regression set has variation in y",
+          bool(((gsum > 0) & (gsum < np.bincount(smp["group"]))).all()))
+    at = ns["extensive_ame_table"](d2, sample=smp)
+    check("AME table: reference bin first and zero, distance bins, then ln n",
+          len(at) == nd + (nd > 1) + 1 and (nd == 1 or (at["data"].iloc[0] == 0
+                                                        and at["simulated"].iloc[0] == 0))
+          and at.index[-1] == r"$\ln n_{ls}$")
+    dr = np.array([100 * np.append(*ns["extensive_ame"](smp, sim4 + e, nd)) for e in E])
+    check("AME band = quantiles of the AME of each world's beta_sim + e_b (not of the "
+          "transformed band end points)",
+          close(at["band_lo"].values, np.quantile(dr, 0.025, axis=0))
+          and close(at["band_hi"].values, np.quantile(dr, 0.975, axis=0)))
+    beta_draws = np.random.default_rng(0).multivariate_normal(emp4, cov4, size=1000)
+    data_draws = np.array([100 * np.append(*ns["extensive_ame"](smp, b, nd)) for b in beta_draws])
+    check("AME data interval = quantiles of the AME of beta ~ N(beta_hat, V_data)",
+          at.attrs["n_data_draws"] == 1000
+          and close(at["data_lo"].values, np.quantile(data_draws, 0.025, axis=0))
+          and close(at["data_hi"].values, np.quantile(data_draws, 0.975, axis=0)))
+    check("AME data interval: degenerate at the reference bin, covers the point elsewhere",
+          (nd == 1 or (at["data_lo"].iloc[0] == 0 and at["data_hi"].iloc[0] == 0))
+          and bool(((at["data_lo"] <= at["data"]) & (at["data"] <= at["data_hi"])).all()))
+    z0, _ = ns["extensive_ame"](smp, np.r_[np.zeros(nd), 0.4], nd)
+    check("AME: zero distance coefficients give zero distance effects", np.abs(z0).max() == 0)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            ns["plot_extensive_ame"](d2, table=at, save_to=os.path.join(outdir, "plot_extensive_ame.pdf"))
+        check("plot_extensive_ame -> pdf", os.path.getsize(os.path.join(outdir, "plot_extensive_ame.pdf")) > 0)
+    except Exception as e:
+        check("plot_extensive_ame -> pdf", False, f"{type(e).__name__}: {e}")
+    # on a planted cloglog with fixed effects, the AME at the cloglog MLE reproduces the
+    # within-group LPM coefficient (the reduced-form object) to a fraction of a point
+    rg = np.random.default_rng(7)
+    gg = np.repeat(np.arange(120), 60); bb = rg.integers(0, 5, gg.size); ln_ = rg.normal(1, .8, gg.size)
+    bt = np.array([-0.3, -0.5, -0.6, -1.0, 0.45])
+    yy = (rg.uniform(size=gg.size) < ns["_cloglog_F"](rg.normal(-3, .7, 120)[gg]
+          + np.r_[0, bt[:4]][bb] + bt[4] * ln_)).astype(float)
+    sp = pd.DataFrame({"group": gg, "y": yy, "bin": bb, "log_n": ln_, "log_d": 0.0})
+    gmean = sp.groupby("group")["y"].transform("mean")
+    sp = sp[(gmean > 0) & (gmean < 1)].reset_index(drop=True)
+    sp["group"] = pd.factorize(sp["group"])[0]
+    Xd = pd.get_dummies(sp["bin"], prefix="b", drop_first=True).astype(float)
+    Xd["log_n"] = sp["log_n"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        mle = sm.GLM(sp["y"], pd.concat([Xd, pd.get_dummies(sp["group"]).astype(float)], axis=1),
+                     family=sm.families.Binomial(link=sm.families.links.CLogLog())).fit()
+        lpm = pf.feols("y ~ C(bin) + log_n | group", data=sp).coef().iloc[:4].to_numpy()
+    ame_mle, _ = ns["extensive_ame"](sp, mle.params[list(Xd.columns)].to_numpy(), 4)
+    check("AME at the cloglog MLE = within-group LPM coefficients within 0.3 pp",
+          np.abs(100 * ame_mle[1:] - 100 * lpm).max() < 0.3,
+          f"{np.round(100 * ame_mle[1:], 3)} vs {np.round(100 * lpm, 3)}")
 
     print("\n=== 9. LaTeX table: JOINT (two industries), labor + industry only ===")
     tex = ns["generate_combined_table"](
@@ -808,17 +893,39 @@ def run_checks(ns, ROOT, exp):
     check("second industry's simulated values present",
           all(f"{v:.4f}" in tex for v in exp["second"]["sim_final"]["industry"]))
     check("disjoint sector sets produce `---` cells", "{---}" in tex)
+    panel_B = tex.split("Panel B:")[1].split("Panel C:")[0]
     check("row count = union of both sector sets",
-          sum(1 for line in tex.splitlines() if line.strip().endswith(r"\\")
+          sum(1 for line in panel_B.splitlines() if line.strip().endswith(r"\\")
               and line.split("&")[0].strip() in
               set(exp["sector_names"]) | set(exp["second"]["sector_names"])) == 2 * S)
+    panel_D = tex.split("Panel D:")[1].split("bottomrule")[0] if "Panel D:" in tex else ""
+    imp_codes = ({c for c, a in zip(exp["sector_names"], np.array(exp["T_ACTIVE"])[:, -1]) if a}
+                 | {c for c, a in zip(exp["second"]["sector_names"],
+                                      np.array(exp["second"]["T_ACTIVE"])[:, -1]) if a})
+    check("Panel D: one row per importing sector, target f = 1 - domestic_share beside the "
+          "simulated import share",
+          sum(1 for line in panel_D.splitlines() if line.strip().endswith(r"\\")
+              and line.split("&")[0].strip() in imp_codes) == len(imp_codes)
+          and all(f"{v:.4f}" in panel_D for v, a in zip(exp["foreign_share"],
+                                                       np.array(exp["T_ACTIVE"])[:, -1]) if a)
+          and all(f"{v:.4f}" in panel_D for v, a in zip(exp["sim_foreign"],
+                                                       np.array(exp["T_ACTIVE"])[:, -1]) if a)
+          and "profiled" in panel_D and r"\Phi^F_s" in tex)
     check("Panel A present", "Panel A: Aggregate Labor Share" in tex)
     check("Panel B present", "Panel B: Aggregate Industry Shares" in tex)
     check("Panel C: the extensive margin, beta_d bins and beta_kappa",
           "Panel C: Extensive Margin" in tex and r"$\beta_\kappa$" in tex
           and all(f"{v:.4f}" in tex for v in exp["reg_coef"]))
-    check("Panel C carries the 95% fake-world band under each simulated coefficient",
-          f"[{wt['band_lo'].iloc[-1]:.3f}, {wt['band_hi'].iloc[-1]:.3f}]" in tex)
+    check("Panel C carries the fake-world sd under each simulated coefficient, beta_kappa included",
+          all(f"({v:.4f})" in tex for v in wt["world_sd_e"].values))
+    panel_C = tex.split("Panel C:")[1].split("Panel D:")[0]
+    ci_rows = [line.split("&") for line in panel_C.splitlines() if "[" in line and line.strip().endswith(r"\\")]
+    check("Panel C: the empirical 95% CI in brackets under Emp. of the industry with "
+          "beta_cov, an empty cell for the one without, and its note",
+          len(ci_rows) == exp["n_coef"] + 1
+          and all(row[1].strip() == f"{{[{lo:.4f}, {hi:.4f}]}}" and row[3].strip() == "{}"
+                  for row, lo, hi in zip(ci_rows, wt["data_lo"], wt["data_hi"]))
+          and "clustered by commuting zone" in tex)
     ptex = ns["generate_parameter_table"](
         [{"industry": "test", "display_name": "Synthetic A"},
          {"industry": "test2", "display_name": "Synthetic B"}],
@@ -861,7 +968,7 @@ def run_checks(ns, ROOT, exp):
     check("optional geography degrades to None when absent",
           g["france"] is None and g["suppliers"] is None)
     check("G_K.csv read through the `G` column (real layout: group, A129, G, K, N_supplier_s)",
-          close(g["G_target"], exp["G_target"]))
+          close(g["G_target_france"], exp["G_target_france"]) and close(g["G_target"], exp["G_target"]))
     check("N_supplier_s read", close(g["N_supplier_s"], exp["N_supplier_s"]))
 
     print("\n=== 12. labels: the Julia layout with kappa ===")
@@ -874,17 +981,26 @@ def run_checks(ns, ROOT, exp):
           and sum(d2["moment_block_sizes"]) == exp["n_mom_kept"])
     check("block-4 labels as MOMENT_LABELS writes them",
           [l for l in d2["moment_labels"] if l.startswith("beta")] ==
-          ["beta_d[]50,100]]", "beta_d[]100,150]]", "beta_d[]150,200]]", "beta_d[>200]",
-           "beta_kappa"])
+          ["beta_d[]0,50]]", "beta_d[]50,100]]", "beta_d[>100]", "beta_kappa"])
     d0 = ns["load_granular_data"]("test", mu=2, base=ROOT, parts=("core", "moments"))
-    check("parameter blocks: Omega_L, Omega_s-1, A-1, [alpha ; kappa], T free",
+    check("parameter blocks: chi_L, chi_s-1, A-1, [alpha ; kappa], T free (no psi block)",
           list(d0["param_block_sizes"]) ==
           [1, S - 1, exp["n_AA"] - 1, 2, exp["n_gamma_kept"]]
-          and "kappa" in d0["param_labels"])
+          and "kappa" in d0["param_labels"]
+          and not any(l.startswith("psi[") for l in d0["param_labels"]))
     check("gamma moment labels and T parameter labels enumerate the same (s, AA) pairs",
           [l.replace("gamma[", "") for l in d0["moment_labels"]
            if l.startswith("gamma[")] ==
           [l.replace("T[", "") for l in d0["param_labels"] if l.startswith("T[")])
+    check("import-share moments and Phi^F parameters enumerate the same sectors",
+          [l.replace("f_foreign[", "") for l in d0["moment_labels"] if l.startswith("f_foreign[")] ==
+          [l.replace("PhiF[", "") for l in d0["param_labels"] if l.startswith("PhiF[")]
+          and sum(l.startswith("PhiF[") for l in d0["param_labels"]) == int(np.array(exp["T_ACTIVE"])[:, -1].sum()))
+    T_est = ns["unpack_estimated_T"](d2)
+    check("unpack_estimated_T splits Phi^F off the area T, reference-normalised",
+          T_est["T"].shape == (S, exp["n_AA"]) and T_est["PhiF"].shape == (S,)
+          and all(abs(T_est["T"][s, exp["T_REF_AA"][s]] - 1) < 1e-12 for s in range(S))
+          and ((T_est["PhiF"] > 0) == np.array(exp["T_ACTIVE"])[:, -1]).all())
     ws = ns["world_weight_summary"](d2)
     check("world_weight_summary returns the block-4 table", ws is not None and len(ws) == exp["n_coef"] + 1)
 
@@ -894,7 +1010,7 @@ def run_checks(ns, ROOT, exp):
           d2["J"].shape == (exp["n_mom_kept"], len(exp["sens_labels"]))
           and d2["param_labels"] == exp["sens_labels"])
     check("parameter blocks in column order, kappa its own block",
-          d2["param_block_names"] == ["Omega_L", "Industry shares", "Productivity",
+          d2["param_block_names"] == ["chi_L", "Industry shares", "Productivity",
                                       "Trade cost", "Density", "Comparative advantage",
                                       "Variety count"]
           and list(d2["param_block_sizes"]) == [1, S - 1, exp["n_AA"] - 1, 1, 1,

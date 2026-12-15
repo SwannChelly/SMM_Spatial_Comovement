@@ -62,12 +62,17 @@ GAMMA_PROXIES = {
 
 def _buyer_sector_purchases(data, economy):
     """omega_rs = pi_r X_rs, (S, R_d): what buyer r spends on sector s, imports included,
-    in the units the Sinkhorn inversion weighs buyers in. X_rs = theta_rs (D_tot_r - 1)
+    in the units the Sinkhorn inversion weighs buyers in. X_rs = theta_total_rs (D_total_r - 1)
     is averaged over the simulated economies, so it is the expected cost share."""
-    value = economy.value
-    sector_cost_share = (value["theta_rs"] * (value["D_tot_r"][:, None, :] - 1.0)).mean(axis=0)
+    sector_cost_share = _sector_cost_share(economy.value).mean(axis=0)
     buyer_sales_share = np.asarray(data["emp_pi_r"], dtype=float).ravel()
     return sector_cost_share * buyer_sales_share[None, :]
+
+
+def _sector_cost_share(value):
+    """X_rs per replication, (rep, S, R_d): the buyer's purchases from sector s, imports
+    included, per unit of cost = (total sector mix) x (whole intermediate bill)."""
+    return value["theta_total_rs"] * (value["D_total_r"][:, None, :] - 1.0)
 
 
 def gamma_model_prediction(data, economy):
@@ -325,7 +330,7 @@ def simulated_cell_shares(data, economy, n_worlds=None):
     buyer_sales_share = np.asarray(data["emp_pi_r"], dtype=float).ravel()
     all_buyers = np.asarray(economy.meta["value_buyers"]).astype(int)
     R = data["R"]
-    sector_purchases = (value["theta_rs"] * (value["D_tot_r"][:, None, :] - 1.0)
+    sector_purchases = (_sector_cost_share(value)
                         * buyer_sales_share[None, None, :]).sum(axis=2)       # (rep, S)
     blocks = []
     for sector in sorted(economy):
@@ -337,7 +342,8 @@ def simulated_cell_shares(data, economy, n_worlds=None):
         winner = panel["winner"][keep]
         spend = panel["exp_val"][keep] * weight[None, :]
         world_of_entry = np.broadcast_to(world[keep][:, None], winner.shape)
-        french = np.isfinite(winner)
+        # An imported variety has no French winner (winner 0, or NaN in older trees).
+        french = np.isfinite(winner) & (winner > 0)
         flat_index = world_of_entry[french] * R + (winner[french].astype(int) - 1)
         sales = np.bincount(flat_index, weights=spend[french], minlength=n_worlds * R)
         sales = sales.reshape(n_worlds, R) / sector_purchases[:n_worlds, sector][:, None]

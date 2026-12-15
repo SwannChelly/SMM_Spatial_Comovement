@@ -13,7 +13,7 @@ import utils, gamma_lib as gl
 
 # The base fixture, enlarged by editing its source (the RNG stream stays a function of the seed).
 source = open(os.path.join(HERE, "_fixture_tree.py")).read()
-for old, new in [("S, R, R_D, n_coef = 3, 8, 4, 4", "S, R, R_D, n_coef = 3, 60, 6, 4"),
+for old, new in [("S, R, R_D, coef_spec = 3, 8, 4, 4", "S, R, R_D, coef_spec = 3, 60, 6, 4"),
                  ("filt[:, :6] = 1", "filt[:, :50] = 1"),
                  ("emp_gamma[:, :6] = rng.uniform(0.05, 0.5, (S, 6))",
                   "emp_gamma[:, :50] = rng.uniform(0.05, 0.5, (S, 50))"),
@@ -21,12 +21,13 @@ for old, new in [("S, R, R_D, n_coef = 3, 8, 4, 4", "S, R, R_D, n_coef = 3, 60, 
                   "emp_gamma[:, 40:50] = 0.0; emp_gamma[:, rng.permutation(40)[:8]] = 0.0"),
                  ("np.array([3, 4, 2, 5] + [0] * (R - R_D), dtype=float)",
                   "np.array([3, 4, 2, 5, 3, 2] + [0] * (R - R_D), dtype=float)"),
-                 ("for r in range(6)]", "for r in range(50)]"),
+                 ("for r in range(R if category_geometry else 6)]", "for r in range(R if category_geometry else 50)]"),
                  ("np.array([4, 7, 5])", "np.array([40, 70, 50])")]:
     assert old in source, f"fixture changed: {old!r} not found"
     source = source.replace(old, new)
 fixture = types.ModuleType("big_fixture"); exec(source, fixture.__dict__)
-TMP, KW = fixture.build()
+# Sector 0 has a foreign geography (one T_ps per country), the others a global Phi^F_s.
+TMP, KW = fixture.build(foreign_geography=True)
 data = utils.reporting_data("test", mu=2, n_rep=200, base=TMP, verbose=False,
                             **{k: v for k, v in KW.items() if k != "base"})["Both forces"]
 economy = data["economy"]
@@ -71,6 +72,15 @@ assert np.allclose(decomposition[["var_share_sector", "var_share_area", "var_sha
 assert np.allclose(decomposition[["share_density", "share_market_access", "share_residual"]]
                    .sum(axis=1), 1)
 print("2 ok  nested and within-area covariance shares each sum to one")
+
+# 2b. the realised shares average to the closed-form prediction across worlds
+realised = gl.simulated_cell_shares(data, economy)
+moments = realised.groupby(["sector", "ze_index"]).gamma_realised.agg(["mean", "std", "size"])
+moments = moments.join(prediction.set_index(["sector", "ze_index"]).gamma_model)
+z_scores = (moments["mean"] - moments["gamma_model"]) / (moments["std"] / np.sqrt(moments["size"]))
+assert z_scores.abs().max() < 5, z_scores.abs().max()
+print(f"2b ok mean realised gamma = closed form, worst |z| = {z_scores.abs().max():.2f} "
+      f"over {len(moments)} cells")
 
 # 3. a simulated world fed in as data gives back that world's own statistics
 worlds = gl.gamma_world_benchmark(data, economy, frame, n_worlds=100)

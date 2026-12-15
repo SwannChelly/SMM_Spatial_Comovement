@@ -27,8 +27,8 @@ SMM_Spatial_Comovement/
 ├── main.jl              # Steps 1–4 + post-hoc
 ├── load_parameters.jl   # data → constants, moment vector, masks, T starting value
 ├── model_CP.jl          # simulated model, cell-level cloglog (block 4), N_s bisection, moments
-├── profiling.jl         # closed-form prices, GE-Sinkhorn inversion T*(α, κ, Ω, A)
-├── optimizer.jl         # PSO and the staged block-coordinate search
+├── profiling.jl         # closed-form prices, GE-Sinkhorn inversion T*(α, κ, χ, A)
+├── optimizer.jl         # PSO over (α, κ), in stages of narrowing boxes
 ├── reporting.jl         # stage reports, run summaries, granular diagnostics, post-hoc economy
 ├── inference.jl         # fake worlds: W from Cov(β_world − β_sim), parametric-bootstrap inference
 │
@@ -79,7 +79,7 @@ file and the gates under `test/` import the same code rather than executing the
 notebook's JSON.
 
 **Every economy is simulated in Python** from the extended parameter set
-`theta+ = (Omega_L, Omega_s, A, alpha, T, N)` — the estimated one and both
+`theta+ = (chi_L, chi_s, A, alpha, T, N)` — the estimated one and both
 counterfactuals, by one forward map (`utils.simulate_economy`). `suppliers.parquet` is
 not read by the reporting: it is the input to `utils.check_against_julia`, which compares
 the Python port against `solve_network` to the bit given Julia's own draws. That is the
@@ -106,7 +106,13 @@ with `stats.csv` (`epsilon`, `labor_share`), `distances.npy`, `filter_N_upstream
 `w_rs.npy`, `regional_wages.npy`, `N_downstream_per_region.npy`, `input_share.npy`,
 `domestic_share.npy`, `emp_gamma_ls.npy`, `X_dr.csv`, `attraction_area_linkages.npy`,
 `G_K.csv`, `cells_ls.csv`, `beta_d_<n>.npy`, `beta_kappa_<n>.npy` (and `beta_d_1.npy`,
-the α prior). No data covariance is needed: Steps 2–4 draw their uncertainty from fake
+the α prior) and the foreign block of `build_moments.ipynb`: `foreign_parameters.csv`
+(`theta_alpha_foreign`, θα*), `foreign_countries.csv` (column `PYOD`, the country order),
+`gamma_ps.npy` (S × P, the country shares γ*_ps of each sector's imports),
+`foreign_geography_sector.npy` (S, 1 = imports by country) and `entry_distance.npy`
+(R × S × P, the domestic distance from the entry zone e(r, s, p) to buyer r; NaN outside the
+downstream zones and where γ*_ps = 0). Sectors in the order of `input_share.npy`, zones in
+that of `N_downstream_per_region.npy`, countries in that of `foreign_countries.csv`. No data covariance is needed: Steps 2–4 draw their uncertainty from fake
 worlds simulated by the model.
 
 ---
@@ -116,55 +122,83 @@ worlds simulated by the model.
 From the directory containing the repository and the `baseline_<industry>/` folders:
 
 ```bash
-./SMM_Spatial_Comovement/run.sh aero                                   # n_coef=4, n_tau=1
+./SMM_Spatial_Comovement/run.sh aero                                   # n_coef=4, n_tau=4 (one α per segment)
 ./SMM_Spatial_Comovement/run.sh aero --n_coef=1 --n_rho_inf=20000
 ./SMM_Spatial_Comovement/run.sh aero --relax_n_lo=true                 # diagnostic
-./SMM_Spatial_Comovement/run.sh aero --profile_head=true               # head profiled with T
 ./SMM_Spatial_Comovement/run.sh both
 ```
 
 | Option | Values | Default | Meaning |
 |--------|--------|---------|---------|
-| `<industry>` | `aero`, `auto`, `car`, `both` | — | economy (`both` runs aero then auto) |
-| `--n_coef` | `1`, `4`, `5` | `4` | distance coefficients of the cell cloglog (`1` = ln d, else bins) |
-| `--n_tau` | `1` or `n_coef` | `1` | trade-cost parameters (`1` = τ = d^α; else one distance elasticity per segment between bin centres, nesting d^α) |
+| `<industry>` | `aero`, `auto`, `car`, `both` | — | economy (`both` runs auto, then aero once auto has finished, in one background chain; one `logs.log` per industry) |
+| `--n_coef` | `1`, `4` | `4` | block-4 specification and file suffix: `1` = ln d; `4` = three distance categories, ]0,50], ]50,100], >100 km, against the downstream ZE of the area |
+| `--n_tau` | `1` or `n_coef` | `n_coef` | trade costs (`1` = τ = d^α; `n_coef` = one distance elasticity per segment between the category knots, 3 α's, increasing, nesting d^α) |
 | `--n_rho_inf` | integer | `10000` | unused (inference now from fake worlds, at the estimation's `N_rho`); kept so old calls parse |
 | `--relax_n_lo` | `true`, `false` | `false` | DIAGNOSTIC: N_LO forced to 1 (drops the model's bound) |
-| `--profile_head` | `true`, `false` | `false` | (Ω^L, Ω^s, A) profiled jointly with T from blocks 1–3; search over [α ; κ] only, blocks 1–3 out of the loss |
 
-Outputs go to `reporting_<industry>_profiled_aa_gran_kappa[_nlo1][_profhead]_pso/` (log in `logs.log`;
+Outputs go to `reporting_<industry>_profiled_aa_gran_kappa[_nlo1]_pso/` (log in `logs.log`;
 stop with `pkill -f 'julia.*main'`). Worker count: `N_WORKERS` (default 50), heap per
 worker: `WORKER_HEAP_HINT` (default 2G).
 
 ## What it computes
 
-**Imports.** Each upstream sector has one foreign competitor, with a cost common to all
-buyers and Fréchet scale Φ^F_s: `Φ_rs = Σ_l T_ls (w τ)^{−θ} + Φ^F_s`. Φ^F_s is the last
-column of T (`FOREIGN_COL`) and is profiled with it on the import share
-`f̂_s = 1 − domestic_share[s]`, the foreign row of the γ block. γ, the sector shares (block 2)
+**Imports.** An importing sector (`f̂_s = 1 − domestic_share[s] > 0`) takes ONE of two
+branches. With a foreign geography (`foreign_geography_sector = 1`: goods with group imports)
+it has one foreign supplier per country p with γ*_ps > 0, of Fréchet scale T_ps, whose goods
+enter France at zone e(r, s, p) and travel to buyer r at the cost d^{α*}:
+`Φ_rs = Σ_l T_ls (w τ)^{−θ} + Σ_p T_ps K_rps`, `K_rps = d_{e(r,s,p),r}^{−θα*}`. α* = θα*/θ
+comes from `foreign_parameters.csv` (a PPML elasticity of imports to the domestic distance)
+and is held fixed everywhere, independent of the domestic α. T_ps (T column
+`FOREIGN_COL + p`) is profiled with the areas' T on the country's share of the sector's
+purchases, `f̂_s γ*_ps` (moment `gamma_F[s-p]`, parameter `TF[s-p]`), by the same damped
+Sinkhorn update. The other importing sectors (services, goods without group imports) keep
+one global supplier, common to every buyer: `Φ_rs = … + Φ^F_s`, Φ^F_s in `FOREIGN_COL`
+profiled on f̂_s (`f_foreign[s]`, `PhiF[s]`). Each supplier draws one bid per variety; the
+cheapest delivered bid competes with the best French cell for each buyer, so a buyer's
+import share varies with its distance to the entry points and with its domestic supplier
+pool. γ, the sector shares (block 2)
 and the labour share are all shares of TOTAL purchases, imports included, as in the data.
 Imported varieties enter the price indices but create no French linkage. The upper bound
 of the N_s bisection becomes `N^obs_s / q_s` (q_s = share of varieties France wins for at
-least one buyer), and the draw count is sized by `N^obs_s / (1 − f̂_s)` (capped by
-`N_RHO_MAX`, 2000). A sector with `domestic_share = 1` has no foreign competitor, and then
-the code reproduces the domestic-only model bit for bit.
+least one buyer), and the draw count is sized by `N^obs_s / (1 − f̂_s)` (capped at 2000).
+`--n_max=N` (ENV `N_MAX`) replaces the data bound itself: the bisection searches up to
+N in every sector (N_s q_s may then exceed N^obs_s, i.e. an observed supplier stands for
+several varieties) and the model is simulated on N draws. A sector with
+`domestic_share = 1` has no foreign competitor.
 
-1. **Step 1** — identity-weighted PSO over `[Ω^L, Ω^s, A, α, κ]`, T = T* by Sinkhorn
-   inversion of the observed area-level sourcing shares, N_s by integer bisection on the
-   zero-supplier share; a joint fit then block-coordinate loops → θ̂₁ (`step1/`).
+**The rest of the world in Ḡ_s(0).** In an importing sector the rest of the world is region
+L_s + 1 of the count moment (L_s the sector's French cells). Model:
+`Ḡ_s = [Σ_l (1 − q_l)^{N_s} + (1 − q^F_s)^{N_s}] / (L_s + 1)`, q^F_s the share of varieties
+the RoW wins for at least one buyer. Data: the IO import share f̂_s > 0 says the RoW
+supplies, so the target is `L_s/(L_s + 1) · Ĝ_s(0)` (`G_TARGET`; the French-cell share of
+`G_K.csv` is `G_TARGET_FRANCE`). The fake worlds measure Ḡ_s(0) the same way. The count
+curve Ḡ_s(K) stays on French cells, as `G_K.csv`.
+
+**Buyers' import shares.** The buyers' import shares are neither targeted nor reported by
+the Julia code (the customs shares are no longer read); they follow from the foreign
+geography and the domestic supplier pool (the Python reporting computes them, with the
+domestic amplification D_r, in `diffusion_lib`). The counterfactuals hold every buyer's import share at its estimate, so they move the domestic
+network only; α* stays fixed in them.
+
+1. **Step 1** — identity-weighted PSO over `[α ; κ]` on blocks 4–6. At each (α, κ), T and
+   the aggregates (χ^L, χ^s, A) are profiled jointly (`profile_ge`): they reproduce the
+   area-level sourcing shares and blocks 1–3 (labour share, sector shares, sales shares)
+   exactly. N_s by integer bisection on the zero-supplier share. A first stage on the whole
+   box, then stages in narrowing boxes → θ̂₁ (`step1/`).
 2. **Step 2** — `WORLD_B_W` (1000) fake worlds at θ̂₁: one network of N̂_s varieties with
-   i.i.d. draws, its own β, γ, G, π; T re-inverted with A updated, N calibrated, β
+   i.i.d. draws, its own β, γ, G, π, labour and sector shares; T and the aggregates
+   re-profiled on them, N calibrated, β
    simulated with the world's seed; `W = Cov(β_world − β_sim)^{-1}` on block 4 (`step2/`).
    Then the Step-4 inference at θ̂₁ with Step 1's weighting W = I (`step2/inference_world/`).
-3. **Step 3** — `[α ; κ]` re-estimated under W on block 4, the rest fixed at θ̂₁ → θ̂₂ (`step3/`).
-4. **Step 4** — `WORLD_B_INF` (500) fake worlds at θ̂₂, the whole chain (T, A, N, local
+3. **Step 3** — `[α ; κ]` re-estimated under W on block 4, starting at θ̂₁ (T and the aggregates re-profiled) → θ̂₂ (`step3/`).
+4. **Step 4** — `WORLD_B_INF` (500) fake worlds at θ̂₂, the whole chain (profile of T and the aggregates, N, local
    search over α, κ) re-run in each (`step3/inference_world/`): sd, 2.5/97.5% quantiles and
    bias for every parameter, the dispersion of log T, and closed-form counterfactuals (mean sourcing distance, local share at 100/200 km
    under the estimate, equal T, no trade cost).
 
 Steps 2 and 4 end with the **moment sensitivity** (`sensitivity.jl`, `<step>/sensitivity/`):
-one-parameter profiles of α, κ and N_s (T re-inverted at each point) and a Jacobian over
-the head, α, κ, T and N_s by central differences with common random numbers, on the
+one-parameter profiles of α, κ and N_s (T and the aggregates re-profiled at each point) and a
+Jacobian over the aggregates, α, κ, T and N_s by central differences with common random numbers, on the
 estimation draws and `SENS_K` (10) independent draw sets. `SENS=0` skips it.
 
 Post-hoc: the firm-level economy at θ̂₁ and θ̂₂ (`suppliers.parquet` etc.), the input of
