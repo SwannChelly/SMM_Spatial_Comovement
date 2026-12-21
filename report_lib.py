@@ -907,7 +907,7 @@ def plot_extensive_ame(data, table=None, density=False, save_to=None, quantiles=
                          ylabel=("Supply probability\ndifference (in pp)" if k == 0
                                  else "pp per unit of ln n"),
                          xlabel=("Distance" if n_distance > 1 else "") if k == 0 else "Density",
-                         sim_label=sim_label, legend=(k == 0))
+                         sim_label=sim_label, legend=False)
         panel_ax.axhline(0, color="black", ls="dashed", lw=0.8, zorder=0)
         if k == 0 and n_distance_ticks >= 5:
             # five bin labels plus the reference do not fit at the default size
@@ -915,6 +915,8 @@ def plot_extensive_ame(data, table=None, density=False, save_to=None, quantiles=
                           if isinstance(mpl.rcParams["xtick.labelsize"], (int, float))
                           else "small")
     fig.tight_layout()
+    # Legend below the x-axis of the distance panel, as in plot_G0.
+    _legend_below_xaxis(panel_axes[0])
     if has_band and not ame_table["inside_band"].all():
         print(f"[plot_extensive_ame] {data['industry']}: data outside the 95% simulation "
               f"band for {list(ame_table.index[~ame_table['inside_band']])}.")
@@ -1439,8 +1441,11 @@ def plot_count_curve(data, K_values=None, save_to=None, z_critical=1.96, df=None
         _paired_errorbar(
             ax, sectors, curve_K["empirical"].values, curve_K["simulated"].values,
             None, None, z_critical=z_critical, band_sim=band,          # no interval on the data point
-            ylabel=rf"$\bar{{G}}_s({K})$", rotate=45)
+            ylabel=rf"$\bar{{G}}_s({K})$", rotate=45,
+            sim_label=_ci_label("Simulated", band is not None, "band"), legend=False)
         ax.figure.tight_layout()
+        # Legend below the rotated tick labels, as in plot_G0.
+        _legend_below_xaxis(ax)
         if stem:
             path = f"{stem}_K{K}{ext or '.pdf'}"
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
