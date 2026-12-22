@@ -158,7 +158,16 @@ cheapest delivered bid competes with the best French cell for each buyer, so a b
 import share varies with its distance to the entry points and with its domestic supplier
 pool. γ, the sector shares (block 2)
 and the labour share are all shares of TOTAL purchases, imports included, as in the data.
-Imported varieties enter the price indices but create no French linkage. The upper bound
+Imported varieties enter the within-sector split but create no French linkage.
+
+**Two layers in every simulated economy** (`solve_network`, Python `simulate_economy`).
+Sector-level decisions are taken at the EXPECTED EK indices `P_sr = Γ_s Φ_rs^{−1/θ}`
+(Φ_rs = Φ^dom_rs + Φ^F_rs): P_r, c_r, the sector spending and the downstream sales are the
+closed forms of `compute_prices_analytical`, the same in every draw. Only the split of a
+sector's spending across the network's varieties uses the realised prices,
+`v_ρ = p_ρ^{1−ν_s} / Σ_ρ' p_ρ'^{1−ν_s}` (domestic and imported varieties). The simulated
+blocks 1–3 therefore equal their profile exactly, and in a fake world only γ_b, β_b and Ḡ_b
+are random. The upper bound
 of the N_s bisection becomes `N^obs_s / q_s` (q_s = share of varieties France wins for at
 least one buyer), and the draw count is sized by `N^obs_s / (1 − f̂_s)` (capped at 2000).
 `--n_max=N` (ENV `N_MAX`) replaces the data bound itself: the bisection searches up to

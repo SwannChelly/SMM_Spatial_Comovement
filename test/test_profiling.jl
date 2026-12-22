@@ -12,8 +12,8 @@
 #   (2) EXACTNESS at the real targets: analytical blocks 1–3 and γ on target.
 #   (3) UNIQUENESS: perturbed starts land on the same (T, aggregates).
 #   (4) STABILITY vs α: convergence of the profile over an α grid, at two dampings.
-#   (5) MONTE-CARLO GAP: the SIMULATED blocks 1–3 at the profile against their
-#       targets — what blocks 1–3 would add to the loss if they stayed in it.
+#   (5) SIMULATED blocks 1–3 at the profile against their targets: zero up to rounding,
+#       since `solve_network` takes sector spending at the expected price indices.
 #   (6) FAKE WORLD: `profile_world` on a world drawn at the profile returns aggregates
 #       near the estimate, and a world equal to the analytical model returns them exactly.
 
@@ -108,7 +108,7 @@ for a in sort(unique(vcat(alpha0[1] .* [0.5, 1.0, 2.0, 4.0], [1.0, 1.5])))
     @printf("  %6.3f | %-22s\n", a, join(h, " / "))
 end
 
-# ── (5) Monte-Carlo gap ─────────────────────────────────────────────────────
+# ── (5) Simulated blocks 1–3 ────────────────────────────────────────────────
 println("\n(5) Simulated blocks 1–3 at the profile (N_rho = $N_rho)")
 x0 = vcat(zeros(first(alpha_range()) - 1), alpha0, kappa0, vec(permutedims(T_rs_init))[T_MASK])
 profiled_theta  = profile_theta(x0)
@@ -119,6 +119,9 @@ targets = profile_targets()
 @printf("  |labor sim − target| = %.2e\n", abs(m[1][1] - targets.labor_share))
 @printf("  max|industry sim − target| = %.2e (scale %.2e)\n", maximum(abs.(vec(m[2]) .- targets.sector_shares)), maximum(targets.sector_shares))
 @printf("  max|π_r sim − target| = %.2e (scale %.2e)\n", maximum(abs.(vec(m[3]) .- targets.sales_shares)), maximum(targets.sales_shares))
+check("simulated blocks 1–3 on target at the profile (expected-index upper layer, 1e-12)",
+      max(abs(m[1][1] - targets.labor_share), maximum(abs.(vec(m[2]) .- targets.sector_shares)),
+          maximum(abs.(vec(m[3]) .- targets.sales_shares))) < 1e-12)
 
 # ── (6) Fake worlds ─────────────────────────────────────────────────────────
 println("\n(6) Fake world: profile of (T, χ^L, χ^s, A) on the world's moments")
