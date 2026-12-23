@@ -607,8 +607,13 @@ end
                   return_firm_level=false, frechet=nothing) -> NamedTuple
 
 Ricardian selection (lowest-cost cell wins each variety for each buyer), nested CES
-price indices, downstream sales and trade flows, on the passed draws (`N_rho_eff` =
-their row count). `u_draws` is `N_rho_eff × (n_good + N_FOREIGN_SUPPLIERS)` (cells, then one
+spending, downstream sales and trade flows, on the passed draws (`N_rho_eff` =
+their row count). Two layers: the sector price indices P_sr, the bundle index P_r, the unit
+cost c_r and the downstream sales are taken at the EXPECTED EK indices Γ_s Φ_rs^{−1/θ}
+(closed form, foreign scales included: `compute_prices_analytical`), so every buyer's
+sector spending is deterministic; within a sector, that spending is split across the
+network's varieties at their REALISED prices, v_ρ = w_ρ p_ρ^{1−ν_s} / Σ_ρ' w_ρ' p_ρ'^{1−ν_s}
+(domestic and imported varieties; the weights' scale cancels). `u_draws` is `N_rho_eff × (n_good + N_FOREIGN_SUPPLIERS)` (cells, then one
 column per foreign supplier) and `sample_weights` `N_rho_eff × n_good`.
 
 Returns `X_ls_flat` (n_good, domestic sales of each cell), `X_F_flat` (S, imports),
@@ -639,7 +644,6 @@ function solve_network(params; u_draws::Matrix{Float64},
     chi_L, chi_s, A_r, alpha, T_vec, foreign_scale = unpack_params(params)
     tau = precomputed_tau === nothing ? build_tau(alpha) : precomputed_tau
     T_ls = reshape(T_vec, S, R)
-    nu_s_mat = reshape(nu_s, 1, S)
     N_rho_eff = size(u_draws, 1)
     @assert size(sample_weights, 1) == N_rho_eff "sample_weights rows must match u_draws rows"
     N_FOREIGN_SUPPLIERS > 0 && @assert(size(u_draws, 2) >= n_good + N_FOREIGN_SUPPLIERS,
@@ -696,14 +700,27 @@ function solve_network(params; u_draws::Matrix{Float64},
         firm_exp_val = Float64[]; firm_deriv_val = Float64[]
     end
 
+    # 4) Upper layer at the EXPECTED price indices (decisions taken before the draw is known):
+    #    P_sr = Γ_s Φ_rs^{−1/θ} with Φ_rs = Φ^dom_rs + Φ^F_rs, P_r = [Σ_s χ^s P_sr^{1−ν}]^{1/(1−ν)},
+    #    c_r = [χ^L w_r^{1−λ} + (1−χ^L) P_r^{1−λ}]^{1/(1−λ)} and the downstream sales, all in
+    #    closed form (`compute_prices_analytical`). The sector spending of every buyer is
+    #    therefore deterministic; only its split across the varieties below uses the draws.
+    upper_layer = compute_prices_analytical(chi_L, chi_s, A_r, T_ls, tau;
+                                            PhiF = foreign_scale_by_buyer(foreign_scale))
+
     for dr in 1:R_downstream
-        region = DOWNSTREAM_REGIONS[dr]
+        region          = DOWNSTREAM_REGIONS[dr]
         winner_good_idx = view(winners_all, :, :, dr)
         p_rho_s         = view(prices_all, :, :, dr)
+        P_sr_expected   = view(upper_layer.P_sr, :, dr)
+        P_r             = upper_layer.P_r[dr]
+        c_r             = upper_layer.c_r[dr]
+        c_tilde_r[dr]   = upper_layer.c_tilde_r[dr]
 
-        # 4) Nested CES price indices at the realised prices:
-        #    P_sr = [Σ_ρ w_ρ p_ρ^{1−ν_s}]^{1/(1−ν_s)}, P_r = [Σ_s χ^s P_sr^{1−ν}]^{1/(1−ν)},
-        #    c_r = [χ^L w_r^{1−λ} + (1−χ^L) P_r^{1−λ}]^{1/(1−λ)}.
+        # 5) Lower layer: within sector s, the share of variety ρ in the sector's spending
+        #    is v_ρ = w_ρ p_ρ^{1−ν_s} / Σ_ρ' w_ρ' p_ρ'^{1−ν_s} at the REALISED prices of the
+        #    network's varieties (domestic and imported), so Σ_ρ v_ρ = 1 in every sector
+        #    with a winner. `realised_ces_sum` is that denominator.
         for s in 1:S
             nu_within = nu_s[s]
             for rho in 1:N_rho_eff
@@ -715,35 +732,27 @@ function solve_network(params; u_draws::Matrix{Float64},
                 ces_buf[rho, s] = w_rho_s[rho, s] * p_rho_s[rho, s]^(1 - nu_within)
             end
         end
-        P_sr = sum(ces_buf, dims=1).^(1 ./ (1 .- nu_s_mat))
-        P_r = sum(P_sr.^(1 - nu) .* reshape(chi_s, 1, S))^(1 / (1 - nu))
-        c_r = (chi_L * regional_wages[region]^(1-lambda) +
-               (1-chi_L) * P_r^(1-lambda))^(1/(1-lambda))
-        c_tilde_r[dr] = c_r / A_r[dr]
+        realised_ces_sum = sum(ces_buf, dims=1)
 
-        # 5) Expenditure share of each won variety in the buyer's unit cost; imported
-        #    varieties go to the foreign bill and create no domestic linkage.
+        # 6) Expenditure share of each won variety in the buyer's unit cost: v_ρ times the
+        #    sector's share at the expected indices, χ^s (1−χ^L) (P_sr/P_r)^{1−ν} (P_r/c_r)^{1−λ}.
+        #    Imported varieties go to the foreign bill and create no domestic linkage.
         labor_substitution_factor = (1 - chi_L) * (P_r / c_r)^(1 - lambda)
         for s in 1:S
-            P_sr_value = P_sr[s]
-            nu_within = nu_s[s]
+            realised_ces_sum[s] > 0 || continue
+            sector_share = chi_s[s] * labor_substitution_factor * (P_sr_expected[s] / P_r)^(1 - nu)
             for rho in 1:N_rho_eff
                 winner = winner_good_idx[rho, s]
                 winner == 0 && continue
+                variety_share = ces_buf[rho, s] / realised_ces_sum[s]
                 if winner < 0
-                    import_value = w_rho_s[rho, s] * chi_s[s] * (1-chi_L) *
-                        (p_rho_s[rho, s] / P_sr_value)^(1 - nu_within) *
-                        (P_sr_value / P_r)^(1 - nu) *
-                        (P_r / c_r)^(1 - lambda)
+                    import_value = variety_share * sector_share
                     X_F_by_r[s, dr] += import_value
                     X_F_supplier_by_r[-winner, dr] += import_value
                     continue
                 end
                 linkages_flat[rho, winner] = true
-                exp_val = sample_weights[rho, winner] * chi_s[s] * (1-chi_L) *
-                    (p_rho_s[rho, s] / P_sr_value)^(1 - nu_within) *
-                    (P_sr_value / P_r)^(1 - nu) *
-                    (P_r / c_r)^(1 - lambda)
+                exp_val = variety_share * sector_share
                 X_shares_by_r[winner, dr] += exp_val
                 X_dom_by_r[s, dr] += exp_val
                 if return_firm_level
@@ -755,13 +764,11 @@ function solve_network(params; u_draws::Matrix{Float64},
         end
     end
 
-    # 6) Downstream market: p_r = c̃_r/μ, P = [Σ_r p_r^ε δ_r]^{1/ε}, Y_r = p_r^ε P^{−ε} δ_r (E = 1).
-    mu  = epsilon/(epsilon - 1)
-    p_r = c_tilde_r ./ mu
-    P_agg = sum(p_r.^epsilon .* delta_r[DOWNSTREAM_REGIONS])^(1/epsilon)
-    Y_r = p_r.^epsilon .* P_agg^(-epsilon) .* 1.0 .* delta_r[DOWNSTREAM_REGIONS]
+    # 7) Downstream market at the expected indices (step 4): p_r = c̃_r/μ,
+    #    P = [Σ_r p_r^ε δ_r]^{1/ε}, Y_r = p_r^ε P^{−ε} δ_r (E = 1).
+    mu = upper_layer.mu; P_agg = upper_layer.P_agg; Y_r = upper_layer.Y_r
 
-    # 7) Trade flows: each buyer's spending shares times its total cost μ Y_r.
+    # 8) Trade flows: each buyer's spending shares times its total cost μ Y_r.
     X_ls_flat = zeros(n_good)
     X_F_flat  = zeros(S)
     X_F_supplier_flat = zeros(N_FOREIGN_SUPPLIERS)

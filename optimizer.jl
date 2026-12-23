@@ -290,7 +290,7 @@ loops stop when the parameters move by less than 1e-6 between consecutive stages
 - `start`: the full level vector the search starts from (its (α, κ) is the warm-start particle).
 - `fresh_start`: `true` (Step 1) searches the whole box at stage 0; `false` (Step 3) a box of tightness 0.5 around `start`.
 - `weight_matrix`: the weighting matrix of the loss; `nothing` means the identity.
-- `loss_blocks`: the moment blocks in the loss. Step 1 uses `[4, 5, 6]`: blocks 1–3 and γ are matched by the profile, and their SIMULATED values differ from the targets only by the Monte-Carlo error of the realised price indices. Step 3 uses `[4]` with the fake-world W.
+- `loss_blocks`: the moment blocks in the loss. Step 1 uses `[4, 5, 6]`: blocks 1–3 and γ are matched by the profile; the SIMULATED blocks 1–3 equal it exactly (the upper layer of `solve_network` is at the expected indices) and the simulated γ differs from it by the Monte-Carlo error of the within-sector split. Step 3 uses `[4]` with the fake-world W.
 - `output_subfolder`: the step folder under `output_folder`.
 - `max_loop`: the maximum number of stages after stage 0.
 - `n_particles`: the swarm size, which should be a multiple of `nworkers()`.

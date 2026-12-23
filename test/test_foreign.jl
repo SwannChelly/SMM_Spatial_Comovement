@@ -184,7 +184,7 @@ check("simulated γ sums to one per sector over the T columns",
 check("industry shares (total purchases) sum to one", abs(sum(m.agg_industry_share) - 1) < 1e-12)
 @printf("  import share: simulated %s | target %s\n", string(round.(m.foreign_share, digits = 4)),
         string(round.(FOREIGN_SHARE, digits = 4)))
-check("simulated import share within 0.05 of f̂ (Monte-Carlo gap of the realised prices)",
+check("simulated import share within 0.05 of f̂ (Monte-Carlo gap of the within-sector split)",
       maximum(abs.(m.foreign_share[imp] .- FOREIGN_SHARE[imp])) < 0.05)
 check("simulated foreign shares by supplier within 0.05 of target",
       maximum(abs.(gs[FOREIGN_SUPPLIER_COL[k], FOREIGN_SUPPLIER_SECTOR[k]] - EMP_GAMMA_T[FOREIGN_SUPPLIER_COL[k], FOREIGN_SUPPLIER_SECTOR[k]])

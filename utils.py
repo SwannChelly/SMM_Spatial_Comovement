@@ -2003,6 +2003,14 @@ def simulate_economy(data, theta_plus=None, *, alpha=None, equalise_T=False, kap
       `theta_total_rs` = chi_s (P_sr/P_r)^(1-nu), the sector mix of the TOTAL bill.
     Without imports `D_r = D_total_r` and `theta_rs = theta_total_rs` exactly.
 
+    TWO LAYERS, as Julia's `solve_network`: `P_sr`, `P_r`, `c_r`, `c_tilde_r`, `Y_r`, `P`,
+    `D_total_r` and `theta_total_rs` are taken at the EXPECTED EK indices
+    `P_sr = Gamma_s (Phi^dom_rs + Phi^F_rs)^(-1/theta)` (sector decisions are taken before
+    the draw is known), so they are the same in every replication; within a sector, the
+    buyer's spending is split across the N varieties at their REALISED prices,
+    `p^(1-nu_s) / sum p^(1-nu_s)` over domestic and imported varieties. `M_rs`, `D_r` and
+    `theta_rs` still vary across replications through the realised import share.
+
     Returns `variety_panel`'s structure per sector (so every existing consumer reads it
     unchanged) plus the value block per (replication, buyer) and the cost shares.
     """
@@ -2081,11 +2089,34 @@ def simulate_economy(data, theta_plus=None, *, alpha=None, equalise_T=False, kap
 
     mu_inv = theta_plus["epsilon"] / (theta_plus["epsilon"] - 1.0)           # mu = eps/(eps-1)
     economy, val_rows = Economy(), []
+
+    # The upper layer at the EXPECTED price indices, as Julia's `solve_network`: sector
+    # spending is decided before the draw is known, so P_sr = Gamma_s Phi_rs^(-1/theta) with
+    # Phi_rs = Phi^dom_rs + Phi^F_rs (the regime's, which holds f_rs), and P_r, c_r and the
+    # downstream sales follow in closed form. The same in every replication.
+    # Phi^dom_rs = sum_l T_ls tau_lr^(-theta), from the same T_cell and log_tau the bids use
+    Phi_domestic = np.array([np.exp(np.log(np.maximum(blocks[s]["T_cell"], 1e-300))[:, None]
+                                    - theta * blocks[s]["log_tau"]).sum(axis=0) for s in range(S)])
+    Phi_total = Phi_domestic + PhiF_s                                                  # (S, R_d)
+    gamma_factor = np.array([math.gamma((theta + 1.0 - float(theta_plus["nu_s"][s])) / theta)
+                             ** (1.0 / (1.0 - float(theta_plus["nu_s"][s]))) for s in range(S)])
+    P_sr = gamma_factor[:, None] * Phi_total ** (-1.0 / theta)
+    P_r = (chi_s[:, None] * P_sr ** (1.0 - nu)).sum(axis=0) ** (1.0 / (1.0 - nu))
+    wage_buyer = wage[down - 1]
+    c_r = (chi_L * wage_buyer ** (1.0 - lam) + (1.0 - chi_L) * P_r ** (1.0 - lam)) ** (1.0 / (1.0 - lam))
+    c_tilde = c_r / A
+    labor_substitution_factor = (1.0 - chi_L) * (P_r / c_r) ** (1.0 - lam)           # TOTAL intermediate share
+    # each sector's share of the buyer's cost, chi_s (1-chi_L) (P_sr/P_r)^(1-nu) (P_r/c_r)^(1-lambda)
+    theta_total_rs = chi_s[:, None] * (P_sr / P_r[None, :]) ** (1.0 - nu)
+    sector_cost_share = theta_total_rs * labor_substitution_factor[None, :]            # (S, R_d)
+    # the downstream demand system: p_r = c_tilde/mu, P = (sum p^eps delta)^(1/eps)
+    p_r = c_tilde / mu_inv
+    P_agg = (p_r ** theta_plus["epsilon"] * theta_plus["delta"]).sum() ** (1.0 / theta_plus["epsilon"])
+    Y_r = p_r ** theta_plus["epsilon"] * P_agg ** (-theta_plus["epsilon"]) * theta_plus["delta"]
     accumulated = {s: {"W": [], "v": [], "rep": [], "exp": [], "z": []} for s in range(S)}
 
     for b in range(n_rep):
-        P_sr = np.empty((S, R_d))
-        price_keep, winner_keep, imported_keep = {}, {}, {}
+        price_keep, winner_keep, imported_keep, variety_share = {}, {}, {}, {}
         for s in range(S):
             sector_block = blocks[s]
             cells, N, nu_within = sector_block["cells"], N_varieties[s], float(theta_plus["nu_s"][s])
@@ -2131,7 +2162,9 @@ def simulate_economy(data, theta_plus=None, *, alpha=None, equalise_T=False, kap
                 imported = np.zeros(price.shape, dtype=bool)
             accumulated[s]["z"].append(z_winner)
             ces_term = price ** (1.0 - nu_within)
-            P_sr[s] = (ces_term.mean(axis=0)) ** (1.0 / (1.0 - nu_within))         # weights are 1/N
+            # the lower layer: the variety's share of the buyer's spending on s at the
+            # REALISED prices of the N varieties, domestic and imported (sums to one)
+            variety_share[s] = ces_term / ces_term.sum(axis=0, keepdims=True)
             price_keep[s], winner_keep[s], imported_keep[s] = price, winner, imported
             # v: the variety's share of the buyer's DOMESTIC spending on s (zero if imported)
             y_dom = np.where(imported, 0.0, ces_term)
@@ -2141,30 +2174,16 @@ def simulate_economy(data, theta_plus=None, *, alpha=None, equalise_T=False, kap
             accumulated[s]["W"].append(winner_keep[s].astype(float))
             accumulated[s]["rep"].append(np.full(N, b))
 
-        P_r = (chi_s[:, None] * P_sr ** (1.0 - nu)).sum(axis=0) ** (1.0 / (1.0 - nu))
-        wage_buyer = wage[down - 1]
-        c_r = (chi_L * wage_buyer ** (1.0 - lam) + (1.0 - chi_L) * P_r ** (1.0 - lam)) ** (1.0 / (1.0 - lam))
-        c_tilde = c_r / A
-        labor_substitution_factor = (1.0 - chi_L) * (P_r / c_r) ** (1.0 - lam)           # TOTAL intermediate share
         M_rs = np.zeros((S, R_d))                                        # imports per unit of cost
         for s in range(S):
-            nu_within = float(theta_plus["nu_s"][s])
-            e = ((1.0 / N_varieties[s]) * chi_s[s] * (1.0 - chi_L)
-                 * (price_keep[s] / P_sr[s][None, :]) ** (1.0 - nu_within)
-                 * (P_sr[s][None, :] / P_r[None, :]) ** (1.0 - nu)
-                 * (P_r[None, :] / c_r[None, :]) ** (1.0 - lam))
+            e = variety_share[s] * sector_cost_share[s][None, :]          # (var, buyer)
             if imports[s]:
                 M_rs[s] = np.where(imported_keep[s], e, 0.0).sum(axis=0)
                 e = np.where(imported_keep[s], 0.0, e)                     # no French linkage
             accumulated[s]["exp"].append(e)
-        # the downstream demand system: p_r = c_tilde/mu, P = (sum p^eps delta)^(1/eps)
-        p_r = c_tilde / mu_inv
-        P_agg = (p_r ** theta_plus["epsilon"] * theta_plus["delta"]).sum() ** (1.0 / theta_plus["epsilon"])
-        Y_r = p_r ** theta_plus["epsilon"] * P_agg ** (-theta_plus["epsilon"]) * theta_plus["delta"]
-        theta_total_rs = chi_s[:, None] * (P_sr / P_r[None, :]) ** (1.0 - nu)
         if imports.any():
             # domestic purchases from s per unit of cost, and their mix
-            domestic_purchases = theta_total_rs * labor_substitution_factor[None, :] - M_rs
+            domestic_purchases = sector_cost_share - M_rs
             # a buyer that imports EVERY variety of every sector in this replication has no
             # domestic bill: its mix is set to zero (and its D_r is exactly 1)
             domestic_total = domestic_purchases.sum(axis=0, keepdims=True)
@@ -2213,9 +2232,9 @@ def economy_identities(econ, theta_plus, tol=1e-12, verbose=True):
     The identities the forward map satisfies exactly, as a check on the port rather than
     on the economy: each one fixes a different step, so a mismatch NAMES the step.
 
-    (1) `sum_rho exp_val + M_rs = theta_total_rs (D_total_r - 1)` — the definition of the
-        within-sector index `P_sr` (the French and the imported varieties together
-        exhaust the buyer's spending on s), and `v` sums to one over the DOMESTIC
+    (1) `sum_rho exp_val + M_rs = theta_total_rs (D_total_r - 1)` — the within-sector
+        split at realised prices (the French and the imported varieties together exhaust
+        the buyer's spending on s, set at the expected index `P_sr`), and `v` sums to one over the DOMESTIC
         varieties of every (replication, buyer) that buys one.
     (2) `sum_s chi_s (P_sr/P_r)^(1-nu) = 1` — the across-sector index.
     (3) `theta_rs` and `theta_total_rs` sum to one over sectors, so the input mix comes OUT

@@ -547,8 +547,8 @@ end
 
 Analytical blocks 1–3 at a θ against their targets (max |model − target| per block),
 from the full closed-form price solve, in which sales come from A rather than being
-pinned at their target. ≈ 0 at the profile; the gap to the SIMULATED blocks is the
-Monte-Carlo error of the realised price indices.
+pinned at their target. ≈ 0 at the profile; the SIMULATED blocks equal these closed
+forms exactly, since `solve_network` takes its upper layer at the expected indices.
 """
 function aggregate_moment_residuals(chi_L, chi_s, A, T_ls::AbstractMatrix, tau::AbstractMatrix;
                                targets = profile_targets(), PhiF = nothing)
