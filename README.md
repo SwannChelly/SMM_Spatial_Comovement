@@ -166,13 +166,12 @@ N in every sector (N_s q_s may then exceed N^obs_s, i.e. an observed supplier st
 several varieties) and the model is simulated on N draws. A sector with
 `domestic_share = 1` has no foreign competitor.
 
-**The rest of the world in Ḡ_s(0).** In an importing sector the rest of the world is region
-L_s + 1 of the count moment (L_s the sector's French cells). Model:
-`Ḡ_s = [Σ_l (1 − q_l)^{N_s} + (1 − q^F_s)^{N_s}] / (L_s + 1)`, q^F_s the share of varieties
-the RoW wins for at least one buyer. Data: the IO import share f̂_s > 0 says the RoW
-supplies, so the target is `L_s/(L_s + 1) · Ĝ_s(0)` (`G_TARGET`; the French-cell share of
-`G_K.csv` is `G_TARGET_FRANCE`). The fake worlds measure Ḡ_s(0) the same way. The count
-curve Ḡ_s(K) stays on French cells, as `G_K.csv`.
+**Ḡ_s(0) counts French regions only.** No foreign supplier is observed at the firm level, so
+the count moment is the share of the sector's L_s French cells without a supplier, in the
+model `Ḡ_s = Σ_l (1 − p_l)^{N_s} / L_s` and in the data `Ĝ_s(0)` of `G_K.csv` as is
+(`G_TARGET`). Foreign competition still shapes it: each cell's win probability p_l is
+computed against every competitor, foreign suppliers included. The fake worlds measure
+Ḡ_s(0) the same way, and the count curve Ḡ_s(K) is on the same cells.
 
 **Buyers' import shares.** The buyers' import shares are neither targeted nor reported by
 the Julia code (the customs shares are no longer read); they follow from the foreign

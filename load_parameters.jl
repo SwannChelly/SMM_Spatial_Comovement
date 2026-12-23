@@ -156,8 +156,10 @@ end
 @assert all(0 .<= G_target_local .<= 1) "G_K.csv: G(0) must lie in [0,1]"
 println(" Ḡ_s(0) in the data (French cells only): ", round.(G_target_local, digits=4))
 println(" variety-count bounds N_LO = $N_LO_local, N_HI = $N_HI_local")
-# G_TARGET (the targeted Ḡ_s(0), the rest of the world counted as region L_s + 1) is set
-# in section 5, once the cells of each sector are known.
+# The targeted Ḡ_s(0) is the share of FRENCH regions without a supplier, as G_K.csv: no
+# foreign supplier is observed at the firm level, so the count runs over domestic regions
+# only; foreign competition enters through each region's win probability p_r's.
+@everywhere const G_TARGET = $G_target_local
 @everywhere const N_LO     = $N_LO_local
 @everywhere const N_HI     = $N_HI_local
 
@@ -415,28 +417,6 @@ end
 @everywhere const SECTOR_FOREIGN_SUPPLIERS = $([findall(==(s), _foreign_sector) for s in 1:S_])
 @everywhere const FOREIGN_DELIVERY_COST    = $_foreign_delivery
 @everywhere const FOREIGN_KERNEL           = $_foreign_kernel
-
-# ── The rest of the world as region L_s + 1 of the count moment ─────────────────────
-# Ḡ_s(0) is the share of a sector's regions without a supplier. In a sector that imports
-# (foreign column active), the rest of the world is one more supplying region: the mean
-# runs over the L_s French cells AND the RoW. In the data the RoW supplies (the IO import
-# share f̂_s > 0), so its empty indicator is 0 and the target is L_s/(L_s + 1) · Ĝ_s(0),
-# Ĝ_s(0) the French-cell share of G_K.csv (computed on the same L_s cells as the model's).
-# In the model the RoW is empty with probability (1 − q^F_s)^{N_s}, q^F_s the share of
-# varieties it wins for at least one buyer (`gbar_sector(...; k_foreign)`).
-row_in_G_local = [any(view(aa_active_local, s, foreign_col_local:n_Tcol_local)) for s in 1:S_]
-n_cells_of_sector_local = length.(SECTOR_GOOD_INDICES_local)
-G_target_france_local = copy(G_target_local)
-for s in 1:S_
-    row_in_G_local[s] || continue
-    L_s = n_cells_of_sector_local[s]
-    G_target_local[s] = L_s / (L_s + 1) * G_target_france_local[s]
-end
-println(" Ḡ_s(0) target with the RoW as region L_s + 1 (sectors $(findall(row_in_G_local))): ",
-        round.(G_target_local, digits = 4))
-@everywhere const ROW_IN_G        = $row_in_G_local
-@everywhere const G_TARGET_FRANCE = $G_target_france_local
-@everywhere const G_TARGET        = $G_target_local
 
 println("\nEstimated set per sector:")
 @printf("  %-8s %10s %10s %10s %10s\n", "sector", "ZE supply", "ZE control", "ZE total", "AA active")

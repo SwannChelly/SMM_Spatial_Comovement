@@ -345,37 +345,22 @@ and ask whether all of them lost.
 end
 
 """
-    gbar_sector(cells, k_counts, m, n, log_factorial; k_foreign = -1) -> Ḡ_s(n)
+    gbar_sector(cells, k_counts, m, n, log_factorial) -> Ḡ_s(n)
 
-The share of a sector's regions that supply no buyer when the sector has `n` varieties:
-`mean_l (1 − q_l)^n` over its cells. With `k_foreign ≥ 0` (the number of the `m` draws
-the rest of the world wins for at least one buyer) the RoW is region L_s + 1 of the mean:
-`[Σ_l (1 − q_l)^n + (1 − q^F)^n] / (L_s + 1)`; `k_foreign = -1` leaves it out.
+The share of a sector's FRENCH regions that supply no buyer when the sector has `n`
+varieties: `mean_l (1 − p_l)^n` over its cells. Foreign suppliers are not counted as
+regions (no foreign supplier is observed at the firm level); they enter through the win
+probabilities p_l, computed against every competitor, foreign suppliers included.
 """
 function gbar_sector(cells, k_counts::AbstractVector{<:Integer}, m::Integer,
-                     n::Integer, log_factorial::Vector{Float64}; k_foreign::Integer = -1)
+                     n::Integer, log_factorial::Vector{Float64})
     isempty(cells) && return 1.0
     sum_over_cells = 0.0
     @inbounds for g in cells
         sum_over_cells += gbar_cell(k_counts[g], m, n, log_factorial)
     end
-    k_foreign < 0 && return sum_over_cells / length(cells)
-    return (sum_over_cells + gbar_cell(k_foreign, m, n, log_factorial)) / (length(cells) + 1)
+    return sum_over_cells / length(cells)
 end
-
-"""
-    row_win_count(k_foreign, s) -> the RoW win count of sector s for `gbar_sector`, or -1
-
-`k_foreign` (S, or `nothing`) counts the draws won abroad for at least one buyer; the RoW
-enters Ḡ_s only where `ROW_IN_G[s]` (the sector imports).
-"""
-row_win_count(k_foreign, s::Int) = (k_foreign === nothing || !ROW_IN_G[s]) ? -1 : Int(k_foreign[s])
-
-"""
-    foreign_win_counts(network) -> k_F (S): the number of draws whose variety the rest of
-    the world wins for at least one buyer (column sums of `network.foreign_won_flat`)
-"""
-foreign_win_counts(network) = vec(sum(network.foreign_won_flat; dims = 1))
 
 """K values at which the supplier-count distribution is tabulated (K = 0 is targeted)."""
 const COUNT_CURVE_K = 0:3
@@ -459,15 +444,13 @@ function n_lo_bound(s::Int, q)
 end
 
 """
-    concentrate_N_s(k_counts, m; target = G_TARGET, q = nothing, k_foreign = nothing)
+    concentrate_N_s(k_counts, m; target = G_TARGET, q = nothing)
         -> (N_hat (S), clamped (S))
 
 `target` is the Ḡ_s(0) matched: the data by default, a fake world's own realised
 empty-cell share in inference.jl. `q` is `french_variety_share` of the same draws: with
 imports the bounds are `N^obs_s / (R_d q_s)` (`n_lo_bound`) and `N^obs_s / q_s`
-(`n_hi_bound`), `⌈N^obs_s / R_d⌉` and `N^obs_s` without. `k_foreign` (S, `foreign_win_counts`
-of the same draws) adds the rest of the world as region L_s + 1 of Ḡ_s where `ROW_IN_G[s]`;
-`nothing` computes Ḡ_s on the French cells only.
+(`n_hi_bound`), `⌈N^obs_s / R_d⌉` and `N^obs_s` without. Ḡ_s is on the French cells.
 
 Monotone integer bisection on `Ḡ_s(n)` over `[n_lo_bound, n_hi_bound]` matching `target[s]`:
 more varieties leave fewer cells without a buyer, so Ḡ_s is decreasing in n.
@@ -476,7 +459,7 @@ more varieties leave fewer cells without a buyer, so Ḡ_s is decreasing in n.
 signal for the mechanism, reported per sector.
 """
 function concentrate_N_s(k_counts::AbstractVector{<:Integer}, m::Integer;
-                         target::AbstractVector{<:Real} = G_TARGET, q = nothing, k_foreign = nothing)
+                         target::AbstractVector{<:Real} = G_TARGET, q = nothing)
     N_hat   = zeros(Int, S)
     clamped = fill(:none, S)
     log_factorial = gbar_logfact_table(m)
@@ -488,8 +471,7 @@ function concentrate_N_s(k_counts::AbstractVector{<:Integer}, m::Integer;
             N_hat[s] = lower_bound
             continue
         end
-        k_foreign_s = row_win_count(k_foreign, s)
-        G_bar = n -> gbar_sector(cells, k_counts, m, n, log_factorial; k_foreign = k_foreign_s)
+        G_bar = n -> gbar_sector(cells, k_counts, m, n, log_factorial)
         target_s = target[s]
         if G_bar(lower_bound) <= target_s
             N_hat[s], clamped[s] = lower_bound, :lo
@@ -635,9 +617,7 @@ imports per unit of the buyer's cost), `X_F_supplier_by_r` (N_FOREIGN_SUPPLIERS 
 by supplier), `X_dom_by_r` (S × R_d, the
 domestic purchases per unit of the buyer's cost), `c_tilde_r` and `Y_r` (R,
 A-adjusted unit cost and sales, zero outside the downstream zones), `linkages_flat`
-(N_rho_eff × n_good, true where the cell supplies the variety to some buyer),
-`foreign_won_flat` (N_rho_eff × S, true where the rest of the world wins the variety for
-at least one buyer: the RoW region of Ḡ_s) and the weights. `return_firm_level` adds the per-(variety, buyer) expenditure shares (COO
+(N_rho_eff × n_good, true where the cell supplies the variety to some buyer) and the weights. `return_firm_level` adds the per-(variety, buyer) expenditure shares (COO
 vectors), the productivity matrix `z_flat`, the markup `mu` and the price index `P`.
 `frechet` is `frechet_draws(u_draws)` when the caller reuses the same draws (computed
 here otherwise; `FRECHET_U_DRAWS` is used for the estimation draws `U_DRAWS`).
@@ -710,8 +690,6 @@ function solve_network(params; u_draws::Matrix{Float64},
     # 3) Ricardian selection, for every (variety, sector, buyer): the winning cell (−1 when
     #    imported, 0 in a sector without cells) and its delivered price.
     winners_all, prices_all = ricardian_selection(z_inv_by_sector, tau, p_F)
-    # The RoW region of Ḡ_s: varieties a foreign supplier wins for at least one buyer.
-    foreign_won_flat = dropdims(any(<(0), winners_all; dims = 3); dims = 3)
 
     if return_firm_level
         firm_exp_rho = Int[]; firm_exp_s = Int[]; firm_exp_g = Int[]; firm_exp_r = Int[]
@@ -807,7 +785,7 @@ function solve_network(params; u_draws::Matrix{Float64},
     network = (X_ls_flat = X_ls_flat, X_F_flat = X_F_flat, X_F_supplier_flat = X_F_supplier_flat,
                X_F_by_r = X_F_by_r, X_F_supplier_by_r = X_F_supplier_by_r, X_dom_by_r = X_dom_by_r,
                c_tilde_r = c_tilde_r_full, Y_r = Y_r_full,
-               linkages_flat = linkages_flat, foreign_won_flat = foreign_won_flat,
+               linkages_flat = linkages_flat,
                sample_weights = sample_weights)
     return_firm_level || return network
     return merge(network, (z_flat = z_flat, firm_exp_rho = firm_exp_rho, firm_exp_s = firm_exp_s,
@@ -1132,23 +1110,21 @@ function compute_moments(network, params; N_fixed::Union{Nothing, Vector{Int}}=n
     end
     q_hat = k_counts ./ n_draw
     q_french = french_variety_share(linkages_flat)
-    k_foreign = foreign_win_counts(network)
-    N_hat_free, clamped = concentrate_N_s(k_counts, n_draw; q = q_french, k_foreign = k_foreign)
+    N_hat_free, clamped = concentrate_N_s(k_counts, n_draw; q = q_french)
     N_hat = N_fixed === nothing ? N_hat_free : copy(N_fixed)
 
     # 4. The cell-level cloglog on networks of N̂_s varieties.
     reg_coef, reg_fail, _ = cell_cloglog_moment(linkages_flat, N_hat; perms = perms)
 
-    # 6. The share of regions without a buyer (French cells + the RoW as region L_s + 1
-    # where ROW_IN_G[s]), and the supplier-count curve (French cells only, as G_K.csv).
+    # 6. The share of French regions without a buyer, and the supplier-count curve (both
+    # on the French cells, as G_K.csv).
     log_factorial = gbar_logfact_table(n_draw)
     G0 = zeros(S)
     G_curve = zeros(S, length(COUNT_CURVE_K))
     @inbounds for s in 1:S
         cells = CELLS_OF_SECTOR[s]
         isempty(cells) && continue
-        G0[s] = gbar_sector(cells, k_counts, n_draw, N_hat[s], log_factorial;
-                            k_foreign = row_win_count(k_foreign, s))
+        G0[s] = gbar_sector(cells, k_counts, n_draw, N_hat[s], log_factorial)
         for (i, K) in enumerate(COUNT_CURVE_K)
             G_curve[s, i] = gbar_sector_K(cells, k_counts, n_draw, N_hat[s], K, log_factorial)
         end
@@ -1161,7 +1137,7 @@ function compute_moments(network, params; N_fixed::Union{Nothing, Vector{Int}}=n
             pi_r = pi_r, reg_coef = reg_coef, gamma_ls = gamma_area, G0 = G0,
             N_hat = N_hat, N_hat_free = N_hat_free, clamped = clamped, q_hat = q_hat,
             q_french = q_french, foreign_share = sector_import_share(gamma_area),
-            G_curve = G_curve, k_counts = k_counts, k_foreign = k_foreign, n_draw = n_draw, reg_fail = reg_fail)
+            G_curve = G_curve, k_counts = k_counts, n_draw = n_draw, reg_fail = reg_fail)
 end
 
 """
@@ -1263,7 +1239,7 @@ function granular_report(params; u_draws=U_DRAWS, sample_weights=SAMPLE_WEIGHTS,
     return (N_hat = moments.N_hat, clamped = moments.clamped, q_hat = moments.q_hat, reg_coef = moments.reg_coef,
             reg_fail = moments.reg_fail, reg_sd = reg_sd, beta_expected = beta_expected,
             G0 = moments.G0, N_count = N_count, EK = expected_suppliers, G_curve = moments.G_curve,
-            k_counts = moments.k_counts, k_foreign = moments.k_foreign, n_draw = moments.n_draw,
+            k_counts = moments.k_counts, n_draw = moments.n_draw,
             q_french = moments.q_french, N_lo = N_lo, N_hi = N_hi, foreign_share = moments.foreign_share,
             gamma_area = moments.gamma_ls)
 end

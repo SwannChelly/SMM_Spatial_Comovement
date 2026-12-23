@@ -630,8 +630,7 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     `CELL_MASK`, `aa_of_ze`, `aa_names`, `T_REF_AA`, `G_target`, `se_empirical`,
     `se_simulated`, `granular_diagnostics`, ...). The gamma blocks are at the
     ATTRACTION-AREA level and keyed `gamma_aa`, not `emp_gamma_ls`. `G_target` (block 6)
-    counts the rest of the world as region L_s + 1 where `row_in_G` (the sector imports):
-    `n_cells_s / (n_cells_s + 1) * G_target_france`, the latter being G_K.csv at K = 0.
+    is G_K.csv at K = 0: the share of French regions without a supplier.
     """
     if mu not in MU_DIRS: # Load the best parameter index, either one or two. 
         raise ValueError(f"mu must be 1 (step1) or 2 (step3), got {mu}")
@@ -863,15 +862,6 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
             G_curve[missing] = 0.0
         G_pmf = G_curve
 
-    # The rest of the world as region L_s + 1 of the TARGETED Gbar_s(0) (load_parameters.jl,
-    # section 5): in a sector that imports (foreign column active) the mean runs over its
-    # L_s simulated cells AND the RoW, which supplies in the data (f_s > 0), so the target
-    # is L_s/(L_s + 1) * Ghat_s(0). G_target_france keeps the French-cell share of G_K.csv;
-    # the count curve G_curve / G_pmf stays French-only, as G_K.csv.
-    row_in_G = T_ACTIVE[:, n_AA:].any(axis=1)
-    n_cells_s = CELL_MASK.sum(axis=1)
-    G_target_france = G_target.copy()
-    G_target = np.where(row_in_G, n_cells_s / (n_cells_s + 1.0) * G_target_france, G_target_france)
 
     # sector names, in the model's 1..S order (sorted A129), as in load_parameters.jl
     filter_df_path = input_folder / "filter_N_upstream.csv"
@@ -1240,8 +1230,8 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
         "agg_industry_share": agg_industry_share, "emp_pi_r": emp_pi_r,
         "reg_coef": reg_coef, "reg_coef_labels": reg_coef_labels, "reg_coef_cov": reg_coef_cov,
         "beta_d": beta_d, "beta_kappa": float(beta_kappa[0]), "log_n_ls": log_n_ls,
-        "G_target": G_target, "G_target_france": G_target_france, "row_in_G": row_in_G,
-        "n_cells_s": n_cells_s, "N_supplier_s": N_supplier_s,
+        "G_target": G_target,
+        "N_supplier_s": N_supplier_s,
         # the WHOLE empirical count curve, Pr(K_ls <= K) by (sector, K); only the
         # K = 0 column is targeted, the rest is the untargeted fit check
         "G_curve": G_curve, "G_curve_K": G_curve_K,
