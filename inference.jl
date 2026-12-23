@@ -24,8 +24,9 @@
 # ── The profile in a world ───────────────────────────────────────────────────
 # The world is treated as the data are: (T, χ^L, χ^s, A) are profiled jointly
 # (`profile_ge`) on the world's own γ_b, labour share L_b, sector shares Õ_b and sales
-# shares π_b, so the sampling noise of these moments enters the parameter draws, and
-# χ^L, χ^s, A are reported with α, κ, N_s and T.
+# shares π_b, and χ^L, χ^s, A are reported with α, κ, N_s and T. Sector spending is set at
+# the EXPECTED price indices (`solve_network`), so L_b, Õ_b and π_b are the closed forms at
+# θ̂ in every world (no sampling noise); the noise of γ_b alone moves (T, χ^L, χ^s, A).
 
 # ── The foreign suppliers ────────────────────────────────────────────────────
 # A world's network draws the foreign bids too (`generate_draws`' foreign columns, one per
