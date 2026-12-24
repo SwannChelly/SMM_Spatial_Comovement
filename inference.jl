@@ -382,7 +382,9 @@ Closed-form geography of the upstream response at `params` (analytical prices, t
 expected network): for every buyer the flows `X_lr` (R × R_d) to each upstream ZE, then the
 purchase-weighted mean sourcing distance (km) and the local shares within each radius,
 aggregated over buyers with their upstream purchases (`mean_*`) and at the median buyer
-(`med_*`), and by buyer (`mean_dist_by_buyer`, `local_share_by_buyer`, one vector per radius). `:equal_T` sets every non-empty cell's T to one (`Equal comparative
+(`med_*`), and by buyer (`mean_dist_by_buyer`, `local_share_by_buyer`, one vector per radius). `amplification_by_buyer` is
+D_r − 1, the domestic upstream sales per euro of final demand (`mean_amplification` weights buyers
+by their sales). `:equal_T` sets every non-empty cell's T to one (`Equal comparative
 advantage`), `:no_trade_cost` sets τ ≡ 1; prices are re-solved in both. The flows are
 DOMESTIC (the shares are of French purchases).
 
@@ -434,7 +436,9 @@ function incidence_stats(params::AbstractVector; regime::Symbol = :estimate,
     buyer_weight = purchases_r ./ sum(purchases_r)
     return (mean_dist = dot(buyer_weight, mean_distance_r), med_dist = median(mean_distance_r),
             mean_local = [dot(buyer_weight, shares) for shares in local_share_r], med_local = [median(shares) for shares in local_share_r],
-            import_share = PhiF ./ prices.Phi, mean_dist_by_buyer = mean_distance_r, local_share_by_buyer = local_share_r)
+            import_share = PhiF ./ prices.Phi, mean_dist_by_buyer = mean_distance_r, local_share_by_buyer = local_share_r,
+            amplification_by_buyer = purchases_r ./ (prices.mu .* prices.Y_r),
+            mean_amplification = sum(purchases_r) / sum(prices.mu .* prices.Y_r))
 end
 
 const CF_REGIMES = (:estimate, :equal_T, :no_trade_cost)
