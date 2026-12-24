@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory() as base:
     points.loc[points.index[-1], "p_value"] = np.nan
     points.to_csv(folder / "truth_test_points.csv", index=False)
     pd.DataFrame({"parameter": parameters, "estimate": 0.2, "lower_pct": -37.5, "upper_pct": 37.5,
-                  "level": 0.05}).to_csv(folder / "truth_test_intervals.csv", index=False)
+                  "lower_status": "ok", "upper_status": "beyond_grid", "level": 0.05}).to_csv(folder / "truth_test_intervals.csv", index=False)
 
     # The local share falls by one point per 10% deviation; equalising T removes five points at each candidate.
     pd.DataFrame([{"parameter": p, "deviation_pct": x, "p_value": p_value, "regime": regime, "buyer": buyer,
@@ -66,7 +66,10 @@ with tempfile.TemporaryDirectory() as base:
     source = source.replace('BASE = ".."', f"BASE = {base!r}").replace('INDUSTRY = "auto"', 'INDUSTRY = "test"')
     with contextlib.redirect_stdout(io.StringIO()):
         exec(compile(source, "truth_test.ipynb", "exec"), {})
-    check("the notebook runs and saves its figure", (folder / "truth_test_test.pdf").exists())
+    figures = ("p_values", "intervals", "outcome_curves", "amplification", "distance_km", "local_share_200km")
+    check("the notebook runs and saves its six figures",
+          all((folder / f"truth_test_{name}_test.pdf").exists() for name in figures))
+
 
 print("ALL GATES PASS" if failures == 0 else f"{failures} GATE(S) FAILED")
 sys.exit(failures > 0)
