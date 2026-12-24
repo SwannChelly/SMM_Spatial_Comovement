@@ -209,6 +209,12 @@ one-parameter profiles of α, κ and N_s (T and the aggregates re-profiled at ea
 Jacobian over the aggregates, α, κ, T and N_s by central differences with common random numbers, on the
 estimation draws and `SENS_K` (10) independent draw sets. `SENS=0` skips it.
 
+**After the run**, `main_truth_test.jl` asks how far from θ̂₂ the true elasticities can be: at each
+candidate it draws `TRUTH_B` (1000) networks from the model and counts those at least as far from
+the model as the data are (`step3/truth_test/`, plotted by `truth_test.ipynb`). From the parent
+directory: `nohup julia SMM_Spatial_Comovement/main_truth_test.jl auto > truth_test_auto.log 2>&1 &`
+(ENV `N_WORKERS`, `TRUTH_B`, `TRUTH_GRID`). `run.sh` stops every Julia process, this one included.
+
 Post-hoc: the firm-level economy at θ̂₁ and θ̂₂ (`suppliers.parquet` etc.), the input of
 the Python `check_against_julia`.
 

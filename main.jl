@@ -76,6 +76,7 @@ mkpath(output_folder)
 include("load_parameters.jl")
 NPZ.npzwrite(joinpath(output_folder, "n_reg_coef.npy"), n_coef)
 NPZ.npzwrite(joinpath(output_folder, "n_tau.npy"), N_TAU)   # the number of α's (3 with bins)
+NPZ.npzwrite(joinpath(output_folder, "n_max.npy"), N_MAX)   # the --n_max of the run, read by main_truth_test.jl
 
 step1_dir = joinpath(output_folder, "step1")
 step3_dir = joinpath(output_folder, "step3")

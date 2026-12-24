@@ -25,7 +25,7 @@ from utils import (
     _despine, _downstream_ze_index, _read_named_value, _ze_key, fs, get_figsize,
     load_granular_data, pct, reference_color, set_name_axis_fontsize, sim_color,
     toulouse_color, unpack_estimated_T, log_tau, tau_elasticity, tau_log_knots, reg_cell_sample,
-    sourcing_geometry,
+    reporting_folder, sourcing_geometry,
 )
 
 
@@ -3417,6 +3417,121 @@ def plot_untargeted_ladder(ladder, industry, figsize=None, save_to=None):
     ax.set_xlabel(r"$\delta/\gamma$ (reduced-form scale)")
     ax.set_title(f"Untargeted moment against Table 3 — {industry}", fontsize=fs(11))
     ax.legend(frameon=False, fontsize=fs(8), loc="lower left")
+    _despine(ax)
+    fig.tight_layout()
+    if save_to:
+        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
+        fig.savefig(save_to, bbox_inches="tight")
+    return ax
+
+
+# ---------------------------------------------------------------------------
+# How far can the true elasticities be from the estimate? (truth_test.jl)
+# ---------------------------------------------------------------------------
+def load_truth_test(industry, base="..", relax_n_lo=False):
+    """
+    The output of `main_truth_test.jl`: `points` (one row per candidate truth, with its
+    p-value), `intervals` (one row per elasticity, the deviations in percent of the
+    estimate that are not rejected) and `outcomes` (the counterfactual outcomes that every
+    candidate implies, by regime and downstream zone).
+    """
+    folder = reporting_folder(industry, base=base, relax_n_lo=relax_n_lo) / "step3" / "truth_test"
+    if not (folder / "truth_test_points.csv").exists():
+        raise FileNotFoundError(f"{folder}: run main_truth_test.jl on '{industry}' first.")
+    return {"points": pd.read_csv(folder / "truth_test_points.csv"),
+            "intervals": pd.read_csv(folder / "truth_test_intervals.csv"),
+            "outcomes": pd.read_csv(folder / "truth_test_outcomes.csv"),
+            "folder": folder}
+
+
+def truth_test_curve(truth_test, parameter):
+    """The p-values along one elasticity, with the estimate itself at a deviation of zero."""
+    points = truth_test["points"]
+    return (points[points["parameter"].isin([parameter, "estimate"])]
+            .dropna(subset=["p_value"]).sort_values("deviation_pct"))
+
+
+def plot_truth_test(truth_test, save_to=None, ncols=2):
+    """
+    One panel per elasticity: the share of simulated networks at least as far from the model
+    as the data are, against the deviation of the candidate truth from the estimate. The
+    candidates under the horizontal line are rejected; the shaded range is the interval.
+    """
+    intervals = truth_test["intervals"]
+    n_rows = int(np.ceil(len(intervals) / ncols))
+    fig_width, fig_height = get_figsize(height_fraction=0.42)
+    fig, panel_axes = plt.subplots(n_rows, ncols, figsize=(fig_width, fig_height * n_rows),
+                                   squeeze=False, sharey=True)
+    for panel_ax, interval in zip(panel_axes.ravel(), intervals.itertuples()):
+        curve = truth_test_curve(truth_test, interval.parameter)
+        if np.isfinite(interval.lower_pct) and np.isfinite(interval.upper_pct):
+            panel_ax.axvspan(interval.lower_pct, interval.upper_pct, color=sim_color, alpha=0.15, linewidth=0)
+        panel_ax.plot(curve["deviation_pct"], curve["p_value"], color=sim_color, marker="o",
+                      markersize=3, linewidth=1.4)
+        panel_ax.axhline(interval.level, color="red", linewidth=1.0, linestyle="dashed")
+        panel_ax.axvline(0, color="black", linewidth=0.8)
+        panel_ax.set_ylim(0, 1.03)
+        panel_ax.set_title(_param_tex(interval.parameter))
+        panel_ax.set_xlabel(f"Deviation ({pct()})")
+        panel_ax.grid(linestyle="dashed", alpha=0.4)
+        _despine(panel_ax)
+    for row_axes in panel_axes:
+        row_axes[0].set_ylabel("p-value")
+    for panel_ax in panel_axes.ravel()[len(intervals):]:
+        panel_ax.set_visible(False)
+    fig.tight_layout()
+    if save_to:
+        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
+        fig.savefig(save_to, bbox_inches="tight")
+    return panel_axes
+
+
+TRUTH_REGIME_NAMES = {"estimate": "Both forces", "equal_T": "Equal comparative advantage",
+                      "no_trade_cost": "No trade cost"}
+TRUTH_OUTCOME_NAMES = {"amplification": r"Amplification $D_r - 1$", "distance_km": "Sourcing distance (km)",
+                       "local_share_100km": "Local share, 100 km", "local_share_200km": "Local share, 200 km"}
+
+
+def outcome_range_over_truths(truth_test):
+    """
+    What the error on the elasticities does to the counterfactuals: for every regime, outcome
+    and downstream zone, the value at the estimate and its range over the candidate truths
+    that are not rejected. `change` is the difference with the estimated regime computed
+    candidate by candidate, since both regimes then share the same elasticities. The range
+    covers candidates that move one elasticity at a time.
+    """
+    level = truth_test["intervals"]["level"].iloc[0]
+    outcomes = truth_test["outcomes"]
+    kept = outcomes[(outcomes["p_value"] >= level) | (outcomes["parameter"] == "estimate")]
+    candidate = ["parameter", "deviation_pct", "outcome", "buyer"]
+    both_forces = kept.loc[kept["regime"] == "estimate", candidate + ["value"]]
+    kept = kept.merge(both_forces.rename(columns={"value": "both_forces"}), on=candidate)
+    kept["change"] = kept["value"] - kept["both_forces"]
+    keys = ["outcome", "regime", "buyer"]
+    ranges = kept.groupby(keys, sort=False)[["value", "change"]].agg(["min", "max"])
+    ranges.columns = [f"{column}_{bound}" for column, bound in ranges.columns]
+    at_estimate = kept[kept["parameter"] == "estimate"].set_index(keys)[["value", "change"]]
+    return at_estimate.join(ranges)[["value", "value_min", "value_max", "change", "change_min", "change_max"]]
+
+
+def plot_outcome_range(truth_test, outcome="local_share_200km", regime="estimate", save_to=None):
+    """
+    One row per downstream zone: the outcome at the estimate (dot) and its range over the
+    candidate truths that are not rejected (bar), zones ordered by the value at the estimate.
+    """
+    zones = (outcome_range_over_truths(truth_test).xs((outcome, regime), level=("outcome", "regime"))
+             .drop(index="average").sort_values("value"))
+    fig_width, _ = get_figsize()
+    fig, ax = plt.subplots(figsize=(0.75 * fig_width, 1.4 + 0.24 * len(zones)))
+    rows = np.arange(len(zones))
+    ax.hlines(rows, zones["value_min"], zones["value_max"], color=sim_color, alpha=0.4, linewidth=5)
+    ax.plot(zones["value"], rows, "o", color="black", markersize=4)
+    ax.set_yticks(rows)
+    ax.set_yticklabels([str(zone).replace("&", r"\&") if mpl.rcParams["text.usetex"] else zone
+                        for zone in zones.index])
+    ax.set_xlabel(TRUTH_OUTCOME_NAMES[outcome])
+    ax.set_title(TRUTH_REGIME_NAMES[regime])
+    ax.grid(axis="x", linestyle="dashed", alpha=0.4)
     _despine(ax)
     fig.tight_layout()
     if save_to:
