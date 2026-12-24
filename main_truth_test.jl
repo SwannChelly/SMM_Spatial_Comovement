@@ -38,11 +38,21 @@ end
 read_scalar(name) = Int(first(NPZ.npzread(joinpath(output_folder, name))))
 n_coef = read_scalar("n_reg_coef.npy")
 n_tau  = read_scalar("n_tau.npy") == 1 ? 1 : n_coef
-isfile(joinpath(output_folder, "n_max.npy")) && (ENV["N_MAX"] = string(read_scalar("n_max.npy")))
+run_diagnostics = NPZ.npzread(joinpath(step3_dir, "granular_diagnostics.npz"))
+n_draw_run = Int(first(run_diagnostics["n_draw"]))
+if isfile(joinpath(output_folder, "n_max.npy"))
+    ENV["N_MAX"] = string(read_scalar("n_max.npy"))
+elseif !haskey(ENV, "N_MAX") && n_draw_run > 2000
+    # A run older than n_max.npy: the automatic draw count never exceeds 2000, so this one is its --n_max.
+    ENV["N_MAX"] = string(n_draw_run)
+    println("n_max.npy not found: N_MAX = $n_draw_run, the number of varieties the run simulated")
+end
 include("load_parameters.jl")
-n_draw_run = Int(first(NPZ.npzread(joinpath(step3_dir, "granular_diagnostics.npz"))["n_draw"]))
 N_rho == n_draw_run || error("this session simulates $N_rho varieties and the run used $n_draw_run: " *
                              "set the environment variable N_MAX to the --n_max of the run")
+isapprox(vec(run_diagnostics["G0_target"]), collect(G_TARGET); atol = 1e-8) ||
+    @warn "The run targeted other shares of cells without a supplier than this session (older code or " *
+          "baseline): its estimate does not match these targets, re-run run.sh before reading the test"
 
 theta_hat_2 = Vector{Float64}(vec(NPZ.npzread(joinpath(step3_dir, "theta_hat_2.npy"))))
 length(theta_hat_2) == last(t_param_range()) ||
