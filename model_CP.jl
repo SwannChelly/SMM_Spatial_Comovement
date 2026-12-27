@@ -839,56 +839,54 @@ function build_fe_group_rows(fe_group::AbstractVector{<:Integer})
 end
 
 """
-    _cloglog_irls(y, X, w, fe_group; max_iter=50, tol=1e-9, eta_clamp=30.0, iters_out) -> β
+    _cloglog_newton(y, X, w, fe_group; max_iter=50, tol=1e-9, eta_clamp=30.0, iters_out) -> β
 
-Complementary-log-log GLM `P(y=1) = 1 − exp(−exp(η))`, `η = Xβ + a_fe`, by IRLS with the
-single fixed effect absorbed by weighted within-group demeaning (exact for one FE).
-`y` (n), `X` (n × k), weights `w` (n), `fe_group` (n) integer labels. Each iteration
-forms the working response z = η + (y − μ)/(dμ/dη) and weights w (dμ/dη)²/(μ(1−μ)),
-demeans z and X within groups (Frisch–Waugh–Lovell), solves the weighted least squares
-for β and recovers the fixed effects from the group means. `iters_out` receives the
-iteration count.
+Complementary-log-log GLM `P(y=1) = 1 − exp(−exp(η))`, `η = Xβ + a_fe`, by Newton's
+method, with the single fixed effect absorbed by weighted within-group demeaning (exact
+for one FE). `y` (n), `X` (n × k), weights `w` (n), `fe_group` (n) integer labels.
+With u = exp(η), one observation has score and observed information
+    score = u (y − μ)/μ,    W = (1 − y) u + y u/(e^u − 1) (u/μ − 1) ≥ 0,
+so the likelihood is concave. Each iteration solves the least squares of the working
+response η + score/W with weights W (Frisch–Waugh–Lovell) and recovers the fixed effects
+from the group means. Fisher scoring uses the expected information instead of W: it is
+almost zero for a cell predicted to supply that does not, so its steps overshoot and may
+cycle without reaching the maximum. `iters_out` receives the iteration count.
 """
-function _cloglog_irls(y::AbstractVector{<:Real}, X::AbstractMatrix{<:Real},
-                       w::AbstractVector{<:Real}, fe_group::AbstractVector{<:Integer};
-                       max_iter::Int=50, tol::Float64=1e-9, eta_clamp::Float64=30.0,
-                       iters_out::Union{Nothing,Base.RefValue{Int}}=nothing)
+function _cloglog_newton(y::AbstractVector{<:Real}, X::AbstractMatrix{<:Real},
+                         w::AbstractVector{<:Real}, fe_group::AbstractVector{<:Integer};
+                         max_iter::Int=50, tol::Float64=1e-9, eta_clamp::Float64=30.0,
+                         iters_out::Union{Nothing,Base.RefValue{Int}}=nothing)
     n, k = size(X)
     yf = Float64.(y); Xf = Matrix{Float64}(X); wf = Float64.(w)
     group_rows = build_fe_group_rows(fe_group)
 
-    mu = (yf .+ 0.5) ./ 2
-    eta = clamp.(log.(.-log.(1 .- mu)), -eta_clamp, eta_clamp)
-    z_working = Vector{Float64}(undef, n); W = Vector{Float64}(undef, n)
-    z_demeaned = Vector{Float64}(undef, n); X_demeaned = Matrix{Float64}(undef, n, k)
-    X_beta = Vector{Float64}(undef, n);    eta_new = Vector{Float64}(undef, n)
-    group_weight = Vector{Float64}(undef, length(group_rows))
-    # Buffers of the weighted least squares, reused across iterations.
-    W_X_demeaned = Matrix{Float64}(undef, n, k); W_z_demeaned = Vector{Float64}(undef, n)
-    XtWX = Matrix{Float64}(undef, k, k);         XtWz = Vector{Float64}(undef, k)
+    eta = clamp.(log.(.-log.(1 .- (yf .+ 0.5) ./ 2)), -eta_clamp, eta_clamp)
+    W = Vector{Float64}(undef, n); W_z = Vector{Float64}(undef, n)
+    X_demeaned = Matrix{Float64}(undef, n, k); W_X_demeaned = Matrix{Float64}(undef, n, k)
+    X_beta = Vector{Float64}(undef, n)
+    group_weight = Vector{Float64}(undef, length(group_rows)); group_W_z = similar(group_weight)
+    XtWX = Matrix{Float64}(undef, k, k); XtWz = Vector{Float64}(undef, k)
 
     beta = zeros(k)
     iterations = 0
     for _ in 1:max_iter
         iterations += 1
-        # 1) Working response and IRLS weights at the current linear index.
+        # 1) Observed information W and W × working response = W η + score. The product
+        #    is formed directly: W vanishes for a supplier predicted with certainty.
         @inbounds for i in 1:n
-            exp_eta      = exp(eta[i])
-            mu_i         = clamp(1 - exp(-exp_eta), 1e-12, 1 - 1e-12)
-            dmu_deta     = exp_eta * (1 - mu_i)
-            z_working[i] = eta[i] + (yf[i] - mu_i) / dmu_deta
-            W[i]         = wf[i] * (dmu_deta^2) / (mu_i * (1 - mu_i))
-            z_demeaned[i] = z_working[i]
+            u     = exp(eta[i])
+            mu_i  = -expm1(-u)
+            hazard = u * exp(-u) / mu_i                                   # u/(e^u − 1)
+            excess = u < 1e-4 ? u / 2 + u^2 / 12 : u / mu_i - 1           # series: no cancellation
+            W[i]   = wf[i] * ((1 - yf[i]) * u + yf[i] * hazard * excess)
+            W_z[i] = W[i] * eta[i] + wf[i] * (yf[i] * hazard - (1 - yf[i]) * u)
         end
-        # 2) Absorb the fixed effect: weighted within-group demeaning of z and X.
+        # 2) Absorb the fixed effect: weighted within-group demeaning of X.
         copyto!(X_demeaned, Xf)
         @inbounds for (group, rows) in enumerate(group_rows)
             weight_sum = sum(@view W[rows]); group_weight[group] = weight_sum
+            group_W_z[group] = sum(@view W_z[rows])
             weight_sum < 1e-300 && continue
-            z_mean = sum(i -> W[i] * z_working[i], rows) / weight_sum
-            for i in rows
-                z_demeaned[i] -= z_mean
-            end
             for j in 1:k
                 x_mean = sum(i -> W[i] * Xf[i, j], rows) / weight_sum
                 for i in rows
@@ -896,30 +894,23 @@ function _cloglog_irls(y::AbstractVector{<:Real}, X::AbstractMatrix{<:Real},
                 end
             end
         end
-        # 3) Weighted least squares on the demeaned data, then the fixed effects back.
+        # 3) Newton step (demeaned X is W-orthogonal to the group means, so z needs no
+        #    demeaning), then the fixed effects back.
         W_X_demeaned .= W .* X_demeaned
-        W_z_demeaned .= W .* z_demeaned
         mul!(XtWX, X_demeaned', W_X_demeaned)
-        mul!(XtWz, X_demeaned', W_z_demeaned)
+        mul!(XtWz, X_demeaned', W_z)
         beta_new = XtWX \ XtWz
         mul!(X_beta, Xf, beta_new)
-        @inbounds for i in 1:n
-            eta_new[i] = X_beta[i]
-        end
         @inbounds for (group, rows) in enumerate(group_rows)
             weight_sum = group_weight[group]
-            weight_sum < 1e-300 && continue
-            fixed_effect = sum(i -> W[i] * (z_working[i] - X_beta[i]), rows) / weight_sum
+            fixed_effect = weight_sum < 1e-300 ? 0.0 :
+                (group_W_z[group] - sum(i -> W[i] * X_beta[i], rows)) / weight_sum
             for i in rows
-                eta_new[i] += fixed_effect
+                eta[i] = clamp(X_beta[i] + fixed_effect, -eta_clamp, eta_clamp)
             end
-        end
-        @inbounds for i in 1:n
-            eta_new[i] = clamp(eta_new[i], -eta_clamp, eta_clamp)
         end
         max_change = maximum(abs.(beta_new .- beta))
         beta = beta_new
-        copyto!(eta, eta_new)
         max_change < tol && break
     end
     iters_out === nothing || (iters_out[] = iterations)
@@ -993,8 +984,8 @@ function cell_cloglog_beta(y::AbstractVector{<:Real}; max_iter::Int = 100)
     length(kept_rows) <= n_regressors && return (fill(NaN, n_regressors), false)
     iterations = Ref(0)
     beta = try
-        _cloglog_irls(view(y, kept_rows), REG_CELL_X[kept_rows, :], ones(length(kept_rows)),
-                      REG_CELL_FE[kept_rows]; max_iter = max_iter, iters_out = iterations)
+        _cloglog_newton(view(y, kept_rows), REG_CELL_X[kept_rows, :], ones(length(kept_rows)),
+                        REG_CELL_FE[kept_rows]; max_iter = max_iter, iters_out = iterations)
     catch e
         # A regressor without variation on the kept rows (e.g. an empty distance bin in
         # one network) makes the design singular: a failed fit, like quasi-separation.
