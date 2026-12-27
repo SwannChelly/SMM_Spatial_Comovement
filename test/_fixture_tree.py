@@ -25,9 +25,9 @@ THETA_ALPHA_FOREIGN = 0.5    # theta alpha*, the elasticity of the foreign kerne
 
 def build(seed=11, alpha=(0.4,), category_geometry=False, foreign_geography=False):
     """`alpha` is the trade-cost block: one entry (the power law) or 3 segment elasticities
-    (binned tau, block-4 specification 4); it is the only thing that sets N_TAU.
+    (binned tau, block-5 specification 4); it is the only thing that sets N_TAU.
 
-    `category_geometry` gives every distance category of block 4 a cell of the estimation
+    `category_geometry` gives every distance category of block 5 a cell of the estimation
     sample (needed by the knots of binned tau): all 8 ZE are simulated cells, ZE 4..7 are
     controls at CATEGORY_DISTANCE of their area's downstream ZE, the downstream ZE are at
     INTERNAL_DISTANCE of themselves and every other pair at least 250 km apart. The RNG
@@ -58,7 +58,7 @@ def build(seed=11, alpha=(0.4,), category_geometry=False, foreign_geography=Fals
     np.save(f"{inp}/domestic_share.npy", np.full(S, 0.8))
     np.save(f"{inp}/N_downstream_per_region.npy",
             np.array([3, 4, 2, 5] + [0] * (R - R_D), dtype=float))
-    # block 4 = [beta_d ; beta_kappa] (the draw is kept so the RNG stream is unchanged)
+    # block 5 = [beta_d ; beta_kappa] (the draw is kept so the RNG stream is unchanged)
     # four draws, as when the specification had four bins, so the stream is unchanged
     np.save(f"{inp}/beta_d_{coef_spec}.npy", rng.normal(0, 1, 4)[:n_distance_coef])
     np.save(f"{inp}/beta_kappa_{coef_spec}.npy", np.array([0.4]))
@@ -132,7 +132,7 @@ def build(seed=11, alpha=(0.4,), category_geometry=False, foreign_geography=Fals
     np.save(f"{run}/step3/best_parameters_list.npy", theta_hat[:, None])
     np.save(f"{run}/step3/post_hoc_N_hat.npy", np.array([4, 7, 5]))
 
-    KW = dict(base=TMP, block4="cloglog", profile_T=True, ca_level="aa", granular=True,
+    KW = dict(base=TMP, regression="cloglog", profile_T=True, ca_level="aa", granular=True,
               relax_n_lo=True, optimizer="pso")
     return TMP, KW
 

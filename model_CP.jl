@@ -801,11 +801,11 @@ function solve_network(params; u_draws::Matrix{Float64},
                            mu = mu, P = P_agg))
 end
 
-##################### Block 4: the cell-level regression ###################
+##################### Block 5: the cell-level regression ###################
 #
 # Data: one regression over the (sector, ZE) cells of the regression set 𝒜, on the distance
 # regressor(s) and ln n_ls, with a sector × AA fixed effect. The outcome is K_ls, the number
-# of suppliers of the cell, by Poisson (BLOCK4_PPML, the main specification), or 1{K_ls > 0}
+# of suppliers of the cell, by Poisson (REGRESSION_PPML, the main specification), or 1{K_ls > 0}
 # by cloglog (robustness). Model: the same statistic averaged over R_CELL_REG networks,
 # network j being the first N̂_s entries of a fixed random permutation of the m simulated
 # varieties (nested in N), K_ls the number of them that cell l wins for at least one buyer
@@ -1042,13 +1042,13 @@ function cell_ppml_beta(y::AbstractVector{<:Real}; X::AbstractMatrix{<:Real} = R
 end
 
 """
-    cell_block4_beta(n_suppliers) -> (β, ok)
+    cell_regression_beta(n_suppliers) -> (β, ok)
 
-Block 4 on ONE network, from the number of suppliers of each cell of 𝒜: Poisson on the
-count (BLOCK4_PPML) or cloglog on its indicator.
+Block 5 on ONE network, from the number of suppliers of each cell of 𝒜: Poisson on the
+count (REGRESSION_PPML) or cloglog on its indicator.
 """
-cell_block4_beta(n_suppliers::AbstractVector{<:Real}) =
-    BLOCK4_PPML ? cell_ppml_beta(n_suppliers) : cell_cloglog_beta(Float64.(n_suppliers .> 0))
+cell_regression_beta(n_suppliers::AbstractVector{<:Real}) =
+    REGRESSION_PPML ? cell_ppml_beta(n_suppliers) : cell_cloglog_beta(Float64.(n_suppliers .> 0))
 
 """
     cell_cloglog_beta(y; max_iter=100) -> (β, ok)
@@ -1130,14 +1130,14 @@ function winning_cells(linkages)
 end
 
 """
-    cell_block4_moment(linkages, N_hat; perms = cell_perms(m)) -> (β̄, n_fail, β_reps)
+    cell_regression_moment(linkages, N_hat; perms = cell_perms(m)) -> (β̄, n_fail, β_reps)
 
-Block 4: the mean of `cell_block4_beta` over the `R_CELL_REG` nested networks. Network j
+Block 5: the mean of `cell_regression_beta` over the `R_CELL_REG` nested networks. Network j
 gives each sector its first N̂_s varieties of permutation j, and the number of suppliers of
 a cell of 𝒜 is the number of them it wins. Failed fits are excluded from the mean and
 counted. `β_reps` is `n_regressors × R_CELL_REG` (NaN for a failed network).
 """
-function cell_block4_moment(linkages, N_hat::AbstractVector{<:Integer};
+function cell_regression_moment(linkages, N_hat::AbstractVector{<:Integer};
                             perms::Union{Nothing, Vector{Matrix{Int32}}} = nothing)
     network_perms = perms === nothing ? cell_perms(size(linkages, 1)) : perms
     first_entry, cells = winning_cells(linkages)
@@ -1153,7 +1153,7 @@ function cell_block4_moment(linkages, N_hat::AbstractVector{<:Integer};
                 n_suppliers[cells[entry]] += 1.0
             end
         end
-        beta, ok = cell_block4_beta(n_suppliers)
+        beta, ok = cell_regression_beta(n_suppliers)
         if ok
             beta_by_network[:, j] .= beta; beta_sum .+= beta; n_ok += 1
         end
@@ -1196,9 +1196,9 @@ end
 """
     compute_moments(network, params; N_fixed=nothing, perms=nothing) -> NamedTuple
 
-Blocks 1–6 (labour share, industry shares, π_r, [β_d ; β_κ], γ_{s,a}, Ḡ_s(0)) and the
+Blocks 1–6 (labour share, industry shares, π_r, γ_{s,a}, [β_d ; β_κ], Ḡ_s(0): the order of the paper's appendix) and the
 non-moment diagnostics. `N_fixed` pins the variety count (finite differences: N̂_s is a
-step function of θ). `perms` replaces the block-4 network permutations (default: the
+step function of θ). `perms` replaces the block-5 network permutations (default: the
 estimation's `cell_perms`), so a draw set other than the estimation's carries its own.
 The field `gamma_ls` holds the AREA-level shares γ (T_COL_DIM × S), foreign columns included
 (global and by country); `foreign_share` (S) the sector's import share.
@@ -1223,10 +1223,10 @@ function compute_moments(network, params; N_fixed::Union{Nothing, Vector{Int}}=n
     X_s = sum(X_ls, dims=1) .+ reshape(network.X_F_flat, 1, S)
     model_industry_share = X_s ./ sum(X_s)
 
-    # 5. Sourcing shares of total purchases: areas, and each foreign supplier's share on its column
+    # 4. Sourcing shares of total purchases: areas, and each foreign supplier's share on its column
     gamma_area = gamma_T_from_flows(X_ls, network.X_F_supplier_flat)
 
-    # 4b/6. Win counts → N̂_s (bisection) → Ḡ_s(0), Ḡ_s(K); all closed form in k.
+    # 5–6. Win counts → N̂_s (bisection) → Ḡ_s(0), Ḡ_s(K); all closed form in k.
     n_draw = size(linkages_flat, 1)
     k_counts = Vector{Int}(undef, n_good)
     @inbounds for g in 1:n_good
@@ -1241,8 +1241,8 @@ function compute_moments(network, params; N_fixed::Union{Nothing, Vector{Int}}=n
     N_hat_free, clamped = concentrate_N_s(k_counts, n_draw; q = q_french)
     N_hat = N_fixed === nothing ? N_hat_free : copy(N_fixed)
 
-    # 4. The cell-level regression on networks of N̂_s varieties.
-    reg_coef, reg_fail, _ = cell_block4_moment(linkages_flat, N_hat; perms = perms)
+    # 5. The cell-level regression on networks of N̂_s varieties.
+    reg_coef, reg_fail, _ = cell_regression_moment(linkages_flat, N_hat; perms = perms)
 
     # 6. The share of French regions without a buyer, and the supplier-count curve (both
     # on the French cells, as G_K.csv).
@@ -1272,7 +1272,7 @@ end
     moment_blocks_tuple(moments) -> the six moment blocks of a `compute_moments` result, in order
 """
 moment_blocks_tuple(moments) = (moments.agg_labor_share, moments.agg_industry_share, moments.pi_r,
-                                moments.reg_coef, moments.gamma_ls, moments.G0)
+                                moments.gamma_ls, moments.reg_coef, moments.G0)
 
 """
     moments_to_vec(sim) -> masked moment vector (from the 6-block tuple or the NamedTuple)
@@ -1344,7 +1344,7 @@ Non-moment diagnostics: N̂_s and clamps, the bisection's bounds `N_lo` (N^obs_s
 and `N_hi` (N^obs_s/q_s with imports) and the French variety share `q_french`, the simulated import share,
 q̂ per cell, Ḡ_s(0), the second route to N_s
 `N^count_s = N_supplier_s / Σ_l q̂_ls`, expected supplier counts `N̂_s q̂` (`EK`, per cell),
-and block 4 as model `E[β̂(y)]`, its sd across networks and `β̂(E[y])` (the regression on the
+and block 5 as model `E[β̂(y)]`, its sd across networks and `β̂(E[y])` (the regression on the
 expected network — the gap to `E[β̂(y)]` is what one network's granularity adds).
 """
 function granular_report(params; u_draws=U_DRAWS, sample_weights=SAMPLE_WEIGHTS,
@@ -1356,7 +1356,7 @@ function granular_report(params; u_draws=U_DRAWS, sample_weights=SAMPLE_WEIGHTS,
         sum_q > 0 ? N_HI[s] / sum_q : NaN
     end for s in 1:S]
     expected_suppliers = [moments.N_hat[GOOD_S[g]] * moments.q_hat[g] for g in 1:n_good]
-    if BLOCK4_PPML
+    if REGRESSION_PPML
         beta_expected, _ = cell_ppml_beta(expected_suppliers[REG_CELL_G])
     else
         log_factorial = gbar_logfact_table(moments.n_draw)
@@ -1364,7 +1364,7 @@ function granular_report(params; u_draws=U_DRAWS, sample_weights=SAMPLE_WEIGHTS,
                               for g in REG_CELL_G]
         beta_expected, _ = cell_cloglog_beta(supply_probability)
     end
-    _, _, beta_by_network = cell_block4_moment(network.linkages_flat, moments.N_hat)
+    _, _, beta_by_network = cell_regression_moment(network.linkages_flat, moments.N_hat)
     reg_sd = [std(filter(isfinite, beta_by_network[i, :])) for i in 1:size(beta_by_network, 1)]
     N_hi = [n_hi_bound(s, moments.n_draw, moments.q_french) for s in 1:S]
     N_lo = [min(n_lo_bound(s, moments.q_french), N_hi[s]) for s in 1:S]

@@ -135,7 +135,7 @@ search, coordinates [α ; κ]).
 # Arguments
 - `start`: a full level vector whose (α, κ) joins the pre-test; its other entries are placeholders.
 - `weight_matrix`: the weighting matrix of the loss; `nothing` means the identity.
-- `loss_blocks`: the moment blocks in the loss, block 4 alone in both steps. Blocks 1–3 and γ (block 5) are matched by the profile and Ḡ_s(0) (block 6) by the choice of N_s at every (α, κ): what is left in blocks 5 and 6 is simulation noise, the integer N_s or a sector the model cannot fit, none of which identifies (α, κ).
+- `loss_blocks`: the moment blocks in the loss, block 5 alone in both steps. Blocks 1–3 and γ (block 4) are matched by the profile and Ḡ_s(0) (block 6) by the choice of N_s at every (α, κ): what is left in blocks 4 and 6 is simulation noise, the integer N_s or a sector the model cannot fit, none of which identifies (α, κ).
 - `output_subfolder`: the step folder under `output_folder`.
 - `n_pretest`, `n_local`: the size of the pre-test and the number of local searches (by default 100 and 5 per searched coordinate).
 
@@ -145,7 +145,7 @@ search, coordinates [α ; κ]).
 """
 function run_optimization(; start::Vector{Float64},
                           weight_matrix::Union{Nothing, AbstractMatrix} = nothing,
-                          loss_blocks::Vector{Int} = [4],
+                          loss_blocks::Vector{Int} = [5],
                           output_subfolder::String = "step1",
                           n_pretest::Int = 100 * (N_TAU + 1),
                           n_local::Int = 5 * (N_TAU + 1))

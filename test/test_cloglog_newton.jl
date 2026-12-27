@@ -1,11 +1,11 @@
 ##### test_cloglog_newton.jl #####
-# Gate for `_cloglog_newton` (model_CP.jl): the cloglog of block 4, fitted by Newton's method
+# Gate for `_cloglog_newton` (model_CP.jl): the cloglog of block 5, fitted by Newton's method
 # with one absorbed fixed effect. STANDALONE (no data, no worker pool). Run from anywhere:
 #
 #     julia SMM_Spatial_Comovement/test/test_cloglog_newton.jl
 #
 # At a maximum of the (concave) likelihood every score is zero. On simulated networks shaped
-# like block 4 (rare to near-certain supply, distance dummies and ln n), on fractional
+# like block 5 (rare to near-certain supply, distance dummies and ln n), on fractional
 # outcomes and with weights, the gate recovers each fixed effect from its own score equation
 # and checks that the scores of β̂ are zero, and that the fit stopped before the cap.
 

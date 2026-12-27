@@ -5,7 +5,7 @@
 #
 #   1. JACOBIAN `sensitivity_jacobian`. Central finite differences of the masked moment
 #      vector with COMMON RANDOM NUMBERS: the + and − evaluations of a column share the
-#      productivity draws, the block-4 network permutations and the variety counts
+#      productivity draws, the block-5 network permutations and the variety counts
 #      (N̂_s pinned at the base value of that draw set). It is computed on the
 #      estimation draws (`J_est`, the derivative of the surface the optimiser actually
 #      minimised) and on K independent draw sets (randomised Sobol nets + their own
@@ -29,7 +29,7 @@
 #                  χ^s[1] and A[1] are gauge directions and are skipped).
 #        N_s       unit difference in varieties, (m(N+1) − m(N−1))/2 (forward at N = 1,
 #                  backward when N is the draw count, beyond which the model is not simulated),
-#                  other sectors pinned. Only blocks 4 and 6 move: the value blocks
+#                  other sectors pinned. Only blocks 5 and 6 move: the value blocks
 #                  are computed on the full draw set and carry no N_s.
 #      Log steps (θ·e^{±h}) for the positive parameters, an additive step for κ; the
 #      stored derivative is in LEVELS (∂m/∂θ), N_s in varieties.
@@ -55,7 +55,7 @@ const SENS_SEED = 41_000_000
     sens_drawset(k; seed) -> (u, w, perms)
 
 k = 0: the estimation draws (`U_DRAWS`, flat weights, the cached `cell_perms`).
-k ≥ 1: an independent randomised Sobol set with its own block-4 permutations.
+k ≥ 1: an independent randomised Sobol set with its own block-5 permutations.
 """
 sens_drawset(k::Int; seed::Int = SENS_SEED) =
     k == 0 ? (u = U_DRAWS, w = SAMPLE_WEIGHTS, perms = nothing) : world_simulator(seed + k)
@@ -78,6 +78,7 @@ end
 The Jacobian's parameter axis: (label, kind, index) with `kind ∈ (:aggregate, :alpha,
 :kappa, :T, :N)`; `index` is the position in θ, or the sector for `:N`. The T columns include
 the foreign scales (Φ^F_s and the countries' T_ps), every non-reference column of `T_MASK`.
+The order is that of the moment blocks each group matches: (χ, A), T, (α, κ), N_s.
 """
 function sens_columns(theta::AbstractVector; include_T::Bool = true, include_aggregates::Bool = true)
     columns = NamedTuple{(:label, :kind, :index), Tuple{String, Symbol, Int}}[]
@@ -90,16 +91,16 @@ function sens_columns(theta::AbstractVector; include_T::Bool = true, include_agg
             push!(columns, (label = PARAM_LABELS[i], kind = :aggregate, index = i))
         end
     end
-    for i in alpha_range()
-        push!(columns, (label = PARAM_LABELS[i], kind = :alpha, index = i))
-    end
-    push!(columns, (label = "kappa", kind = :kappa, index = kappa_index()))
     if include_T
         for reduced_position in T_ID_REDUCED
             i = t_param_start() - 1 + reduced_position
             push!(columns, (label = PARAM_LABELS[i], kind = :T, index = i))
         end
     end
+    for i in alpha_range()
+        push!(columns, (label = PARAM_LABELS[i], kind = :alpha, index = i))
+    end
+    push!(columns, (label = "kappa", kind = :kappa, index = kappa_index()))
     for s in 1:S
         push!(columns, (label = "N_s[$(SECTOR_NAMES[s])]", kind = :N, index = s))
     end
@@ -263,9 +264,9 @@ end
 # The moments a parameter is meant to move (Figure D.1 pairs one moment with one
 # parameter): α → the distance coefficients, κ → β_κ, N_s → Ḡ_s(0).
 function profile_targets(column)
-    block4 = collect(BLOCK_RANGES[4])
-    column.kind === :alpha && return block4[1:(end - 1)]
-    column.kind === :kappa && return [block4[end]]
+    regression_rows = collect(BLOCK_RANGES[5])
+    column.kind === :alpha && return regression_rows[1:(end - 1)]
+    column.kind === :kappa && return [regression_rows[end]]
     return [collect(BLOCK_RANGES[6])[column.index]]
 end
 

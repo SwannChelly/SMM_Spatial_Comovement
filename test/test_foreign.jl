@@ -41,7 +41,7 @@ n_coef          = length(ARGS) >= 2 ? parse(Int, ARGS[2]) : 4
 n_tau           = 1
 n_rho_inference = 1000
 relax_n_lo      = false
-block4          = get(ENV, "BLOCK4", "ppml")
+regression      = get(ENV, "REGRESSION", "ppml")
 input_folder    = get(ENV, "INPUT_FOLDER", "./baseline_$industry")
 output_folder   = mktempdir()
 include(joinpath(REPO, "load_parameters.jl"))

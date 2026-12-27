@@ -4,7 +4,7 @@
 # aggregates (χ^L, χ^s, A) profiled, (α, κ) searched.
 #
 # Expects in the calling scope: input_folder, output_folder, n_coef, n_tau,
-# n_rho_inference, relax_n_lo, block4 ("ppml" or "cloglog"). Everything is broadcast to the workers with `@everywhere const`.
+# n_rho_inference, relax_n_lo, regression ("ppml" or "cloglog"). Everything is broadcast to the workers with `@everywhere const`.
 #
 # Parameter vector: [χ^L(1) | χ^s(S) | A(R_downstream) | α(N_TAU) | κ(1) | T(sum(T_MASK))]
 #   the T block holds the areas' T, the global foreign scale Φ^F_s of the sectors without a
@@ -78,16 +78,16 @@ _gamma_factor_local = [SpecialFunctions.gamma((theta + 1 - nu_s[s]) / theta)^(1 
 @everywhere const GAMMA_FACTOR = $_gamma_factor_local
 
 # κ: one density elasticity, T_ls = T_{a(l)s} n_ls^κ, searched jointly with α in an
-# absolute box. Block 4 is averaged over R_CELL_REG nested networks.
+# absolute box. Block 5 is averaged over R_CELL_REG nested networks.
 @everywhere const RELAX_N_LO     = $(Bool(relax_n_lo))
 @everywhere const R_CELL_REG     = 100
 @everywhere const CELL_PERM_SEED = 4_242_000
 @everywhere const KAPPA_LO = -1.0
 @everywhere const KAPPA_HI =  3.0
 
-# Block 4: Poisson on the number of suppliers (main) or cloglog on their presence (robustness).
-block4 in ("ppml", "cloglog") || error("block4 must be ppml or cloglog, got $block4")
-@everywhere const BLOCK4_PPML = $(block4 == "ppml")
+# Block 5: Poisson on the number of suppliers (main) or cloglog on their presence (robustness).
+regression in ("ppml", "cloglog") || error("regression must be ppml or cloglog, got $regression")
+@everywhere const REGRESSION_PPML = $(regression == "ppml")
 
 println("\n lambda = $lambda, epsilon = $epsilon, nu = $nu, nu_s = $(nu_s[1]), theta = $theta")
 RELAX_N_LO && println(" RELAX_N_LO = true: N_LO forced to 1 (the model's bound N^obs_s/R_downstream is NOT imposed)")
@@ -511,7 +511,7 @@ end
 _n_missing_n_ls = count(cell_mask_local .& .!_has_n_ls)
 _n_missing_n_ls == 0 || error("$_n_missing_n_ls simulated cells have no n_ls in cells_ls.csv (T_ls = T_a n_ls^κ needs it).")
 
-# n_coef names the block-4 specification: 1 = ln d, 4 = the distance categories against the
+# n_coef names the block-5 specification: 1 = ln d, 4 = the distance categories against the
 # downstream ZE, i.e. 3 distance coefficients (N_REG).
 n_distance_coef = n_coef == 1 ? 1 : _n_distance_categories
 n_reg = n_distance_coef + 1
@@ -552,7 +552,7 @@ end
 
 # ═══════════════════════════════════════════════════════════════════════════
 # 7 — REMAINING TARGETS AND PARAMETER COUNTS
-# Block 4 = [β_d (N_REG) ; β_κ (1)]: the cell-level regression on the distance regressor(s)
+# Block 5 = [β_d (N_REG) ; β_κ (1)]: the cell-level regression on the distance regressor(s)
 # and ln n_ls, sector × AA fixed effect. Poisson on the number of suppliers K_ls: the target
 # is computed here from cells_ls.csv by the function applied to the simulated networks.
 # Cloglog (robustness): the target is the data notebook's, `beta_{d,kappa}_<n_coef>.npy`.
@@ -564,7 +564,7 @@ emp_pi_r_local = X_dr_local ./ sum(X_dr_local)
 @everywhere const emp_pi_r_full = $(emp_pi_r_local)
 @everywhere const emp_pi_r      = $(emp_pi_r_local)
 
-if BLOCK4_PPML
+if REGRESSION_PPML
     reg_coef_local, _target_ok = cell_ppml_beta(reg_cell_n_suppliers_local)
     _log_distance_coef, _prior_ok = cell_ppml_beta(reg_cell_n_suppliers_local; X = _reg_cell_log_distance_X)
     (_target_ok && _prior_ok) || error("the Poisson regression of K_ls (cells_ls.csv) does not converge: " *
@@ -589,7 +589,7 @@ else
                               _read_coef(isfile(joinpath(input_folder, "beta_kappa_1.npy")) ? "beta_kappa_1" : "beta_kappa_$(n_coef)"))
     # The Julia kernel on the DATA outcome must reproduce the notebook's targets: same cells,
     # regressors, fixed effect and group-drop rule on both sides.
-    let (beta_data, ok) = cell_block4_beta(reg_cell_n_suppliers_local), gap = maximum(abs.(beta_data .- reg_coef_local))
+    let (beta_data, ok) = cell_regression_beta(reg_cell_n_suppliers_local), gap = maximum(abs.(beta_data .- reg_coef_local))
         println(" cell cloglog on the data outcome (Julia): $(round.(beta_data, digits=4))")
         (ok && gap < 1e-3) || @warn "the Julia cell cloglog does not reproduce beta_d/beta_kappa " *
             "(max gap $(round(gap, sigdigits=3)), converged = $ok): check the regression set."
@@ -605,12 +605,14 @@ n_tau_params = n_tau == 1 ? 1 : n_distance_coef     # one α per distance segmen
 @everywhere const KAPPA_PRIOR = $(kappa_prior_local)
 _dist_labels = n_coef == 4 ? ["]0,50]", "]50,100]", ">100"] : ["ln d"]
 @everywhere const REG_COEF_LABELS = $(vcat(_dist_labels, "ln n"))
-println(" block 4 target ($(BLOCK4_PPML ? "Poisson on the number of suppliers" : "cloglog")): " *
+println(" block 5 target ($(REGRESSION_PPML ? "Poisson on the number of suppliers" : "cloglog")): " *
         "β_d = $(round.(reg_coef_local[1:n_distance_coef], digits=4)), β_κ = $(round(reg_coef_local[end], digits=4)) ; " *
         "priors α₀ = $(round(P_alpha, digits=4)), κ₀ = $(round(kappa_prior_local, digits=4))")
 
 # ═══════════════════════════════════════════════════════════════════════════
 # 8 — MOMENT VECTOR, MOMENT_MASK, BLOCK_RANGES
+# Six blocks, in the order of the paper's appendix: labour share, industry shares, π_r, γ,
+# the regression [β_d ; β_κ], Ḡ_s(0).
 # Dropped: the first industry share and the first π_r (sum-to-one), the inactive
 # (sector, area) γ entries and each sector's reference γ.
 # ═══════════════════════════════════════════════════════════════════════════
@@ -618,9 +620,9 @@ println(" block 4 target ($(BLOCK4_PPML ? "Poisson on the number of suppliers" :
 n_labor, n_industry, n_pi = 1, S_, length(emp_pi_r_local)
 n_gamma = S_ * n_Tcol_local
 n_G0    = S_
-off_gamma = n_labor + n_industry + n_pi + n_reg
+off_gamma = n_labor + n_industry + n_pi
 empirical_moments_local = vcat([agg_labor_share], vec(agg_industry_share_local), emp_pi_r_local,
-                               reg_coef_local, vec(emp_gamma_T_local), G_target_local)
+                               vec(emp_gamma_T_local), reg_coef_local, G_target_local)
 moment_mask_local = trues(length(empirical_moments_local))
 moment_mask_local[n_labor + 1] = false
 moment_mask_local[n_labor + n_industry + 1] = false
@@ -633,7 +635,7 @@ end
 empirical_moments_local = reshape(empirical_moments_local[moment_mask_local], 1, :)
 N_moments = length(empirical_moments_local)
 
-_block_sizes = [n_labor, n_industry, n_pi, n_reg, n_gamma, n_G0]
+_block_sizes = [n_labor, n_industry, n_pi, n_gamma, n_reg, n_G0]
 _block_cuts = cumsum(vcat(0, _block_sizes))
 BLOCK_RANGES_local = ntuple(6) do k
     n_before = count(moment_mask_local[1:_block_cuts[k]])
@@ -642,7 +644,7 @@ end
 @everywhere const MOMENT_MASK          = $moment_mask_local
 @everywhere const empirical_moments    = $(empirical_moments_local)
 @everywhere const BLOCK_RANGES         = $BLOCK_RANGES_local
-@everywhere const BLOCK_NAMES          = ("labor", "industry", "pi_r", "reg_coef", "gamma_ls", "G0")
+@everywhere const BLOCK_NAMES          = ("labor", "industry", "pi_r", "gamma_ls", "reg_coef", "G0")
 @everywhere const Weight_matrix_custom = $(Diagonal(ones(N_moments)))
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -766,7 +768,7 @@ if n_tau > 1
         for (i, group) in enumerate(reg_cell_fe_local)
             n_supplying[group] += reg_cell_n_suppliers_local[i] > 0; n_cells[group] += 1
         end
-        informative = BLOCK4_PPML ? (n_supplying .> 0) .& (n_cells .> 1) : (n_supplying .> 0) .& (n_supplying .< n_cells)
+        informative = REGRESSION_PPML ? (n_supplying .> 0) .& (n_cells .> 1) : (n_supplying .> 0) .& (n_supplying .< n_cells)
         estimation_cells = findall(i -> informative[reg_cell_fe_local[i]], eachindex(reg_cell_g_local))
         cell_zones = GOOD_R_local[reg_cell_g_local[estimation_cells]]
         for c in 0:N_TAU
@@ -826,13 +828,13 @@ _tcol_names   = vcat(["AA" * _ze_names[downstream_regions_local[a]] for a in 1:n
 _moment_labels = String["labor"]
 for s in 2:S_;            push!(_moment_labels, "chi_s[$(_sector_names[s])]"); end
 for j in 2:n_pi;          push!(_moment_labels, "pi_r[$(_ze_names[downstream_regions_local[j]])]"); end
-for b in 1:n_reg;         push!(_moment_labels, b <= N_REG ? "beta_d[$(REG_COEF_LABELS[b])]" : "beta_kappa"); end
 for s in 1:S_, c in 1:n_Tcol_local
     moment_mask_local[off_gamma + (s - 1) * n_Tcol_local + c] &&
         push!(_moment_labels, c == foreign_col_local ? "f_foreign[$(_sector_names[s])]" :
                               c > foreign_col_local ? "gamma_F[$(_sector_names[s])-$(country_names_local[c - foreign_col_local])]" :
                               "gamma[$(_sector_names[s])-$(_tcol_names[c])]")
 end
+for b in 1:n_reg;         push!(_moment_labels, b <= N_REG ? "beta_d[$(REG_COEF_LABELS[b])]" : "beta_kappa"); end
 for s in 1:S_;            push!(_moment_labels, "G0[$(_sector_names[s])]"); end
 @assert length(_moment_labels) == N_moments
 @everywhere const MOMENT_LABELS = $_moment_labels

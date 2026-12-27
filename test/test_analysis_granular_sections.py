@@ -93,8 +93,8 @@ def gate_identification():
     """
     S, n_AA, n_coef, n_tau, R_d = 3, 4, 4, 1, 4
     n_gam = 6
-    moment_block_sizes = [1, S - 1, R_d - 1, n_coef, n_gam, S]
-    param_block_sizes = [1, S - 1, R_d - 1, n_tau, n_gam, S]
+    moment_block_sizes = [1, S - 1, R_d - 1, n_gam, n_coef, S]
+    param_block_sizes = [1, S - 1, R_d - 1, n_gam, n_tau, S]
     n_rows, n_par = sum(moment_block_sizes), sum(param_block_sizes)
 
     rng = np.random.default_rng(0)
@@ -117,10 +117,10 @@ def gate_identification():
         "moment_block_sizes": moment_block_sizes,
         "param_block_sizes": param_block_sizes,
         "moment_block_names": ["Labor share", "Industry shares", "Downstream sales",
-                               "Extensive margin", "Regional sourcing shares",
+                               "Regional sourcing shares", "Extensive margin",
                                "Zero-supplier share"],
         "param_block_names": ["chi_L", "Industry shares", "Productivity",
-                              "Trade cost", "Comparative advantage", "Variety count"],
+                              "Comparative advantage", "Trade cost", "Variety count"],
         "moment_labels": [f"m{i}" for i in range(n_rows)],
         "param_labels": [f"p{i}" for i in range(n_par - S)]
                         + [f"N_s[S{s}]" for s in range(S)],

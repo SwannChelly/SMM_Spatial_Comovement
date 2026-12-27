@@ -26,7 +26,7 @@ SMM_Spatial_Comovement/
 ├── pkg.jl               # one-off: installs the Julia packages
 ├── main.jl              # Steps 1–4 + post-hoc
 ├── load_parameters.jl   # data → constants, moment vector, masks, T starting value
-├── model_CP.jl          # simulated model, cell-level Poisson (block 4), N_s bisection, moments
+├── model_CP.jl          # simulated model, cell-level Poisson (block 5), N_s bisection, moments
 ├── profiling.jl         # closed-form prices, GE-Sinkhorn inversion T*(α, κ, χ, A)
 ├── optimizer.jl         # global search over (α, κ): Sobol pre-test, then local searches (TikTak)
 ├── reporting.jl         # stage reports, run summaries, granular diagnostics, post-hoc economy
@@ -44,8 +44,8 @@ SMM_Spatial_Comovement/
 
 The Julia code estimates one specification: finite varieties `N_s` per sector,
 comparative advantage `T_ls = T_{a(l)s} · n_ls^κ` at the attraction-area level, the
-cell-level Poisson regression of the number of suppliers (block 4; the cloglog of their presence is
-the robustness, `--block4=cloglog`), and T profiled out of the search. GMM, the continuum
+cell-level Poisson regression of the number of suppliers (block 5; the cloglog of their presence is
+the robustness, `--regression=cloglog`), and T profiled out of the search. GMM, the continuum
 and ZE-level models, other optimizers and the diagnostic scripts live in `old_version/`.
 
 ---
@@ -63,10 +63,10 @@ in its first cell — just open and run it, no separate setup needed.
 
 Two notebooks report a granular / attraction-area run, and they split by what they
 answer. `model_report.ipynb` displays the FIT of the model to its targets — the moment
-and parameter tables (block 4 = `[beta_d ; beta_kappa]`), the extensive margin and the
+and parameter tables (block 5 = `[beta_d ; beta_kappa]`), the extensive margin and the
 zero-supplier share with their 95% fake-world bands, the count curve, the parameters
 `(alpha, kappa, N_s)` with their fake-world intervals, and the fake-world weighting of
-block 4. It reads `step2/world_residuals.npz`, `step2/Omega_world.npy` and
+block 5. It reads `step2/world_residuals.npz`, `step2/Omega_world.npy` and
 `<step>/inference_world/` (no data covariance), and the moment sensitivity of
 `<step>/sensitivity/`: one-parameter profiles in the form of Catherine et al.'s Figure
 D.1 and a common-random-numbers Jacobian over every parameter.
@@ -132,10 +132,10 @@ From the directory containing the repository and the `baseline_<industry>/` fold
 | Option | Values | Default | Meaning |
 |--------|--------|---------|---------|
 | `<industry>` | `aero`, `auto`, `car`, `both` | — | economy (`both` runs auto, then aero once auto has finished, in one background chain; one `logs.log` per industry) |
-| `--n_coef` | `1`, `4` | `4` | block-4 specification and file suffix: `1` = ln d; `4` = three distance categories, ]0,50], ]50,100], >100 km, against the downstream ZE of the area |
+| `--n_coef` | `1`, `4` | `4` | block-5 specification and file suffix: `1` = ln d; `4` = three distance categories, ]0,50], ]50,100], >100 km, against the downstream ZE of the area |
 | `--n_tau` | `1` or `n_coef` | `1` | trade costs (`1` = τ = d^α; `n_coef` = one distance elasticity per segment between the category knots, 3 α's, increasing, nesting d^α) |
 | `--n_rho_inf` | integer | `10000` | unused (inference now from fake worlds, at the estimation's `N_rho`); kept so old calls parse |
-| `--block4` | `ppml`, `cloglog` | `ppml` | regression targeted by (α, κ) on cells (sector × zone), sector × area fixed effects: `ppml` = Poisson of the number of suppliers `K_ls` (target computed from `cells_ls.csv`); `cloglog` = presence of a supplier (target read from `beta_d_<n>.npy`, `beta_kappa_<n>.npy`), the robustness |
+| `--regression` | `ppml`, `cloglog` | `ppml` | regression targeted by (α, κ) on cells (sector × zone), sector × area fixed effects: `ppml` = Poisson of the number of suppliers `K_ls` (target computed from `cells_ls.csv`); `cloglog` = presence of a supplier (target read from `beta_d_<n>.npy`, `beta_kappa_<n>.npy`), the robustness |
 | `--relax_n_lo` | `true`, `false` | `true` | `true`: no lower bound on N_s (N_LO = 1); `false`: N_s ≥ N^obs_s/(R_d q_s) |
 
 Outputs go to `reporting_<industry>_profiled_aa_gran_kappa[_nlo1][_ppml]_pso/` (`_ppml` with the Poisson, no suffix with the cloglog; log in `logs.log`;
@@ -190,7 +190,7 @@ geography and the domestic supplier pool (the Python reporting computes them, wi
 domestic amplification D_r, in `diffusion_lib`). The counterfactuals hold every buyer's import share at its estimate, so they move the domestic
 network only; α* stays fixed in them.
 
-1. **Step 1** — identity-weighted search over `[α ; κ]` on block 4 (γ and Ḡ_s(0) are matched inside, by the profile and N_s). At each (α, κ), T and
+1. **Step 1** — identity-weighted search over `[α ; κ]` on block 5 (γ and Ḡ_s(0) are matched inside, by the profile and N_s). At each (α, κ), T and
    the aggregates (χ^L, χ^s, A) are profiled jointly (`profile_ge`): they reproduce the
    area-level sourcing shares and blocks 1–3 (labour share, sector shares, sales shares)
    exactly. N_s by integer bisection on the zero-supplier share. The search scores 200 Sobol points of
@@ -198,9 +198,9 @@ network only; α* stays fixed in them.
 2. **Step 2** — `WORLD_B_W` (1000) fake worlds at θ̂₁: one network of N̂_s varieties with
    i.i.d. draws, its own β, γ, G, π, labour and sector shares; T and the aggregates
    re-profiled on them, N calibrated, β
-   simulated with the world's seed; `W = Cov(β_world − β_sim)^{-1}` on block 4 (`step2/`).
+   simulated with the world's seed; `W = Cov(β_world − β_sim)^{-1}` on block 5 (`step2/`).
    Then the Step-4 inference at θ̂₁ with Step 1's weighting W = I (`step2/inference_world/`).
-3. **Step 3** — `[α ; κ]` re-estimated under W on block 4 by the same search (T and the aggregates re-profiled) → θ̂₂ (`step3/`).
+3. **Step 3** — `[α ; κ]` re-estimated under W on block 5 by the same search (T and the aggregates re-profiled) → θ̂₂ (`step3/`).
 4. **Step 4** — `WORLD_B_INF` (500) fake worlds at θ̂₂, the whole chain (profile of T and the aggregates, N, local
    search over α, κ) re-run in each (`step3/inference_world/`): sd, 2.5/97.5% quantiles and
    bias for every parameter, the dispersion of log T, and closed-form counterfactuals (mean sourcing distance, local share at 100/200 km

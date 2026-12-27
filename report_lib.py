@@ -43,8 +43,8 @@ def generate_combined_table(industries_config, output_file="moments_comparison_c
     LaTeX table with one {Emp., Sim.} column pair per industry.
 
     Panel A: aggregate labor share.  Panel B: aggregate industry shares.
-    Panel C: block 4 = [beta_d ; beta_kappa] -- the cell-level Poisson regression of the
-    number of suppliers (or the cloglog of their presence, `block4="cloglog"`) on the
+    Panel C: block 5 = [beta_d ; beta_kappa] -- the cell-level Poisson regression of the
+    number of suppliers (or the cloglog of their presence, `regression="cloglog"`) on the
     distance regressor(s) and on ln n_ls. Under each simulated
     coefficient, in parentheses, its fake-world standard deviation (sd of
     e = beta_world - beta_sim across the Step-2 worlds, `reg_coef_world_table`) when
@@ -130,7 +130,7 @@ def generate_combined_table(industries_config, output_file="moments_comparison_c
                     if len(m) else ["---", "---"])
         panel_B_rows.append(row)
 
-    # --- Panel C: block 4 -----------------------------------------------------
+    # --- Panel C: block 5 -----------------------------------------------------
     # Rows are keyed on the coefficient LABEL (bins or ln d, then ln n), so two industries
     # estimated with the same n_coef line up; a label absent from one industry is `---`.
     all_coef_labels, coef_values, coef_sds, coef_cis = [], {}, {}, {}
@@ -140,7 +140,7 @@ def generate_combined_table(industries_config, output_file="moments_comparison_c
         for l in coef_labels:
             if l not in all_coef_labels:
                 all_coef_labels.append(l)
-        is_ppml = industry_data["block4"] == "ppml"
+        is_ppml = industry_data["regression"] == "ppml"
         emp_coef = industry_data["empirical_moments_dict"]["reg_coef"]
         sim_coef = industry_data["simulated_moments_dict"]["reg_coef"]
         world_table = reg_coef_world_table(industry_data)
@@ -544,7 +544,7 @@ def _legend_below_xaxis(ax, pad=0.02, ncol=2, size_at_ref=11):
 
 
 def reg_bin_labels(n_coef, with_kappa=False):
-    """Tick labels of block 4: the distance coefficients (`n_coef` of them: ln d, or the
+    """Tick labels of block 5: the distance coefficients (`n_coef` of them: ln d, or the
     three categories against the downstream ZE of the area), then (optionally) ln n."""
     labels_by_n_coef = {1: [r"$\ln d$"], 3: [r"$]0,50]$", r"$]50,100]$", r"$>100$"]}
     labels = labels_by_n_coef.get(n_coef, [rf"$\beta_{{{i + 1}}}$" for i in range(n_coef)])
@@ -555,7 +555,7 @@ def reg_bin_labels(n_coef, with_kappa=False):
 # Fake-world confidence bands (inference.jl). Nothing is re-estimated here.
 # ---------------------------------------------------------------------------
 
-def _sim_block4(data):
+def _sim_regression(data):
     return np.asarray(data["simulated_moments_dict"]["reg_coef"], float)
 
 
@@ -568,7 +568,7 @@ def _ci_label(base, has_interval, what):
 
 def data_reg_coef_interval(data, quantiles=WORLD_Q):
     """
-    Sampling interval of the DATA block 4, [beta_d ; beta_kappa]: beta_hat -/+ z se, se
+    Sampling interval of the DATA block 5, [beta_d ; beta_kappa]: beta_hat -/+ z se, se
     from the cluster-robust covariance (by ZE): estimated by the loader for the Poisson
     regression, read from `beta_cov_<n_coef>.npy` for the cloglog. `z` is the normal quantile at `quantiles[1]` (1.96 for the 95% interval).
     Returns (se, lo, hi), each of length n_coef + 1, or None when that file is absent.
@@ -590,12 +590,12 @@ def data_reg_coef_interval(data, quantiles=WORLD_Q):
 
 def reg_coef_world_table(data, quantiles=WORLD_Q):
     """
-    Block 4 = [beta_d ; beta_kappa]: data, simulated, and the fake-world 95% band.
+    Block 5 = [beta_d ; beta_kappa]: data, simulated, and the fake-world 95% band.
 
     `step2/world_residuals.npz` holds, for B worlds drawn at theta_hat_1, the residual
     `e_b = beta_world - beta_sim` (a world's own cell regression on ONE network of N_hat_s
     varieties, minus the continuum simulator at the world's recalibrated T, A, N). Its
-    covariance IS the Omega_world the estimator weights block 4 with. Under the model,
+    covariance IS the Omega_world the estimator weights block 5 with. Under the model,
     the data residual `e_data = data - simulated` is one more draw of `e`, so
 
         band = simulated + [q_2.5(e), q_97.5(e)]
@@ -614,7 +614,7 @@ def reg_coef_world_table(data, quantiles=WORLD_Q):
         return None
     residual_draws = np.asarray(world_residuals["e"], float)
     emp_coef = np.asarray(data["empirical_moments_dict"]["reg_coef"], float)
-    sim_coef = _sim_block4(data)
+    sim_coef = _sim_regression(data)
     lo_e, hi_e = np.nanquantile(residual_draws, quantiles[0], axis=0), np.nanquantile(residual_draws, quantiles[1], axis=0)
     mu_e, sd_e = np.nanmean(residual_draws, axis=0), np.nanstd(residual_draws, axis=0, ddof=1)
     labels = [f"beta_d[{l}]" for l in data["reg_coef_labels"][:-1]] + ["beta_kappa"]
@@ -692,7 +692,7 @@ def _n_hat_world(data):
 
 def plot_reg_coef(data, ax=None, save_to=None, quantiles=WORLD_Q):
     """
-    The distance coefficients beta_d of block 4, empirical against simulated, with the
+    The distance coefficients beta_d of block 5, empirical against simulated, with the
     95% fake-world band on the simulated point (`reg_coef_world_table`).
 
     beta_kappa (ln n_ls) is not drawn: it is on another scale and identifies another
@@ -702,7 +702,7 @@ def plot_reg_coef(data, ax=None, save_to=None, quantiles=WORLD_Q):
     """
     n_distance = data["n_coef"]
     emp_coef = np.asarray(data["empirical_moments_dict"]["reg_coef"], float)[:n_distance]
-    sim_coef = _sim_block4(data)[:n_distance]
+    sim_coef = _sim_regression(data)[:n_distance]
     world_table = reg_coef_world_table(data, quantiles=quantiles)
     band = None if world_table is None else (world_table["band_lo"].values[:n_distance], world_table["band_hi"].values[:n_distance])
     data_interval = data_reg_coef_interval(data, quantiles=quantiles)
@@ -712,7 +712,7 @@ def plot_reg_coef(data, ax=None, save_to=None, quantiles=WORLD_Q):
     else:
         fig = ax.figure
     _paired_errorbar(ax, reg_bin_labels(n_distance), emp_coef, sim_coef, band_emp=band_emp, band_sim=band,
-                     ylabel=("Poisson" if data["block4"] == "ppml" else "Cloglog") + " coefficient on distance",
+                     ylabel=("Poisson" if data["regression"] == "ppml" else "Cloglog") + " coefficient on distance",
                      xlabel="Distance bin (km)" if n_distance > 1 else "",
                      sim_label=_ci_label("Simulated", band is not None, "band"),
                      emp_label=_ci_label("Empirical", band_emp is not None, "CI"), legend=False)
@@ -732,10 +732,10 @@ def plot_reg_coef(data, ax=None, save_to=None, quantiles=WORLD_Q):
 
 
 # ---------------------------------------------------------------------------
-# Block 4 as effects relative to the reference category
+# Block 5 as effects relative to the reference category
 # ---------------------------------------------------------------------------
 #
-# Poisson (`block4 = "ppml"`): the expected number of suppliers is exp(a_g + x'beta), so the
+# Poisson (`regression = "ppml"`): the expected number of suppliers is exp(a_g + x'beta), so the
 # effect of a distance category is 100 (exp(beta_b) - 1) percent of the number of suppliers
 # of an otherwise identical cell in the reference, and beta_kappa is an elasticity.
 #
@@ -795,16 +795,16 @@ def calibrate_cloglog_fe(sample, linear_index, n_iter=100):
     return 0.5 * (lo + hi)
 
 
-def extensive_ame(sample, beta, n_coef, block4="cloglog"):
+def extensive_ame(sample, beta, n_coef, regression="cloglog"):
     """
-    With `block4="ppml"`, the relative change of the number of suppliers (a fraction), the
+    With `regression="ppml"`, the relative change of the number of suppliers (a fraction), the
     `sample` being unused: exp(beta) - 1 by category (beta itself, an elasticity, for a log
-    regressor). With the cloglog, the AMEs (probability, not pp) of block 4 at `beta` = [beta_d (n_coef) ; beta_kappa]:
+    regressor). With the cloglog, the AMEs (probability, not pp) of block 5 at `beta` = [beta_d (n_coef) ; beta_kappa]:
     `(ame_d, ame_kappa)`, `ame_d` of length n_coef + 1 with the reference bin first (0)
     when n_coef > 1, of length 1 (per unit of ln d) when n_coef = 1.
     """
     beta = np.asarray(beta, float)
-    if block4 == "ppml":
+    if regression == "ppml":
         ame_distance = beta[:1] if n_coef == 1 else np.append(0.0, np.expm1(beta[:n_coef]))
         return ame_distance, float(beta[-1])
     linear_index = _index_no_fe(sample, beta, n_coef)
@@ -821,7 +821,7 @@ def extensive_ame(sample, beta, n_coef, block4="cloglog"):
 
 def extensive_ame_table(data, quantiles=WORLD_Q, sample=None, n_data_draws=1000, seed=0):
     """
-    Block 4 as effects relative to the reference category, data against simulated: percent
+    Block 5 as effects relative to the reference category, data against simulated: percent
     of the number of suppliers (Poisson) or percentage points of the supply probability
     (cloglog, average marginal effects), see `extensive_ame`. They come
     with the fake-world band: the AME of each world's `beta_sim + e_b` (a_g re-solved
@@ -841,22 +841,22 @@ def extensive_ame_table(data, quantiles=WORLD_Q, sample=None, n_data_draws=1000,
     sample_cells = reg_cell_sample(data) if sample is None else sample
     n_distance = int(data["n_coef"])
     emp_beta = np.asarray(data["empirical_moments_dict"]["reg_coef"], float)
-    sim_beta = _sim_block4(data)
-    block4 = data["block4"]
-    emp_ame_d, emp_ame_kappa = extensive_ame(sample_cells, emp_beta, n_distance, block4)
-    sim_ame_d, sim_ame_kappa = extensive_ame(sample_cells, sim_beta, n_distance, block4)
+    sim_beta = _sim_regression(data)
+    regression = data["regression"]
+    emp_ame_d, emp_ame_kappa = extensive_ame(sample_cells, emp_beta, n_distance, regression)
+    sim_ame_d, sim_ame_kappa = extensive_ame(sample_cells, sim_beta, n_distance, regression)
     emp_ame = 100 * np.append(emp_ame_d, emp_ame_kappa)
     sim_ame = 100 * np.append(sim_ame_d, sim_ame_kappa)
     labels = _ame_labels(n_distance)
     df = pd.DataFrame({"data": emp_ame, "simulated": sim_ame},
-                      index=pd.Index(labels, name="effect (%)" if block4 == "ppml" else "AME (pp)"))
+                      index=pd.Index(labels, name="effect (%)" if regression == "ppml" else "AME (pp)"))
     world_residuals = data.get("world_residuals")
     n_worlds = 0
     if world_residuals is not None:
         residual_draws = np.asarray(world_residuals["e"], float)
         residual_draws = residual_draws[np.isfinite(residual_draws).all(axis=1)]
         n_worlds = residual_draws.shape[0]
-        draws = np.array([100 * np.append(*extensive_ame(sample_cells, sim_beta + residual_draw, n_distance, block4)) for residual_draw in residual_draws])
+        draws = np.array([100 * np.append(*extensive_ame(sample_cells, sim_beta + residual_draw, n_distance, regression)) for residual_draw in residual_draws])
         df["band_lo"] = np.quantile(draws, quantiles[0], axis=0)
         df["band_hi"] = np.quantile(draws, quantiles[1], axis=0)
         df["inside_band"] = (df["data"] >= df["band_lo"]) & (df["data"] <= df["band_hi"])
@@ -866,7 +866,7 @@ def extensive_ame_table(data, quantiles=WORLD_Q, sample=None, n_data_draws=1000,
     n_data_used = 0
     if reg_coef_cov is not None and n_data_draws > 0:
         beta_draws = np.random.default_rng(seed).multivariate_normal(emp_beta, reg_coef_cov, size=n_data_draws)
-        data_draws = np.array([100 * np.append(*extensive_ame(sample_cells, beta_draw, n_distance, block4)) for beta_draw in beta_draws])
+        data_draws = np.array([100 * np.append(*extensive_ame(sample_cells, beta_draw, n_distance, regression)) for beta_draw in beta_draws])
         df["data_lo"] = np.quantile(data_draws, quantiles[0], axis=0)
         df["data_hi"] = np.quantile(data_draws, quantiles[1], axis=0)
         n_data_used = n_data_draws
@@ -885,7 +885,7 @@ def _ame_labels(n_coef):
 
 def plot_extensive_ame(data, table=None, density=False, save_to=None, quantiles=WORLD_Q):
     """
-    Block 4 as Fig. 4, Panel A reads it: the effect of each distance bin RELATIVE TO the
+    Block 5 as Fig. 4, Panel A reads it: the effect of each distance bin RELATIVE TO the
     reference bin, on the number of suppliers of a cell in percent (Poisson) or on the
     probability that it hosts one in percentage points (cloglog), which stays on the axis at zero (dashed line). Empirical (red) against
     simulated (blue) with the 95% fake-world band; the empirical point carries its 95%
@@ -911,7 +911,7 @@ def plot_extensive_ame(data, table=None, density=False, save_to=None, quantiles=
         fig, single_ax = plt.subplots(figsize=get_figsize(height_fraction=0.62))
         panel_axes = [single_ax]
     percent = r"\%" if mpl.rcParams.get("text.usetex") else "%"
-    if data["block4"] == "ppml":
+    if data["regression"] == "ppml":
         effect_label, density_label = f"Number of suppliers\ndifference (in {percent})", f"{percent} per unit of ln n"
     else:
         effect_label, density_label = "Supply probability\ndifference (in pp)", "pp per unit of ln n"
@@ -1469,13 +1469,13 @@ def world_data_band(data, i, quantiles=(0.05, 0.95)):
     """
     The 5/95% band of a DATA moment across the Step-2 fake worlds -- the counterpart of
     Figure D.1's bootstrap band: where one finite economy drawn at theta_hat_1 puts that
-    moment. Available for block 4 (`beta_world`) and block 6 (`G_world`); None otherwise.
+    moment. Available for block 5 (`beta_world`) and block 6 (`G_world`); None otherwise.
     """
     world_residuals = data.get("world_residuals")
     if world_residuals is None:
         return None
     block, position = _moment_block_of(data, i)
-    key = {3: "beta_world", 5: "G_world"}.get(block)
+    key = {4: "beta_world", 5: "G_world"}.get(block)
     if key is None or key not in world_residuals:
         return None
     draws = np.asarray(world_residuals[key], float)[:, position]
@@ -1968,7 +1968,7 @@ def _gb_edges(data):
     disk. That order is the "beta, gamma, G" ordering invariant of CLAUDE.md.
     """
     n_beta = data["n_coef"]
-    n_gam = int(np.asarray(data["moment_block_sizes"])[4])
+    n_gam = int(np.asarray(data["moment_block_sizes"])[3])
     sizes = [n_beta, n_gam] + ([data["S"]] if data["granular"] else [])
     names = ["reg_coef", "gamma", "G0"][:len(sizes)]
     return np.cumsum([0] + sizes), names
@@ -2101,14 +2101,14 @@ IDENT_THRESHOLD = 0.01
 
 
 # ---------------------------------------------------------------------------
-# The fake-world weighting of block 4 (Step 2)
+# The fake-world weighting of block 5 (Step 2)
 # ---------------------------------------------------------------------------
 
 def plot_world_covariance(data, figsize=None, save_to=None):
     """
     Omega_world = Cov(beta_world - beta_sim) over the Step-2 fake worlds, as a covariance
     (left, annotated) and a correlation (right). This is the whole weighting of the
-    estimator: W_world = inv(Omega_world) on block 4, gamma and G being matched exactly.
+    estimator: W_world = inv(Omega_world) on block 5, gamma and G being matched exactly.
     """
     from matplotlib.colors import TwoSlopeNorm
     Omega_world = data.get("Omega_world")
@@ -2143,14 +2143,14 @@ def world_weight_summary(data):
     simulated moments, against the distribution of e_b' W e_b over the world residuals.
     The worlds are drawn at theta_hat_1 and NOT re-estimated, so this is a reading of
     the fit at fixed parameters, not Hansen's J (which would re-estimate (alpha, kappa)
-    in each world and lose N_TAU + 1 degrees of freedom). With as many block-4 entries as (alpha, kappa) the system
+    in each world and lose N_TAU + 1 degrees of freedom). With as many block-5 entries as (alpha, kappa) the system
     is exactly identified, so J is ~0 at theta_hat_2 by construction and carries no test.
     """
     world_table = reg_coef_world_table(data)
     if world_table is None:
         return None
-    n_block4 = len(world_table)
-    exact = n_block4 == data["n_tau"] + 1
+    n_regression = len(world_table)
+    exact = n_regression == data["n_tau"] + 1
     print(f"{data['industry']} (mu = {data['mu']}): {world_table.attrs['n_worlds']} usable worlds; "
           f"J = {world_table.attrs['J']:.3g}, share of worlds with a larger quadratic form "
           f"{world_table.attrs['J_pvalue']:.3f}"

@@ -9,9 +9,9 @@
 #   real data. T and the aggregates are re-profiled on them (`profile_world`), N is
 #   calibrated on G_b, β is simulated
 #   at μ̂₁ with a seed proper to the world and at the estimation's m, and
-#   e_b = β_b − β_sim is kept. Ω̃ = Cov(e) and W = Ω̃⁻¹, on block 4 only: γ and G are
+#   e_b = β_b − β_sim is kept. Ω̃ = Cov(e) and W = Ω̃⁻¹, on block 5 only: γ and G are
 #   reproduced exactly by the T inversion and the N bisection, so their weight does not
-#   matter. No derivative is computed. When block 4 has as many entries as (α, κ) the
+#   matter. No derivative is computed. When block 5 has as many entries as (α, κ) the
 #   system is exactly identified and W does not move the point estimate.
 #
 #   Step 4 (`world_inference`). At θ̂₂, draw B worlds and re-run the WHOLE chain in each,
@@ -48,7 +48,7 @@
 #
 # ── Seeds ────────────────────────────────────────────────────────────────────
 # World b uses seed_world + b for its network and seed_sim + b for its simulator (Sobol
-# draws at N_rho randomised by that seed, and its own R_CELL_REG block-4 permutations).
+# draws at N_rho randomised by that seed, and its own R_CELL_REG block-5 permutations).
 # Within a world the simulator is held fixed across the local search (common random
 # numbers), so the world's criterion is deterministic in (α, κ).
 
@@ -86,8 +86,8 @@ One fake world at `theta`: a single network with `N_hat[s]` varieties per sector
 (i.i.d. draws, weight `1/N̂_s`, rows past `N̂_s` padded at u = 0.5 with weight zero) and
 the statistics computed on it as on the real data:
 
-  * `beta`  — block 4 on the number of the N̂_s varieties each cell wins for at least one
-              buyer (`cell_block4_beta`): ONE network, ONE fit (`ok = false` if it fails);
+  * `beta`  — block 5 on the number of the N̂_s varieties each cell wins for at least one
+              buyer (`cell_regression_beta`): ONE network, ONE fit (`ok = false` if it fails);
   * `G`     — per sector, the share of cells hosting no supplier;
   * `gamma` — the shares of total purchases by area, and each foreign supplier's share on
               its column (global or country), summing to one per sector (the form
@@ -112,7 +112,7 @@ function draw_world(theta::AbstractVector, N_hat::Vector{Int}, seed::Integer)
     @inbounds for g in 1:n_good
         n_suppliers[g] = count(!=(0), view(network.linkages_flat, 1:N_hat[GOOD_S[g]], g))
     end
-    beta, ok = cell_block4_beta(n_suppliers[REG_CELL_G])
+    beta, ok = cell_regression_beta(n_suppliers[REG_CELL_G])
     # Ḡ_s(0) as in the data target: the share of the French cells without a buyer.
     G = zeros(S)
     for s in 1:S
@@ -185,7 +185,7 @@ end
     world_simulator(seed) -> (u, w, perms, frechet)
 
 The simulator of one world: `N_rho` Sobol draws (the estimation's m and design)
-randomised by the world's seed, the world's own block-4 network permutations, and the
+randomised by the world's seed, the world's own block-5 network permutations, and the
 parameter-free part of the Fréchet draws (`frechet_draws(u)`), computed once because the
 local search solves the network on the same draws at every evaluation.
 """
@@ -198,7 +198,7 @@ end
 """
     simulate_beta(params, G_target, sim) -> (beta, N_hat, n_fail)
 
-Block 4 at `params` on a world's simulator: one Ricardian solve, `N̂_s` calibrated on
+Block 5 at `params` on a world's simulator: one Ricardian solve, `N̂_s` calibrated on
 the world's empty-cell shares `G_target`, then the cell regression averaged over the
 simulator's networks.
 """
@@ -209,7 +209,7 @@ function simulate_beta(params::AbstractVector, G_target::AbstractVector, sim)
     n_draws = size(linkages, 1)
     N_hat, _ = concentrate_N_s(vec(sum(linkages; dims = 1)), n_draws; target = G_target,
                                q = french_variety_share(linkages))
-    beta, n_fail, _ = cell_block4_moment(linkages, N_hat; perms = sim.perms)
+    beta, n_fail, _ = cell_regression_moment(linkages, N_hat; perms = sim.perms)
     return beta, N_hat, n_fail
 end
 
@@ -247,7 +247,7 @@ end
 """
     world_weight_matrix(theta_hat; B = 1000, dest, seed_world, seed_sim) -> (W, Omega, info)
 
-Ω̃ = Cov(e_b) over B fake worlds at `theta_hat` and W = Ω̃⁻¹, on block 4 only (see the
+Ω̃ = Cov(e_b) over B fake worlds at `theta_hat` and W = Ω̃⁻¹, on block 5 only (see the
 header). Writes `Omega_world.npy`, `W_world.npy`, `world_residuals.npz` and
 `world_weight_report.txt` under `dest`. Failed worlds are excluded and counted by reason.
 """
@@ -260,15 +260,15 @@ function world_weight_matrix(theta_hat::Vector{Float64}; B::Int = 1000, dest::Ab
     results  = pmap(b -> _world_residual(theta_hat, N_hat, ref, seed_world + b, seed_sim + b), 1:B)
     usable = [r for r in results if r.ok]
     failures = _count_failures(results)
-    n_block4 = length(BLOCK_RANGES[4])
-    length(usable) > n_block4 + 1 || error("world_weight_matrix: only $(length(usable)) of $B worlds usable ($failures)")
+    n_regression = length(BLOCK_RANGES[5])
+    length(usable) > n_regression + 1 || error("world_weight_matrix: only $(length(usable)) of $B worlds usable ($failures)")
 
-    residuals     = permutedims(reduce(hcat, (r.e for r in usable)))           # n_ok × n_block4
+    residuals     = permutedims(reduce(hcat, (r.e for r in usable)))           # n_ok × n_regression
     Omega = cov(residuals; dims = 1)
     W     = _sym_inv(Omega)
     e_bar = vec(mean(residuals; dims = 1))
     _, simulated = full_SMM(theta_hat)
-    e_data = vec(empirical_moments)[BLOCK_RANGES[4]] .- moments_to_vec(simulated)[BLOCK_RANGES[4]]
+    e_data = vec(empirical_moments)[BLOCK_RANGES[5]] .- moments_to_vec(simulated)[BLOCK_RANGES[5]]
 
     NPZ.npzwrite(joinpath(dest, "Omega_world.npy"), Omega)
     NPZ.npzwrite(joinpath(dest, "W_world.npy"), W)
@@ -279,30 +279,30 @@ function world_weight_matrix(theta_hat::Vector{Float64}; B::Int = 1000, dest::Ab
                       "G_world" => rows_of(r -> r.G),
                       "N_hat" => N_hat, "e_data" => e_data))
 
-    labels = MOMENT_LABELS[collect(BLOCK_RANGES[4])]
+    labels = MOMENT_LABELS[collect(BLOCK_RANGES[5])]
     open(joinpath(dest, "world_weight_report.txt"), "w") do io
         for out in (stdout, io)
-            println(out, "="^72, "\nWEIGHT MATRIX FROM FAKE WORLDS (block 4 only)  ", now(), "\n", "="^72)
+            println(out, "="^72, "\nWEIGHT MATRIX FROM FAKE WORLDS (block 5 only)  ", now(), "\n", "="^72)
             @printf(out, "  worlds: %d drawn, %d usable\n", B, length(usable))
             for (r, v) in failures
                 @printf(out, "    excluded (%s): %d\n", string(r), v)
             end
             @printf(out, "\n  %-24s %12s %12s %10s %12s\n", "moment", "mean e_b", "sd e_b", "t(mean)", "e_data")
-            for i in 1:n_block4
+            for i in 1:n_regression
                 sd = sqrt(Omega[i, i])
                 @printf(out, "  %-24s %12.5f %12.5f %10.2f %12.5f\n", labels[i], e_bar[i], sd,
                         e_bar[i] / (sd / sqrt(length(usable))), e_data[i])
             end
             println(out, "\n  Ω̃ = Cov(e_b):")
-            for i in 1:n_block4
-                println(out, "    ", join([@sprintf("%12.4e", Omega[i, j]) for j in 1:n_block4], " "))
+            for i in 1:n_regression
+                println(out, "    ", join([@sprintf("%12.4e", Omega[i, j]) for j in 1:n_regression], " "))
             end
             println(out, "  correlation:")
-            for i in 1:n_block4
+            for i in 1:n_regression
                 println(out, "    ", join([@sprintf("%8.3f", Omega[i, j] / sqrt(Omega[i, i] * Omega[j, j]))
-                                           for j in 1:n_block4], " "))
+                                           for j in 1:n_regression], " "))
             end
-            n_block4 == N_TAU + 1 && println(out, "\n  Block 4 has $n_block4 entries for $n_block4 parameters (α, κ): exactly " *
+            n_regression == N_TAU + 1 && println(out, "\n  Block 5 has $n_regression entries for $n_regression parameters (α, κ): exactly " *
                                            "identified, so W does not move the point estimate.")
             println(out, "\n  A mean residual far from zero (|t| ≫ 2) means the continuum simulator does not\n" *
                          "  reproduce, on average, the β of a finite world at the same parameters: the\n" *

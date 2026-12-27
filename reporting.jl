@@ -72,7 +72,7 @@ _quartiles(values) = (nonzero = filter(!=(0), vec(values));
 
 Writes `dashboard.png` (γ_{s,a} with the reconstructed reference areas, π_r, sector
 shares), the T plot, `pi_r.npy`, `productivity.npy` and `report.txt` (fit of every
-block, the profiled N̂_s with its clamps, block 4 against the data). The score is the
+block, the profiled N̂_s with its clamps, block 5 against the data). The score is the
 criterion of the stage: `weight_matrix` (nothing: the identity) on `moment_blocks` (nothing: all).
 """
 function generate_report(folder::String, params::Vector{Float64}; variable::String = "",
@@ -82,7 +82,7 @@ function generate_report(folder::String, params::Vector{Float64}; variable::Stri
     loss, simulated = full_SMM(params; W_override = weight_matrix, moment_blocks = moment_blocks)
     sim_vec = moments_to_vec(simulated)
     emp_vec = vec(empirical_moments)
-    gamma_rows = collect(BLOCK_RANGES[5])
+    gamma_rows = collect(BLOCK_RANGES[4])
     emp_gamma, sim_gamma = emp_vec[gamma_rows], sim_vec[gamma_rows]
     x_ref = Float64[]; y_ref = Float64[]
     # The reference area's γ is not a moment (it is pinned by the normalisation); rebuild it
@@ -124,10 +124,10 @@ function generate_report(folder::String, params::Vector{Float64}; variable::Stri
         for s in 1:S
             @printf(io, "%-10s Empirical: %8.3f | Simulated: %8.3f\n", SECTOR_NAMES[s], agg_industry_share[s], simulated[2][s])
         end
-        print(io, foreign_supplier_table(params, simulated[5]))
-        println(io, "\n>> Block 4 — cell-level $(BLOCK4_PPML ? "Poisson regression of the number of suppliers" : "cloglog"):")
+        print(io, foreign_supplier_table(params, simulated[4]))
+        println(io, "\n>> Block 5 — cell-level $(REGRESSION_PPML ? "Poisson regression of the number of suppliers" : "cloglog"):")
         for (i, lab) in enumerate(REG_COEF_LABELS)
-            @printf(io, "%-10s Empirical: %8.3f | Simulated: %8.3f\n", lab, reg_coef[i], simulated[4][i])
+            @printf(io, "%-10s Empirical: %8.3f | Simulated: %8.3f\n", lab, reg_coef[i], simulated[5][i])
         end
         println(io, "\n>> Count moment Ḡ_s(0) and the profiled variety count:")
         @printf(io, "%-10s %9s %9s %6s %6s %6s %6s %9s\n", "sector", "G0 data", "G0 model",
@@ -189,8 +189,9 @@ end
 
 Evaluates every stage of a step at its own parameters and writes
 `best_simulated_moments.npy` (unmasked blocks 1–6 stacked, one column per stage),
+`moment_blocks.txt` (the names of these blocks, in order: Python checks it),
 `best_parameters_list.npy`, `empirical_moments.npy` and `score_history.npy` (loss and
-block-4 RMSE as % of the first stage). The loss is the step's criterion: `weight_matrix`
+block-5 RMSE as % of the first stage). The loss is the step's criterion: `weight_matrix`
 on `moment_blocks`, as in `run_optimization`.
 """
 function run_reporting(step_folder::String, max_loop = nothing;
@@ -201,14 +202,15 @@ function run_reporting(step_folder::String, max_loop = nothing;
     params = [vec(NPZ.npzread(joinpath(f, "best_params.npy"))[:, 1]) for f in folders]
     results = pmap(stage_params -> safe_SMM(stage_params; W_override = weight_matrix, moment_blocks = moment_blocks), params)
     scores  = [result === nothing ? Inf : result[1][1] for result in results]
-    block4_rmse   = [result === nothing ? Inf : sqrt(mean((result[2][4] .- reg_coef) .^ 2)) for result in results]
+    regression_rmse = [result === nothing ? Inf : sqrt(mean((result[2][5] .- reg_coef) .^ 2)) for result in results]
     moments = [vcat([vec(b) for b in result[2]]...) for result in results if result !== nothing]
     isempty(moments) || npzwrite(joinpath(step_folder, "best_simulated_moments.npy"), hcat(moments...))
+    write(joinpath(step_folder, "moment_blocks.txt"), join(BLOCK_NAMES, "\n") * "\n")
     npzwrite(joinpath(step_folder, "best_parameters_list.npy"), hcat(params...))
     npzwrite(joinpath(step_folder, "empirical_moments.npy"), empirical_moments)
     relative_to_first(values) = values[1] > 0 ? values ./ values[1] .* 100 : values
     npzwrite(joinpath(step_folder, "score_history.npy"),
-             Dict("first_stage" => relative_to_first(scores), "min_dist_first" => relative_to_first(block4_rmse)))
+             Dict("first_stage" => relative_to_first(scores), "min_dist_first" => relative_to_first(regression_rmse)))
     return nothing
 end
 
@@ -218,7 +220,7 @@ end
     report_granular(theta, folder; industry="", label="")
 
 Prints and writes (`granular_diagnostics.{npz,txt}`) N̂_s with its clamp, Ḡ_s(0)
-fitted vs targeted, `N^count_s`, and block 4 as data / model `E[β̂(y)]` / sd across
+fitted vs targeted, `N^count_s`, and block 5 as data / model `E[β̂(y)]` / sd across
 networks / `β̂(E[y])`. Reporting only; never blocks estimation.
 """
 function report_granular(theta::Vector{Float64}, folder::String; industry::String = "", label::String = "")
@@ -237,7 +239,7 @@ function report_granular(theta::Vector{Float64}, folder::String; industry::Strin
         end
         push!(lines, "  N_LO = N^obs_s / (R_d q_FR), N_HI = N^obs_s / q_FR (q_FR: varieties won by France for ≥ 1 buyer); f: import share")
         push!(lines, rstrip(foreign_supplier_table(theta, granular.gamma_area)))
-        push!(lines, "  Block 4 (R = $R_CELL_REG networks, $(granular.reg_fail) failed fits)")
+        push!(lines, "  Block 5 (R = $R_CELL_REG networks, $(granular.reg_fail) failed fits)")
         push!(lines, @sprintf("  %-10s %10s %12s %10s %12s", "coef", "data", "E[β̂(y)]", "sd_j", "β̂(E[y])"))
         for (i, lab) in enumerate(REG_COEF_LABELS)
             push!(lines, @sprintf("  %-10s %10.4f %12.4f %10.4f %12.4f", lab, reg_coef[i],

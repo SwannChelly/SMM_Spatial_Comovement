@@ -1,10 +1,10 @@
 ##### test_ppml_newton.jl #####
-# Gate for `_poisson_newton` (model_CP.jl), the Poisson regression of block 4 with one
+# Gate for `_poisson_newton` (model_CP.jl), the Poisson regression of block 5 with one
 # absorbed fixed effect. STANDALONE (no data, no worker pool). Run from anywhere:
 #
 #     julia SMM_Spatial_Comovement/test/test_ppml_newton.jl
 #
-# On simulated counts shaped like block 4 (many zeros to large counts, distance dummies and
+# On simulated counts shaped like block 5 (many zeros to large counts, distance dummies and
 # ln n, groups without supplier, groups of one cell) it checks that
 #   (1) the scores of β̂ and of every fixed effect are zero, with a_g = log(Y_g / Σ exp(x'β̂));
 #   (2) groups without supplier or with one cell do not change β̂;
