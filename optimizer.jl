@@ -315,7 +315,7 @@ function run_optimization(; start::Vector{Float64},
     function save_stage(folder, params, label)
         mkpath(folder)
         NPZ.npzwrite(joinpath(folder, "best_params.npy"), reshape(params, :, 1))
-        generate_report(folder, params; variable = label)
+        generate_report(folder, params; variable = label, weight_matrix = weight_matrix, moment_blocks = loss_blocks)
     end
 
     # 1) Stage 0: the whole box (Step 1) or a box of tightness 0.5 around `start` (Step 3).
@@ -339,6 +339,6 @@ function run_optimization(; start::Vector{Float64},
             break
         end
     end
-    run_reporting(loop_base, max_loop)
+    run_reporting(loop_base, max_loop; weight_matrix = weight_matrix, moment_blocks = loss_blocks)
     return best_params, best_fitness
 end

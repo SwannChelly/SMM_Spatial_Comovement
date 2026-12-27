@@ -70,15 +70,18 @@ _quartiles(values) = (nonzero = filter(!=(0), vec(values));
                   q3 = quantile(nonzero, 0.75), max_val = maximum(nonzero)))
 
 """
-    generate_report(folder, params; variable="", tightness="")
+    generate_report(folder, params; variable="", tightness="", weight_matrix=nothing, moment_blocks=nothing)
 
 Writes `dashboard.png` (γ_{s,a} with the reconstructed reference areas, π_r, sector
 shares), the T plot, `pi_r.npy`, `productivity.npy` and `report.txt` (fit of every
-block, the profiled N̂_s with its clamps, block 4 against the data).
+block, the profiled N̂_s with its clamps, block 4 against the data). The score is the
+criterion of the stage: `weight_matrix` (nothing: the identity) on `moment_blocks` (nothing: all).
 """
-function generate_report(folder::String, params::Vector{Float64}; variable::String = "", tightness = "")
+function generate_report(folder::String, params::Vector{Float64}; variable::String = "", tightness = "",
+                         weight_matrix::Union{Nothing, AbstractMatrix} = nothing,
+                         moment_blocks::Union{Nothing, Vector{Int}} = nothing)
     mkpath(folder)
-    loss, simulated = full_SMM(params)
+    loss, simulated = full_SMM(params; W_override = weight_matrix, moment_blocks = moment_blocks)
     sim_vec = moments_to_vec(simulated)
     emp_vec = vec(empirical_moments)
     gamma_rows = collect(BLOCK_RANGES[5])
@@ -106,7 +109,7 @@ function generate_report(folder::String, params::Vector{Float64}; variable::Stri
     open(joinpath(folder, "report.txt"), "w") do io
         println(io, "Date: $(Dates.format(now(), "yyyy-mm-dd HH:MM"))")
         println(io, "Optimisation: $(isempty(variable) ? "All" : variable)   tightness: $tightness")
-        println(io, "Score: $(loss[1])")
+        println(io, "Score: $(loss[1])   (criterion minimised, blocks $(moment_blocks === nothing ? "1-6" : join(moment_blocks, ", ")))")
         println(io, "α = $(round.(params[alpha_range()], digits = 4))   κ = $(round(unpack_kappa(params), digits = 4))\n")
         @printf(io, ">> Labour share   Empirical: %8.4f | Simulated: %8.4f\n", agg_labor_share, simulated[1][1])
         q_emp, q_sim = _quartiles(emp_gamma), _quartiles(sim_gamma)
@@ -184,18 +187,21 @@ function clear_stage_folders(step_folder::String)
 end
 
 """
-    run_reporting(step_folder, max_loop=nothing)
+    run_reporting(step_folder, max_loop=nothing; weight_matrix=nothing, moment_blocks=nothing)
 
 Evaluates every stage of a step at its own parameters and writes
 `best_simulated_moments.npy` (unmasked blocks 1–6 stacked, one column per stage),
 `best_parameters_list.npy`, `empirical_moments.npy` and `score_history.npy` (loss and
-block-4 RMSE as % of the first stage).
+block-4 RMSE as % of the first stage). The loss is the step's criterion: `weight_matrix`
+on `moment_blocks`, as in `run_optimization`.
 """
-function run_reporting(step_folder::String, max_loop = nothing)
+function run_reporting(step_folder::String, max_loop = nothing;
+                       weight_matrix::Union{Nothing, AbstractMatrix} = nothing,
+                       moment_blocks::Union{Nothing, Vector{Int}} = nothing)
     folders = all_stage_folders(step_folder, max_loop)
     isempty(folders) && (println("No stage folders in $step_folder"); return nothing)
     params = [vec(NPZ.npzread(joinpath(f, "best_params.npy"))[:, 1]) for f in folders]
-    results = pmap(stage_params -> safe_SMM(stage_params), params)
+    results = pmap(stage_params -> safe_SMM(stage_params; W_override = weight_matrix, moment_blocks = moment_blocks), params)
     scores  = [result === nothing ? Inf : result[1][1] for result in results]
     block4_rmse   = [result === nothing ? Inf : sqrt(mean((result[2][4] .- reg_coef) .^ 2)) for result in results]
     moments = [vcat([vec(b) for b in result[2]]...) for result in results if result !== nothing]
