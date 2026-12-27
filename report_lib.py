@@ -1,8 +1,9 @@
 """
 The fit of the structural model to its targets -- the library behind `model_report.ipynb`.
 
-Moment tables, the sourcing-share and downstream-sales fit, the extensive margin and the
-zero-supplier share with their standard errors, the count curve, the Jacobian and what it
+Moment tables, the extensive margin and the zero-supplier share with their bands, the count
+curve, the search over (alpha, kappa) and the over-identification test, the untargeted
+distribution of purchases by distance, the Jacobian and what it
 says about identification, the moment covariance matrices, and the untargeted distance
 elasticity of spatial comovement.
 """
@@ -25,7 +26,7 @@ from utils import (
     _despine, _downstream_ze_index, _read_named_value, _ze_key, fs, get_figsize,
     load_granular_data, pct, reference_color, set_name_axis_fontsize, sim_color,
     toulouse_color, unpack_estimated_T, log_tau, tau_elasticity, tau_log_knots, reg_cell_sample,
-    sourcing_geometry,
+    sourcing_geometry, simulate_economy, extended_parameters, distance_category,
 )
 
 
@@ -328,137 +329,6 @@ def generate_parameter_table(industries_config, output_file="parameters_combined
 # ============================================================================
 # Fit: sourcing shares and downstream sales
 # ============================================================================
-
-def bubble_scatter(ax, x, y, xlabel, ylabel, title, size_scale=300,
-                   regression_line=False, weights=None, color=None, label=None):
-    """Bubble scatter of simulated against empirical, with a WLS-through-origin fit."""
-    x, y = np.asarray(x, float), np.asarray(y, float)
-    keep = x > 0
-    x, y = x[keep], y[keep]
-    weights_used = np.ones_like(x) if weights is None else np.asarray(weights, float)[keep]
-
-    lims = [min(x.min(), y.min()) * 0.9, max(x.max(), y.max()) * 1.1]
-    ax.scatter(x, y, s=size_scale * x / x.max(), alpha=1, edgecolor="black",
-               linewidths=0.5, color=color or toulouse_color, label=label)
-
-    slope, t_stat = wls_through_origin(x, y, weights_used)
-    ax.text(0.98, 0.09, rf"Coefficient: ${np.round(slope, 3)}$", ha="right", va="bottom",
-            fontsize=fs(10), transform=ax.transAxes)
-    ax.text(0.98, 0.01, rf"t-stat: ${np.round(t_stat, 1)}$", ha="right", va="bottom",
-            fontsize=fs(10), transform=ax.transAxes)
-
-    if regression_line:
-        x_line = np.linspace(0, lims[1], 100)
-        ax.plot(x_line, slope * x_line, linestyle="--", color="green")
-    else:
-        ax.plot(lims, lims, color="black")
-
-    ax.set_xlim(lims)
-    ax.set_ylim(lims)
-    ax.set_xlabel(xlabel)
-    ax.set_ylabel(ylabel)
-    ax.set_title(title)
-    ax.grid(linestyle="dashed", alpha=0.5)
-    _despine(ax)
-    return slope, t_stat
-
-
-def wls_through_origin(x, y, weights=None):
-    """b and its t-stat for y = b*x (no intercept); weights default to x."""
-    x, y = np.asarray(x, float), np.asarray(y, float)
-    weights_used = x if weights is None else np.asarray(weights, float)
-    denom = np.sum(weights_used * x ** 2)
-    slope = np.sum(weights_used * x * y) / denom
-    resid = y - slope * x
-    residual_variance = np.sum(weights_used * resid ** 2) / max(len(x) - 1, 1)
-    slope_se = np.sqrt(residual_variance / denom)
-    return slope, (slope / slope_se if slope_se > 0 else np.inf)
-
-
-def gamma_aa_points(data):
-    """
-    Split the AA-level gamma moments into the two series the dashboard panel plots.
-
-    Returns (x_free, y_free, x_ref, y_ref):
-      * free      — active, non-reference (sector, AA) pairs, i.e. the moments that
-                    actually enter the criterion;
-      * reference — each sector's dropped reference area, RECONSTRUCTED from the
-                    within-sector adding-up constraint on TOTAL purchases (as Julia's
-                    GAMMA_REF_MAP, c_s = 1)
-                        gamma_ref,s = 1 - f_s - sum_{a != ref} gamma_{s,a},
-                    applied to the SIMULATED gammas and import share f_s; its x is the
-                    observed share.
-    """
-    emp_gamma, sim_gamma = data["empirical_moments_dict"]["gamma_aa"], data["simulated_moments_dict"]["gamma_aa"]
-    S, reference_area, active = data["S"], data["T_REF_AA"], data["AA_ACTIVE"]
-    f_sim = data["simulated_moments_dict"].get("foreign_share")
-    domestic_total = 1.0 - (np.zeros(S) if f_sim is None else np.asarray(f_sim, float))
-
-    free = active.copy()
-    for s in range(S):
-        if reference_area[s] >= 0:
-            free[s, reference_area[s]] = False
-
-    x_free, y_free = emp_gamma[free], sim_gamma[free]
-    x_ref, y_ref = [], []
-    for s in range(S):
-        if reference_area[s] < 0 or not free[s].any() or emp_gamma[s, reference_area[s]] <= 0:
-            continue
-        x_ref.append(emp_gamma[s, reference_area[s]])
-        y_ref.append(domestic_total[s] - sim_gamma[s, free[s]].sum())
-    keep = x_free > 0
-    return x_free[keep], y_free[keep], np.array(x_ref), np.array(y_ref)
-
-
-def plot_gamma_aa(data, ax=None, save_to=None):
-    """Empirical vs simulated gamma at the attraction-area level (dashboard panel 1)."""
-    x_free, y_free, x_ref, y_ref = gamma_aa_points(data)
-    fig, ax = (plt.subplots(figsize=get_figsize()) if ax is None else (ax.figure, ax))
-
-    all_x = np.concatenate([x_free, x_ref]) if len(x_ref) else x_free
-    all_y = np.concatenate([y_free, y_ref]) if len(y_ref) else y_free
-    lims = [min(all_x.min(), all_y.min()) * 0.9, max(all_x.max(), all_y.max()) * 1.1]
-
-    ax.scatter(x_free, y_free, s=300 * x_free / x_free.max(), alpha=0.6, edgecolor="black",
-               linewidths=0.5, color=sim_color, label="Non-reference")
-    if len(x_ref):
-        ax.scatter(x_ref, y_ref, s=60, marker="D", alpha=0.8, edgecolor="black",
-                   linewidths=0.5, color=reference_color, label="Reference")
-
-    # WLS through the origin on the NON-REFERENCE points only.
-    slope, t_stat = wls_through_origin(x_free, y_free, weights=x_free)
-    ax.plot(lims, lims, color="black", linewidth=1)
-    ax.text(0.98, 0.09, rf"Coefficient: ${np.round(slope, 3)}$", ha="right", va="bottom",
-            fontsize=fs(10), transform=ax.transAxes)
-    ax.text(0.98, 0.01, rf"t-stat: ${np.round(t_stat, 1)}$", ha="right", va="bottom",
-            fontsize=fs(10), transform=ax.transAxes)
-
-    ax.set_xlim(lims)
-    ax.set_ylim(lims)
-    ax.set_xlabel(r"Empirical ")
-    ax.set_ylabel(r"Simulated ")
-    ax.grid(linestyle="dashed", alpha=0.5)
-    ax.legend(loc="upper left", frameon=False)   # bottom-right is taken by the fit annotation
-    _despine(ax)
-
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        ax.figure.savefig(save_to, format="pdf", bbox_inches="tight")
-    return ax
-
-
-def plot_pi_r(data, ax=None, save_to=None):
-    """Empirical vs simulated downstream sales shares pi_r."""
-    fig, ax = (plt.subplots(figsize=get_figsize()) if ax is None else (ax.figure, ax))
-    bubble_scatter(ax,
-                   data["empirical_moments_dict"]["emp_pi_r"],
-                   data["simulated_moments_dict"]["emp_pi_r"],
-                   r"Empirical", r"Simulated", None, size_scale=400)
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        ax.figure.savefig(save_to, format="pdf", bbox_inches="tight")
-    return ax
-
 
 # ============================================================================
 # Fit with standard errors: extensive margin, zero-supplier share, count curve
@@ -1442,6 +1312,206 @@ def plot_count_curve(data, K_values=None, save_to=None, z_critical=1.96, df=None
             ax.figure.savefig(path, format="pdf", bbox_inches="tight")
         axes[K] = ax
     return axes
+
+
+# ============================================================================
+# The search over (alpha, kappa), and what is left of the criterion at its minimum
+# ----------------------------------------------------------------------------
+# gamma, pi_r, the sector shares and the labour share are matched exactly by the profile
+# at every (alpha, kappa), so a figure of their fit would show Monte-Carlo noise only.
+# ============================================================================
+
+def search_table(data):
+    """
+    The local searches of the step, best first: where each one ended (alpha, kappa), its
+    loss, and its gap to the best one in percent. Several searches at the same point and
+    loss support a global minimum; ends far apart at almost the same loss say that
+    (alpha, kappa) is weakly identified. `attrs`: the number of evaluations and of
+    pre-test points, and the number of these where the profile failed (infinite loss).
+    None when `search_history.npz` is absent.
+    """
+    history = data.get("search_history")
+    if history is None:
+        return None
+    alpha_names = ["alpha"] if data["n_tau"] == 1 else [f"alpha_{k + 1}" for k in range(data["n_tau"])]
+    table = pd.DataFrame(history["local_x"], columns=alpha_names + ["kappa"])
+    table["loss"] = history["local_loss"]
+    table = table.sort_values("loss", ignore_index=True)
+    best_loss = table["loss"].iloc[0]
+    table["gap (%)"] = 100 * (table["loss"] / best_loss - 1) if best_loss > 0 else np.nan
+    table.attrs.update(evaluations=int(history["evaluations"][0]), n_pretest=len(history["pretest_loss"]),
+                       n_failed=int((~np.isfinite(history["pretest_loss"])).sum()))
+    return table
+
+
+def _covariance_ellipse(draws, coverage=0.95, n_points=200):
+    """Contour (n_points, 2) of the normal `coverage` region of (B, 2) draws."""
+    angle = np.linspace(0, 2 * np.pi, n_points)
+    radius = np.sqrt(-2 * np.log(1 - coverage))            # chi2(2) quantile, in closed form
+    cholesky = np.linalg.cholesky(np.cov(draws, rowvar=False))
+    return draws.mean(axis=0) + radius * np.column_stack([np.cos(angle), np.sin(angle)]) @ cholesky.T
+
+
+def plot_search(data, save_to=None):
+    """
+    The two searched parameters. Left: the criterion over the whole box, one dot per
+    pre-test point coloured by its loss (log scale; a cross where the profile failed), the
+    ends of the local searches (squares) and the estimate (star). Right: the re-estimates
+    of (alpha, kappa) in the fake worlds, with their 95% normal region and the estimate:
+    a tilted region means that the two elasticities are not pinned down separately. The
+    right panel is dropped when the inference has not run. Only for one alpha.
+    """
+    history = data.get("search_history")
+    if history is None or data["n_tau"] != 1:
+        print(f"[plot_search] {data['industry']}: no figure "
+              + ("(search_history.npz is absent)." if history is None else "(more than one alpha: see search_table)."))
+        return None
+    pretest, loss = history["pretest_x"], history["pretest_loss"]
+    estimate = history["local_x"][np.argmin(history["local_loss"])]
+    world_inference = data.get("world_inference")
+    fig, axes = plt.subplots(1, 1 if world_inference is None else 2, squeeze=False,
+                             figsize=get_figsize(height_fraction=0.5), layout="constrained")
+
+    def _mark_estimate(ax):
+        ax.plot(*estimate, "*", color=toulouse_color, markersize=16, markeredgecolor="black",
+                markeredgewidth=0.6, linestyle="none", label="Estimate", zorder=4)
+        ax.set_xlabel(r"$\alpha$")
+        ax.set_ylabel(r"$\kappa$")
+        ax.grid(linestyle="dashed", alpha=0.5)
+        _despine(ax)
+
+    box_ax = axes[0, 0]
+    solved = np.isfinite(loss)
+    dots = box_ax.scatter(*pretest[solved].T, c=loss[solved], norm=mpl.colors.LogNorm(), cmap="viridis", s=18)
+    box_ax.plot(*pretest[~solved].T, "x", color="0.6", markersize=4, linestyle="none")
+    box_ax.plot(*history["local_x"].T, "s", mfc="none", mec="black", markersize=5, linestyle="none",
+                label="Local searches", zorder=5)
+    _mark_estimate(box_ax)
+    fig.colorbar(dots, ax=box_ax, label="Loss")
+    if world_inference is not None:
+        world_ax = axes[0, 1]
+        columns = [world_inference["labels"].index(label) for label in ("alpha[1]", "kappa")]
+        draws = world_inference["params"][:, columns]
+        world_ax.plot(*draws.T, "o", color=sim_color, alpha=0.35, markersize=4, linestyle="none", label="Fake worlds")
+        world_ax.plot(*_covariance_ellipse(draws).T, color=sim_color)
+        _mark_estimate(world_ax)
+    for ax in axes[0]:
+        ax.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.25), ncol=2,
+                  fontsize=fs(11), handletextpad=0.2, columnspacing=1.0)
+    if save_to:
+        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
+        fig.savefig(save_to, format="pdf", bbox_inches="tight")
+    return axes[0]
+
+
+def overidentification_test(data):
+    """
+    The over-identification test, by parametric bootstrap: the minimised loss on the data
+    against the minimised losses of the fake worlds, where the model is true and
+    (alpha, kappa) are re-estimated with the same weighting. The p-value is the share of
+    worlds with a larger loss, (1 + #)/(1 + B). Unlike the J of `world_weight_summary`,
+    the parameters are re-estimated, so the lost degrees of freedom are accounted for.
+    None without the inputs, or when block 5 is just identified (as many alphas as
+    distance coefficients).
+    """
+    history, world_inference = data.get("search_history"), data.get("world_inference")
+    degrees = int(data["n_coef"]) - int(data["n_tau"])
+    if history is None or world_inference is None or degrees == 0:
+        return None
+    world_loss = np.asarray(world_inference["loss"], float)
+    loss = float(np.min(history["local_loss"]))
+    return pd.Series({"loss": loss, "world_median": np.median(world_loss),
+                      "world_q95": np.quantile(world_loss, 0.95),
+                      "p_value": (1 + np.sum(world_loss >= loss)) / (1 + world_loss.size),
+                      "restrictions": degrees, "n_worlds": world_loss.size}, name=data["industry"])
+
+
+def plot_overidentification(data, save_to=None):
+    """Histogram of the worlds' minimised losses, with the data's (vertical line) and the p-value."""
+    test = overidentification_test(data)
+    if test is None:
+        print(f"[plot_overidentification] {data['industry']}: no test (just identified, or files absent).")
+        return None
+    fig, ax = plt.subplots(figsize=get_figsize(height_fraction=0.5))
+    ax.hist(data["world_inference"]["loss"], bins=30, color=sim_color, alpha=0.6, label="Fake worlds")
+    ax.axvline(test["loss"], color=toulouse_color, linewidth=2, label=rf"Data ($p = {test['p_value']:.2f}$)")
+    ax.set_xlabel("Minimised loss")
+    ax.set_ylabel("Number of worlds")
+    ax.legend(frameon=False)
+    _despine(ax)
+    if save_to:
+        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
+        fig.savefig(save_to, format="pdf", bbox_inches="tight")
+    return ax
+
+
+# ============================================================================
+# Untargeted: where the VALUE of domestic purchases comes from, by distance
+# ============================================================================
+
+def purchases_by_distance(data, n_rep=50, seed=20261227, quantiles=WORLD_Q):
+    """
+    Share of domestic input purchases (all sectors) coming from each distance category of
+    block 5: the downstream ZE of the attraction area, then ]0,50], ]50,100] and >100 km.
+
+    Block 5 targets the NUMBER of suppliers by distance and block 4 the purchases from each
+    AREA; how an area's purchases are split across its ZE is not targeted. The purchases
+    from cell (l, s) are X_ls = sum_r pi_r e_rs (1 - f_rs) rho_lrs, e_rs the share of sector
+    s in the buyer's cost: `simulated` is this closed form (the expectation), and the band is
+    given by `n_rep` economies of N_hat_s varieties. Data: agg_industry_share_s gamma_ls.
+    """
+    geometry = sourcing_geometry(data)
+    theta_plus = extended_parameters(data, verbose=False)
+    downstream = geometry["downstream"] - 1                                          # 0-based ZE
+    distance = np.load(data["input_folder"] / "distances.npy")[:data["R"], downstream].min(axis=1)
+    category = distance_category(distance, downstream[data["aa_of_ze"]] == np.arange(data["R"]))
+    labels = ["Downstream ZE"] + reg_bin_labels(3)
+
+    def _shares(purchases_by_ze):
+        purchases = np.bincount(category, weights=purchases_by_ze, minlength=len(labels))
+        return purchases / purchases.sum()
+
+    # Data: purchases from every simulated cell, imports excluded
+    data_purchases = (data["agg_industry_share"][:, None] * np.where(data["CELL_MASK"], data["emp_gamma_ls"], 0.0)).sum(axis=0)
+
+    # Model: the band, one finite economy at a time (memory), then the expectation
+    draws = []
+    for b in range(n_rep):
+        economy = simulate_economy(data, theta_plus, n_rep=1, seed=seed + b, geometry=geometry)
+        sales = economy.value["Y_r"][0] * economy.value["c_tilde_r"][0]               # proportional to pi_r
+        purchases = np.zeros(data["R"] + 1)                                          # position 0: imported
+        for s in range(data["S"]):
+            np.add.at(purchases, economy[s]["winner"].astype(int), economy[s]["exp_val"] * sales)
+        draws.append(_shares(purchases[1:]))
+    intermediate_share = economy.value["D_total_r"][0] - 1.0
+    sector_cost_share = economy.value["theta_total_rs"][0] * intermediate_share       # (S, R_d)
+    expected_purchases = np.zeros(data["R"])
+    for s, sector in geometry["by_sector"].items():
+        expected_purchases[sector["cells"]] += sector["rho"] @ (sales * sector_cost_share[s] * (1.0 - sector["f"]))
+
+    band_lo, band_hi = np.quantile(draws, quantiles, axis=0)
+    table = pd.DataFrame({"data": _shares(data_purchases), "simulated": _shares(expected_purchases),
+                          "band_lo": band_lo, "band_hi": band_hi}, index=pd.Index(labels, name="distance"))
+    table["inside_band"] = table["data"].between(table["band_lo"], table["band_hi"])
+    table.attrs.update(n_rep=n_rep, draws=np.array(draws))
+    return table
+
+
+def plot_purchases_by_distance(data, table=None, save_to=None):
+    """`purchases_by_distance`: data against the model with its 95% band, in percent."""
+    table = purchases_by_distance(data) if table is None else table
+    fig, ax = plt.subplots(figsize=get_figsize(height_fraction=0.62))
+    percent = r"\%" if mpl.rcParams.get("text.usetex") else "%"
+    _paired_errorbar(ax, list(table.index), 100 * table["data"], 100 * table["simulated"],
+                     band_sim=(100 * table["band_lo"], 100 * table["band_hi"]),
+                     ylabel=f"Domestic purchases (in {percent})", xlabel="Distance",
+                     sim_label=_ci_label("Simulated", True, "band"), legend=False)
+    ax.set_ylim(bottom=0)
+    _legend_below_xaxis(ax)
+    if save_to:
+        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
+        fig.savefig(save_to, format="pdf", bbox_inches="tight")
+    return ax
 
 
 # ============================================================================

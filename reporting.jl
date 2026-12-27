@@ -3,76 +3,54 @@
 using Printf
 using Dates
 
-##################### Stage report (dashboard + report.txt) ###################
+##################### Stage report (fit.png + report.txt) ###################
 
 """
-    bubble_scatter(x, y; xlabel, ylabel, title) -> plot
+    plot_targeted_fit(granular) -> plot
 
-Empirical (x) against simulated (y), dot size ∝ x, 45° line, and the WLS slope through
-the origin (weights x) with its t-statistic.
+The two blocks the profile does not match by construction, data against model. Left: the
+regression block (β_d by distance category, β_κ), the model being the mean over the networks
+with ± 1.96 sd across them. Right: Ḡ_s(0), the share of French cells without a supplier, with
+N̂_s (starred when it sits on a bound). `granular` is the output of `granular_report`.
 """
-function bubble_scatter(x::AbstractVector, y::AbstractVector; xlabel="Empirical",
-                        ylabel="Simulated", title="", x_ref=Float64[], y_ref=Float64[])
-    keep = x .> 0
-    x_kept = Float64.(x[keep]); y_kept = Float64.(y[keep])
-    slope  = sum(x_kept .* x_kept .* y_kept) / sum(x_kept .* x_kept .^ 2)
-    residual_variance = sum(x_kept .* (y_kept .- slope .* x_kept) .^ 2) / max(length(x_kept) - 1, 1)
-    slope_se = sqrt(residual_variance / sum(x_kept .* x_kept .^ 2))
-    axis_lo = min(minimum(vcat(x_kept, x_ref)), minimum(vcat(y_kept, y_ref))) * 0.9
-    axis_hi = max(maximum(vcat(x_kept, x_ref)), maximum(vcat(y_kept, y_ref))) * 1.1
-    figure = scatter(x_kept, y_kept; markersize = sqrt.(300 .* x_kept ./ maximum(x_kept)) ./ 2, alpha = 0.6,
-                markerstrokecolor = :black, markerstrokewidth = 0.5,
-                color = RGB(0.247, 0.404, 0.667), label = isempty(x_ref) ? "" : "Non-reference",
-                xlabel = xlabel, ylabel = ylabel, title = title, xlims = (axis_lo, axis_hi), ylims = (axis_lo, axis_hi),
-                legend = isempty(x_ref) ? false : :bottomright, grid = true, gridstyle = :dash)
-    isempty(x_ref) || scatter!(figure, x_ref, y_ref; markershape = :diamond, markersize = 5, alpha = 0.7,
-                               color = RGB(0.75, 0.30, 0.20), label = "Reference (reconstructed)")
-    plot!(figure, [axis_lo, axis_hi], [axis_lo, axis_hi]; color = :black, label = "45°", linewidth = 1)
-    annotate!(figure, axis_hi * 0.95, axis_lo + (axis_hi - axis_lo) * 0.12, text(@sprintf("Coef: %.3f", slope), :right, 8))
-    annotate!(figure, axis_hi * 0.95, axis_lo + (axis_hi - axis_lo) * 0.04, text(@sprintf("t-stat: %.1f", slope_se > 0 ? slope / slope_se : Inf), :right, 8))
-    return figure
-end
-
-"""
-    plot_T_vs_initial(params, folder)
-
-Area-level T at `params` against its starting value `T_rs_init` (both ref-normalised).
-Never blocks estimation.
-"""
-function plot_T_vs_initial(params, folder)
-    try
-        T_best = unpack_T_area(params)
-        alpha = round(params[alpha_range()][1], digits = 3)
-        kappa = round(unpack_kappa(params), digits = 3)   # T* depends on (α, κ), not on α alone
-        plotted_cells = [(s, a) for s in 1:S for a in 1:T_COL_DIM if T_rs_init[s, a] > 1e-8 && T_best[s, a] > 1e-8]
-        isempty(plotted_cells) && return
-        T_initial = [T_rs_init[s, a] for (s, a) in plotted_cells]; T_current = [T_best[s, a] for (s, a) in plotted_cells]
-        axis_lo, axis_hi = min(minimum(T_initial), minimum(T_current)), max(maximum(T_initial), maximum(T_current))
-        figure = scatter(T_initial, T_current; xscale = :log10, yscale = :log10, label = "",
-                    xlabel = "initial T / T_ref (α₀ = $(round(P_alpha, digits=3)))",
-                    ylabel = "T / T_ref (α₁ = $alpha, κ = $kappa)", title = "T: initial vs current")
-        plot!(figure, [axis_lo, axis_hi], [axis_lo, axis_hi]; color = :black, ls = :dash, label = "y = x")
-        savefig(figure, joinpath(folder, "T_best_vs_initial_alpha$(alpha).png"))
-        NPZ.npzwrite(joinpath(folder, "T_best_vs_initial_alpha$(alpha).npz"),
-                     Dict("T_initial" => T_initial, "T_best" => T_current,
-                          "sector" => Float64.(first.(plotted_cells)), "region" => Float64.(last.(plotted_cells))))
-    catch e
-        @warn "plot_T_vs_initial skipped: $e"
+function plot_targeted_fit(granular)
+    data_color, model_color = RGB(132/255, 46/255, 27/255), RGB(0.247, 0.404, 0.667)
+    function paired_points(labels, data_values, model_values; band = nothing, title = "")
+        positions = 1:length(labels)
+        figure = scatter(positions .- 0.1, data_values; color = data_color, label = "Data", title = title,
+                         xticks = (positions, labels), xlims = (0.5, length(labels) + 0.5), xrotation = 45,
+                         grid = true, gridstyle = :dash)
+        scatter!(figure, positions .+ 0.1, model_values; yerror = band, color = model_color, markershape = :diamond, label = "Model")
+        return figure
     end
+    fig_regression = paired_points(REG_COEF_LABELS, reg_coef, granular.reg_coef; band = 1.96 .* granular.reg_sd,
+                                   title = "Regression of the number of suppliers")
+    REGRESSION_PPML || title!(fig_regression, "Cloglog of the presence of suppliers")
+    hline!(fig_regression, [0.0]; color = :black, ls = :dash, label = "")
+    sector_labels = [string(SECTOR_NAMES[s], " (", granular.N_hat[s], granular.clamped[s] == :none ? "" : "*", ")") for s in 1:S]
+    fig_count = paired_points(sector_labels, G_TARGET, granular.G0; title = "Cells without a supplier (N̂)")
+    return plot(fig_regression, fig_count; layout = (1, 2), size = (1200, 500), margin = 8Plots.mm)
 end
 
-# Summary of a moment block for report.txt: number of zeros, then the quartiles and the
-# maximum of the nonzero entries.
-_quartiles(values) = (nonzero = filter(!=(0), vec(values));
-                 (n_zeros = count(==(0), vec(values)), q1 = quantile(nonzero, 0.25), median = quantile(nonzero, 0.5),
-                  q3 = quantile(nonzero, 0.75), max_val = maximum(nonzero)))
+"""
+    calibration_gaps(simulated) -> Vector of (name, gap)
+
+Largest |simulated − data| of each block the profile matches exactly: labour share, sector
+shares, π_r, and γ_{s,a} with the import shares. The first three are zero up to rounding; γ
+keeps the simulation noise of the realised prices.
+"""
+calibration_gaps(simulated) = [
+    ("labour share", abs(simulated[1][1] - agg_labor_share)),
+    ("sector shares", maximum(abs, simulated[2] .- agg_industry_share)),
+    ("π_r", maximum(abs, simulated[3] .- emp_pi_r)),
+    ("γ_{s,a}", maximum(abs, simulated[4] .- EMP_GAMMA_T))]
 
 """
     generate_report(folder, params; variable="", weight_matrix=nothing, moment_blocks=nothing)
 
-Writes `dashboard.png` (γ_{s,a} with the reconstructed reference areas, π_r, sector
-shares), the T plot, `pi_r.npy`, `productivity.npy` and `report.txt` (fit of every
-block, the profiled N̂_s with its clamps, block 5 against the data). The score is the
+Writes `fit.png` (`plot_targeted_fit`), `pi_r.npy`, `productivity.npy` and `report.txt`
+(block 5 against the data, Ḡ_s(0) with N̂_s and its clamps, the foreign suppliers, and one
+line per block matched by the profile, `calibration_gaps`). The score is the
 criterion of the stage: `weight_matrix` (nothing: the identity) on `moment_blocks` (nothing: all).
 """
 function generate_report(folder::String, params::Vector{Float64}; variable::String = "",
@@ -80,49 +58,23 @@ function generate_report(folder::String, params::Vector{Float64}; variable::Stri
                          moment_blocks::Union{Nothing, Vector{Int}} = nothing)
     mkpath(folder)
     loss, simulated = full_SMM(params; W_override = weight_matrix, moment_blocks = moment_blocks)
-    sim_vec = moments_to_vec(simulated)
-    emp_vec = vec(empirical_moments)
-    gamma_rows = collect(BLOCK_RANGES[4])
-    emp_gamma, sim_gamma = emp_vec[gamma_rows], sim_vec[gamma_rows]
-    x_ref = Float64[]; y_ref = Float64[]
-    # The reference area's γ is not a moment (it is pinned by the normalisation); rebuild it
-    # from the sector total so the dashboard shows every area.
-    for ref_entry in GAMMA_REF_MAP
-        ref_entry.emp_ref > 0 || continue
-        push!(x_ref, ref_entry.emp_ref); push!(y_ref, ref_entry.c_s - sum(sim_gamma[ref_entry.local_positions]))
-    end
-    fig_gamma = bubble_scatter(emp_gamma, sim_gamma; xlabel = "Empirical γ", ylabel = "Simulated γ",
-                        title = "γ_{s,a}: Empirical vs Simulated", x_ref = x_ref, y_ref = y_ref)
-    fig_pi = bubble_scatter(emp_pi_r, simulated[3]; xlabel = "Empirical π_r", ylabel = "Simulated π_r",
-                        title = "π_r: Empirical vs Simulated")
-    fig_sector = bubble_scatter(agg_industry_share, simulated[2]; xlabel = "Empirical π_s", ylabel = "Simulated π_s",
-                        title = "π_s: Empirical vs Simulated")
-    plot(fig_gamma, fig_pi, fig_sector, layout = (1, 3), size = (1500, 500), margin = 5Plots.mm)
-    savefig(joinpath(folder, "dashboard.png"))
-    plot_T_vs_initial(params, folder)
     npzwrite(joinpath(folder, "pi_r.npy"), simulated[3])
     npzwrite(joinpath(folder, "productivity.npy"), unpack_params(params)[3])
 
     granular = try granular_report(params) catch e; @warn "granular section skipped: $e"; nothing end
+    try
+        granular === nothing || savefig(plot_targeted_fit(granular), joinpath(folder, "fit.png"))
+    catch e
+        @warn "fit.png skipped: $e"             # a figure never blocks the estimation
+    end
     open(joinpath(folder, "report.txt"), "w") do io
         println(io, "Date: $(Dates.format(now(), "yyyy-mm-dd HH:MM"))")
         println(io, "Optimisation: $(isempty(variable) ? "All" : variable)")
         println(io, "Score: $(loss[1])   (criterion minimised, blocks $(moment_blocks === nothing ? "1-6" : join(moment_blocks, ", ")))")
         println(io, "α = $(round.(params[alpha_range()], digits = 4))   κ = $(round(unpack_kappa(params), digits = 4))\n")
-        @printf(io, ">> Labour share   Empirical: %8.4f | Simulated: %8.4f\n", agg_labor_share, simulated[1][1])
-        q_emp, q_sim = _quartiles(emp_gamma), _quartiles(sim_gamma)
-        println(io, "\n>> γ_{s,a} (quartiles of non-zero entries):")
-        for stat in (:n_zeros, :q1, :median, :q3, :max_val)
-            @printf(io, "%-10s Empirical: %8.3f | Simulated: %8.3f\n", stat, getfield(q_emp, stat), getfield(q_sim, stat))
-        end
-        q_emp, q_sim = _quartiles(emp_pi_r), _quartiles(simulated[3])
-        println(io, "\n>> π_r:")
-        for stat in (:q1, :median, :q3, :max_val)
-            @printf(io, "%-10s Empirical: %8.3f | Simulated: %8.3f\n", stat, getfield(q_emp, stat), getfield(q_sim, stat))
-        end
-        println(io, "\n>> Sector input shares (total purchases, imports included):")
-        for s in 1:S
-            @printf(io, "%-10s Empirical: %8.3f | Simulated: %8.3f\n", SECTOR_NAMES[s], agg_industry_share[s], simulated[2][s])
+        println(io, ">> Blocks matched by the profile, largest |simulated - data|:")
+        for (name, gap) in calibration_gaps(simulated)
+            @printf(io, "%-14s %.2e\n", name, gap)
         end
         print(io, foreign_supplier_table(params, simulated[4]))
         println(io, "\n>> Block 5 — cell-level $(REGRESSION_PPML ? "Poisson regression of the number of suppliers" : "cloglog"):")

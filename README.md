@@ -63,8 +63,10 @@ in its first cell — just open and run it, no separate setup needed.
 
 Two notebooks report a granular / attraction-area run, and they split by what they
 answer. `model_report.ipynb` displays the FIT of the model to its targets — the moment
-and parameter tables (block 5 = `[beta_d ; beta_kappa]`), the extensive margin and the
-zero-supplier share with their 95% fake-world bands, the count curve, the parameters
+and parameter tables (block 5 = `[beta_d ; beta_kappa]`), the search over `(alpha, kappa)`
+(`search_history.npz`) with the over-identification test, the extensive margin and the
+zero-supplier share with their 95% fake-world bands, two untargeted moments (the count curve
+and the share of purchases by distance category), the parameters
 `(alpha, kappa, N_s)` with their fake-world intervals, and the fake-world weighting of
 block 5. It reads `step2/world_residuals.npz`, `step2/Omega_world.npy` and
 `<step>/inference_world/` (no data covariance), and the moment sensitivity of

@@ -857,21 +857,4 @@ _T_ref_reduced = [count(T_mask_local[1:((s - 1) * n_Tcol_local + T_REF_REGION_lo
 @everywhere const PARAM_LABELS   = $_param_labels
 @everywhere const T_ID_REDUCED   = $([i for i in 1:count(T_mask_local) if i ∉ _T_ref_reduced])
 
-# Per sector: positions of its retained γ moments inside the γ block, the sector total
-# c_s and the empirical reference share — to rebuild the dropped reference γ.
-_gamma_ref_map = NamedTuple{(:sector, :local_positions, :c_s, :emp_ref), Tuple{Int, Vector{Int}, Float64, Float64}}[]
-let position_in_block = Dict{Int,Int}(), n_kept = 0
-    for slot in 1:n_gamma
-        moment_mask_local[off_gamma + slot] && (n_kept += 1; position_in_block[slot] = n_kept)
-    end
-    for s in 1:S_
-        reference_area = T_REF_REGION_local[s]; reference_area == 0 && continue
-        positions = [position_in_block[(s - 1) * n_Tcol_local + c] for c in 1:n_Tcol_local
-                     if haskey(position_in_block, (s - 1) * n_Tcol_local + c)]
-        isempty(positions) || push!(_gamma_ref_map, (sector = s, local_positions = positions,
-                                    c_s = 1.0, emp_ref = emp_gamma_T_local[reference_area, s]))
-    end
-end
-@everywhere const GAMMA_REF_MAP = $_gamma_ref_map
-
 println(" constants distributed.")

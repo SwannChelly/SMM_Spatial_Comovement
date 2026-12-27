@@ -1072,6 +1072,13 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
                                  f"{labels_path.name} lists {len(world_inference['labels'])}.")
             world_inference["params"] = param_draws
             world_inference["folder"] = artefact_path.parent
+    # The search of the step (optimizer.jl): the pre-test points and the end of every local
+    # search, coordinates [alpha ; kappa], with the criterion of the step.
+    search_history = None
+    search_path = folder / step_dir / "search_history.npz"
+    if "inference" in parts and search_path.exists():
+        with np.load(search_path) as archive:
+            search_history = {k: archive[k] for k in archive.files}
 
     # ----------------------------------------- moment and parameter labels ----
     # Both axes of the Jacobian, rebuilt exactly as load_parameters.jl SECTION 13 does.
@@ -1295,7 +1302,7 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
         "jacobian_param_indices": jacobian_entries["jacobian_param_indices"],
         # inference: fake worlds (None when the step has not run)
         "world_residuals": world_residuals, "Omega_world": Omega_world,
-        "W_world": W_world, "world_inference": world_inference,
+        "W_world": W_world, "world_inference": world_inference, "search_history": search_history,
         # the pre-world inference objects, no longer written by the Julia code; kept as
         # None so a function that tests for them degrades instead of raising
         "Sigma_data": None, "Sigma_sim": None, "Omega": None, "W_step3": None,

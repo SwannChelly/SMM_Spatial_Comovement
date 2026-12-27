@@ -7,8 +7,8 @@ exact file layout `main.jl --granular=true --ca_level=aa` produces, then execute
 NOTEBOOK'S OWN code cells against it and checks the objects the reporting depends on —
 the attraction-area mapping and names, the AA-level gamma aggregation and its s-major
 flattening, MOMENT_MASK, the block split of `best_simulated_moments.npy`, the mu_1 /
-mu_2 folder routing, the beta -> gamma -> G standard-error split, the reference-area
-reconstruction in the gamma panel, and the LaTeX table's contents.
+mu_2 folder routing, the beta -> gamma -> G standard-error split, the search table
+and the over-identification test, and the LaTeX table's contents.
 
     python3 test/test_analysis_granular.py
 
@@ -256,8 +256,13 @@ def _build_industry(ROOT, industry, sectors):
             f.write("labor\nindustry\npi_r\ngamma_ls\nreg_coef\nG0\n")
     n_par = 1 + S + R_D + 1 + 1 + int(T_ACTIVE.sum())       # ... alpha | kappa | T (+ Phi^F)
     PAR = {st: RNG.random((n_par, N_STAGES)) + 0.1 for st in ("step1", "step3")}
+    search_rng = np.random.default_rng(17)                  # own stream: RNG's draws are unchanged
     for st in PAR:
         np.save(f"{RUN}/{st}/best_parameters_list.npy", PAR[st])
+        np.savez(f"{RUN}/{st}/search_history.npz", pretest_x=search_rng.random((50, 2)),
+                 pretest_loss=np.append(np.inf, 1 + search_rng.random(49)),
+                 local_x=search_rng.random((10, 2)), local_loss=0.5 + search_rng.random(10),
+                 evaluations=np.array([400.0]))
 
     np.save(f"{RUN}/n_reg_coef.npy", np.array(COEF_SPEC))
     np.save(f"{RUN}/n_tau.npy", np.array(1))
@@ -751,33 +756,31 @@ def run_checks(ns, ROOT, exp):
           close(T_est["T_cell"], T_est["T"][:, d2["aa_of_ze"]]
                 * np.array(exp["N_LS"], float) ** T_est["kappa"] * d2["CELL_MASK"]))
 
-    print("\n=== 6. gamma scatter: reference reconstruction ===")
-    x_free, y_free, x_ref, y_ref = ns["gamma_aa_points"](d2)
-    emp_aa, sim_aa = np.array(exp["emp_gamma_aa"]), np.array(exp["sim_gamma_aa"])
-    check("free points = active & non-reference areas", x_free.size == exp["n_gamma_area_kept"])
-    check("free points carry the right values",
-          close(sorted(x_free), sorted(emp_aa[free])) and close(sorted(y_free), sorted(sim_aa[free])))
-    ref_x_expected = [emp_aa[s, exp["T_REF_AA"][s]] for s in range(S) if free[s].any()]
-    ref_y_expected = [sim_aa[s, exp["T_REF_AA"][s]] for s in range(S) if free[s].any()]
-    check("reference x = observed reference share", close(sorted(x_ref), sorted(ref_x_expected)))
-    check("reference y = 1 - f_s - sum of the free simulated gammas == sim at the reference",
-          close(sorted(y_ref), sorted(ref_y_expected), 1e-12))
+    print("\n=== 6. the search over (alpha, kappa) and the over-identification test ===")
+    history = d2["search_history"]
+    search = ns["search_table"](d2)
+    check("local searches sorted by loss, gap to the best",
+          close(search["loss"], np.sort(history["local_loss"]))
+          and close(search["gap (%)"], 100 * (np.sort(history["local_loss"]) / history["local_loss"].min() - 1)))
+    check("failed pre-test points are counted", search.attrs["n_failed"] == 1)
+    test = ns["overidentification_test"](d2)
+    world_loss = d2["world_inference"]["loss"]
+    check("p-value: (1 + worlds with a larger loss) / (1 + worlds)",
+          close(test["p_value"], (1 + (world_loss >= history["local_loss"].min()).sum()) / (1 + world_loss.size)))
+    check("restrictions = distance coefficients - alphas", test["restrictions"] == exp["n_coef"] - 1)
+    check("no test when block 5 is just identified",
+          ns["overidentification_test"]({**d2, "n_tau": d2["n_coef"]}) is None)
+    draws = np.random.default_rng(0).multivariate_normal([1.0, 2.0], [[1.0, 0.6], [0.6, 2.0]], 100_000)
+    contour = ns["_covariance_ellipse"](draws)
+    center, precision = draws.mean(0), np.linalg.inv(np.cov(draws, rowvar=False))
+    distance_to = lambda x: np.einsum("bi,ij,bj->b", x - center, precision, x - center)
+    check("the 95% region holds 95% of normal draws",
+          abs((distance_to(draws) <= distance_to(contour).mean()).mean() - 0.95) < 0.005)
 
-    print("\n=== 7. WLS through the origin matches the Julia dashboard formula ===")
-    b, t = ns["wls_through_origin"](x_free, y_free, x_free)
-    w = x_free
-    b_ref = np.sum(w * x_free * y_free) / np.sum(w * x_free ** 2)
-    resid = y_free - b_ref * x_free
-    s2 = np.sum(w * resid ** 2) / max(len(x_free) - 1, 1)
-    t_ref = b_ref / np.sqrt(s2 / np.sum(w * x_free ** 2))
-    check("coefficient", close(b, b_ref))
-    check("t-stat", close(t, t_ref))
-    check("perfect fit gives b = 1", close(ns["wls_through_origin"](x_free, x_free, x_free)[0], 1.0, 1e-12))
-
-    print("\n=== 8. figures render ===")
+    print("\n=== 7. figures render ===")
     outdir = os.path.join(ROOT, "out")
     os.makedirs(outdir, exist_ok=True)
-    for fn, kw in (("plot_gamma_aa", {}), ("plot_pi_r", {}), ("plot_reg_coef", {}),
+    for fn, kw in (("plot_search", {}), ("plot_overidentification", {}), ("plot_reg_coef", {}),
                    ("plot_G0", {}), ("plot_count_curve", {"K_values": (0, 1, 2, 3)}),
                    ("plot_parameter_ci", {}), ("plot_world_covariance", {})):
         try:

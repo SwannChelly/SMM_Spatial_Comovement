@@ -342,6 +342,17 @@ for kw in ({}, {"equalise_T": True}):
         f = geom6d["by_sector"][s]["f"]
         worst6d = max(worst6d, float((np.abs(imp.mean(axis=0) - f) / np.sqrt(f * (1 - f) / imp.shape[0])).max()))
 assert worst6d < 5.0, worst6d
+# the untargeted distribution of purchases by distance: the closed form is the mean of the
+# simulated economies (imports by country included), and the data shares add up to one
+import report_lib                                                     # noqa: E402
+purchases6d = report_lib.purchases_by_distance(data6d, n_rep=2000)
+draws6d = purchases6d.attrs["draws"]
+present = draws6d.std(axis=0) > 0
+z6d = ((draws6d.mean(axis=0) - purchases6d["simulated"].to_numpy())[present]
+       / (draws6d.std(axis=0)[present] / np.sqrt(len(draws6d))))
+assert present.sum() >= 2 and np.abs(z6d).max() < 4.0, z6d
+assert np.allclose(purchases6d[["data", "simulated"]].sum(), 1.0)
+print(f"6e ok  purchases by distance: closed form = mean of 2000 economies (max |z| {np.abs(z6d).max():.2f})")
 shutil.rmtree(TMP6d, ignore_errors=True)
 print(f"6d ok  foreign geography: countries laid out as Julia's T columns (TF/gamma_F), the "
       f"suppliers' scales add up to Phi^F_rs, f_rs of the spatial sector spans "
