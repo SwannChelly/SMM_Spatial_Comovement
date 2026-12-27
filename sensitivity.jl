@@ -183,7 +183,7 @@ function sensitivity_jacobian(theta::AbstractVector; K::Int = 10, h::Float64 = 0
     base_moments = pmap(k -> sens_moments(theta_vec, sens_drawset(k; seed = seed)), 0:K)
     N_base = [draw_result[2] for draw_result in base_moments]
     tasks = [(j, k) for k in 0:K for j in 1:n_params]
-    column_derivatives = pmap(t -> _sens_column_task(theta_vec, columns[t[1]], t[2], N_base[t[2] + 1], h, seed), tasks)
+    column_derivatives = pmap_progress(t -> _sens_column_task(theta_vec, columns[t[1]], t[2], N_base[t[2] + 1], h, seed), tasks; label = "Jacobian")
 
     J_all = fill(NaN, K + 1, n_moments, n_params)
     for ((j, k), derivative) in zip(tasks, column_derivatives)
@@ -290,7 +290,7 @@ function sensitivity_profiles(theta::AbstractVector; K::Int = 10, G::Int = 15,
     grids = [profile_grid(theta_vec, column, N_base[1]; G = G, span = span, kappa_span = kappa_span) for column in columns]
     println("Sensitivity profiles: $(length(columns)) parameters × ≤ $(maximum(length.(grids))) points × $(K + 1) draw sets")
     tasks = [(j, k) for j in eachindex(columns) for k in 0:K]
-    profile_results = pmap(t -> _profile_task(theta_vec, columns[t[1]], grids[t[1]], t[2], N_base[t[2] + 1], seed), tasks)
+    profile_results = pmap_progress(t -> _profile_task(theta_vec, columns[t[1]], grids[t[1]], t[2], N_base[t[2] + 1], seed), tasks; label = "profiles")
 
     data_moments = vec(empirical_moments)
     profile_file(l) = "profile_" * replace(l, r"[^A-Za-z0-9_]+" => "_") * ".npz"

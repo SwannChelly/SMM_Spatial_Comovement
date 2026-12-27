@@ -201,7 +201,8 @@ network only; α* stays fixed in them.
    i.i.d. draws, its own β, γ, G, π, labour and sector shares; T and the aggregates
    re-profiled on them, N calibrated, β
    simulated with the world's seed; `W = Cov(β_world − β_sim)^{-1}` on block 5 (`step2/`).
-   Then the Step-4 inference at θ̂₁ with Step 1's weighting W = I (`step2/inference_world/`).
+   With `--inference_theta1=true` only, then the Step-4 inference at θ̂₁ with Step 1's weighting
+   W = I (`step2/inference_world/`); no later step uses it.
 3. **Step 3** — `[α ; κ]` re-estimated under W on block 5 by the same search (T and the aggregates re-profiled) → θ̂₂ (`step3/`).
 4. **Step 4** — `WORLD_B_INF` (500) fake worlds at θ̂₂, the whole chain (profile of T and the aggregates, N, local
    search over α, κ) re-run in each (`step3/inference_world/`): sd, 2.5/97.5% quantiles and

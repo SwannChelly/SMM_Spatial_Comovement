@@ -768,6 +768,13 @@ def run_checks(ns, ROOT, exp):
     check("p-value: (1 + worlds with a larger loss) / (1 + worlds)",
           close(test["p_value"], (1 + (world_loss >= history["local_loss"].min()).sum()) / (1 + world_loss.size)))
     check("restrictions = distance coefficients - alphas", test["restrictions"] == exp["n_coef"] - 1)
+    draws_path = f"{d1['folder']}/step2/inference_world/world_inference_draws.npz"
+    saved = open(draws_path, "rb").read()
+    planted = dict(np.load(draws_path)); planted["estimate"] = planted["estimate"] * 1.01
+    np.savez(draws_path, **planted)
+    stale = ns["load_granular_data"]("test", mu=1, base=ROOT, regression="cloglog")["world_inference"]
+    open(draws_path, "wb").write(saved)
+    check("worlds drawn at another estimate are ignored", stale is None and d1["world_inference"] is not None)
     check("no test when block 5 is just identified",
           ns["overidentification_test"]({**d2, "n_tau": d2["n_coef"]}) is None)
     draws = np.random.default_rng(0).multivariate_normal([1.0, 2.0], [[1.0, 0.6], [0.6, 2.0]], 100_000)

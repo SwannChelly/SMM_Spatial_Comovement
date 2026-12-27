@@ -1411,6 +1411,8 @@ def overidentification_test(data):
     (alpha, kappa) are re-estimated with the same weighting. The p-value is the share of
     worlds with a larger loss, (1 + #)/(1 + B). Unlike the J of `world_weight_summary`,
     the parameters are re-estimated, so the lost degrees of freedom are accounted for.
+    One asymmetry: a world runs one local search from the estimate, the data a global one, so
+    a world's loss can be slightly too high, hence the p-value slightly too large.
     None without the inputs, or when block 5 is just identified (as many alphas as
     distance coefficients).
     """

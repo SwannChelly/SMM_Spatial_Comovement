@@ -225,6 +225,30 @@ end
 
 ##################### Step 2: the weight matrix ###################
 
+"""
+    pmap_progress(f, tasks; label) -> Vector
+
+`pmap(f, tasks)` (one task per free worker, results in the order of `tasks`) that prints a
+line every 5% of the tasks: how many are done, the time elapsed and an estimate of the time
+left. One line at a time rather than a bar, because the output goes to a log file.
+"""
+function pmap_progress(f, tasks; label::AbstractString)
+    n_tasks, n_done, start_time = length(tasks), 0, time()
+    print_every = max(1, cld(n_tasks, 20))
+    pool = default_worker_pool()
+    return asyncmap(tasks; ntasks = nworkers()) do task
+        result = remotecall_fetch(f, pool, task)
+        n_done += 1
+        if n_done % print_every == 0 || n_done == n_tasks
+            elapsed = time() - start_time
+            @printf("  [%s] %d/%d (%d%%), %.1f min elapsed, about %.1f min left\n", label, n_done, n_tasks,
+                    round(Int, 100 * n_done / n_tasks), elapsed / 60, elapsed / 60 * (n_tasks - n_done) / n_done)
+            flush(stdout)
+        end
+        return result
+    end
+end
+
 # One world of Step 2: its own β, the β the model simulates at the estimate once T, the
 # aggregates and N are re-calibrated on the world, and their gap e_b.
 function _world_residual(theta_hat, N_hat, ref, seed_w::Int, seed_s::Int)
@@ -257,7 +281,7 @@ function world_weight_matrix(theta_hat::Vector{Float64}; B::Int = 1000, dest::Ab
     N_hat = granular_report(theta_hat).N_hat
     ref   = world_reference(theta_hat)
     println("Fake worlds for the weight matrix: B = $B at θ̂ (N̂_s = $N_hat)")
-    results  = pmap(b -> _world_residual(theta_hat, N_hat, ref, seed_world + b, seed_sim + b), 1:B)
+    results  = pmap_progress(b -> _world_residual(theta_hat, N_hat, ref, seed_world + b, seed_sim + b), 1:B; label = "worlds, W")
     usable = [r for r in results if r.ok]
     failures = _count_failures(results)
     n_regression = length(BLOCK_RANGES[5])
@@ -478,7 +502,8 @@ function world_inference(theta_hat::Vector{Float64}, W::AbstractMatrix; B::Int =
     ref   = world_reference(theta_hat)
     W     = Matrix{Float64}(W)
     println("Fake worlds for inference: B = $B at θ̂ (Nelder–Mead over (α, κ), ≤ $max_iter iterations)")
-    results  = pmap(b -> _world_estimate(theta_hat, N_hat, ref, W, seed_world + b, seed_sim + b, max_iter), 1:B)
+    results  = pmap_progress(b -> _world_estimate(theta_hat, N_hat, ref, W, seed_world + b, seed_sim + b, max_iter), 1:B;
+                             label = "worlds, inference")
     usable = [r for r in results if r.ok]
     failures = _count_failures(results)
     n_ok = length(usable)

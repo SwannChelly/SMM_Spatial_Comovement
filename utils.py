@@ -1072,6 +1072,16 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
                                  f"{labels_path.name} lists {len(world_inference['labels'])}.")
             world_inference["params"] = param_draws
             world_inference["folder"] = artefact_path.parent
+            # Step 2b is optional (run.sh --inference_theta1): its folder may date from an
+            # earlier run, at another estimate. Such draws are ignored.
+            searched = [i for i, label in enumerate(world_inference["labels"])
+                        if label.startswith("alpha") or label == "kappa"]
+            first_alpha = 1 + S + len(emp_pi_r)
+            if best_params is not None and not np.allclose(
+                    np.ravel(world_inference["estimate"])[searched],
+                    np.ravel(best_params)[first_alpha:first_alpha + len(searched)], rtol=1e-6):
+                print(f"[loader] {artefact_path} was drawn at another estimate than {step_dir}: ignored.")
+                world_inference = None
     # The search of the step (optimizer.jl): the pre-test points and the end of every local
     # search, coordinates [alpha ; kappa], with the criterion of the step.
     search_history = None

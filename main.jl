@@ -5,7 +5,8 @@
 #
 #   Step 1  identity-weighted search on [α ; κ], loss on block 5   → θ̂_1   (step1/)
 #   Step 2  W = Cov(β_world − β_sim)⁻¹ over fake worlds at θ̂_1     (step2/), and
-#           inference at θ̂_1 from fake worlds, W = I as in Step 1  (step2/inference_world/)
+#           with INFERENCE_THETA1=1 only, inference at θ̂_1 from fake worlds, W = I as in
+#           Step 1 (step2/inference_world/); no later step reads it
 #   Step 3  W-weighted search on [α ; κ], loss on block 5      → θ̂_2   (step3/)
 #   Step 4  inference from fake worlds at θ̂_2, whole chain re-estimated
 #           in each                                         (step3/inference_world/)
@@ -16,7 +17,7 @@
 # Usage: julia main.jl <industry> <n_coef> <n_tau> <n_rho_inf> <relax_n_lo> <regression>
 # (run.sh builds the call). No data covariance is used: W and the inference both come
 # from worlds drawn from the model (inference.jl). World counts: ENV WORLD_B_W (1000),
-# WORLD_B_INF (500).
+# WORLD_B_INF (500). ENV INFERENCE_THETA1 (0): run the inference at θ̂_1 too.
 
 using Distributed
 using Dates
@@ -65,6 +66,7 @@ run_step3 = true
 run_step4 = true
 B_w     = parse(Int, get(ENV, "WORLD_B_W", "1000"))    # fake worlds for W (Step 2)
 B_inf   = parse(Int, get(ENV, "WORLD_B_INF", "500"))   # fake worlds for inference (Step 4)
+run_inference_theta1 = get(ENV, "INFERENCE_THETA1", "0") == "1"   # Step 2b, optional: Step 4 is the inference reported
 # Moment sensitivity (sensitivity.jl): one-parameter profiles + CRN Jacobian at θ̂_1
 # (step2/sensitivity) and θ̂_2 (step3/sensitivity). SENS=0 skips it.
 run_sens = get(ENV, "SENS", "1") != "0"
@@ -105,14 +107,16 @@ theta_hat_1 = read_params(joinpath(step1_dir, "theta_hat_1.npy"))
 if run_step2
     println("\n" * "="^70 * "\nSTEP 2: weight matrix from $B_w fake worlds at θ̂_1\n" * "="^70)
     world_weight_matrix(theta_hat_1; B = B_w, dest = joinpath(output_folder, "step2"))
-    # Inference on the Step-1 estimator: the same whole-chain re-estimation as Step 4, at
-    # θ̂_1 and with Step 1's weighting (identity on block 5; γ, blocks 1–3 and G are matched
-    # exactly in each world by the profile and the N bisection). Seeds disjoint from Step 4.
-    println("\n" * "="^70 * "\nSTEP 2b: inference from $B_inf fake worlds at θ̂_1 (W = I)\n" * "="^70)
-    world_inference(Vector{Float64}(theta_hat_1), Matrix(1.0I, length(BLOCK_RANGES[5]), length(BLOCK_RANGES[5]));
-                    B = B_inf, dest = joinpath(output_folder, "step2", "inference_world"),
-                    tcol_names = _tcol_names, sector_names = string.(SECTOR_NAMES),
-                    seed_world = 31_000_000, seed_sim = 32_000_000, label = "θ̂_1, W = I")
+    if run_inference_theta1
+        # Inference on the Step-1 estimator: the same whole-chain re-estimation as Step 4, at
+        # θ̂_1 and with Step 1's weighting (identity on block 5; γ, blocks 1–3 and G are matched
+        # exactly in each world by the profile and the N bisection). Seeds disjoint from Step 4.
+        println("\n" * "="^70 * "\nSTEP 2b: inference from $B_inf fake worlds at θ̂_1 (W = I)\n" * "="^70)
+        world_inference(Vector{Float64}(theta_hat_1), Matrix(1.0I, length(BLOCK_RANGES[5]), length(BLOCK_RANGES[5]));
+                        B = B_inf, dest = joinpath(output_folder, "step2", "inference_world"),
+                        tcol_names = _tcol_names, sector_names = string.(SECTOR_NAMES),
+                        seed_world = 31_000_000, seed_sim = 32_000_000, label = "θ̂_1, W = I")
+    end
     report_granular(theta_hat_1, joinpath(output_folder, "step2"); industry = industry, label = "theta_1")
     if run_sens
         println("\n" * "="^70 * "\nSTEP 2c: moment sensitivity at θ̂_1\n" * "="^70)
