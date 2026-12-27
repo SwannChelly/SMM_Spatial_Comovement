@@ -569,6 +569,16 @@ if BLOCK4_PPML
     _log_distance_coef, _prior_ok = cell_ppml_beta(reg_cell_n_suppliers_local; X = _reg_cell_log_distance_X)
     (_target_ok && _prior_ok) || error("the Poisson regression of K_ls (cells_ls.csv) does not converge: " *
                                        "check that every distance category has a supplier.")
+    # When the data notebook has exported its own Poisson estimate, both must agree: same
+    # cells, regressors, fixed effect and group-drop rule. The target stays the one computed here.
+    _ppml_files = [joinpath(input_folder, "beta_$(name)_ppml_$(n_coef).npy") for name in ("d", "kappa")]
+    if all(isfile, _ppml_files)
+        _notebook_coef = reduce(vcat, [vec(Float64.(NPZ.npzread(file))) for file in _ppml_files])
+        _gap = length(_notebook_coef) == n_reg ? maximum(abs.(_notebook_coef .- reg_coef_local)) : Inf
+        println(" Poisson target against the data notebook's export: max gap $(round(_gap, sigdigits=3))")
+        _gap < 1e-3 || @warn "beta_d_ppml/beta_kappa_ppml differ from the target computed from cells_ls.csv: " *
+            "check that the exports come from the same run of the notebook."
+    end
 else
     _read_coef(name) = vec(Float64.(NPZ.npzread(joinpath(input_folder, "$name.npy"))))
     reg_coef_local = vcat(_read_coef("beta_d_$(n_coef)"), _read_coef("beta_kappa_$(n_coef)"))

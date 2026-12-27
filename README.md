@@ -28,7 +28,7 @@ SMM_Spatial_Comovement/
 ├── load_parameters.jl   # data → constants, moment vector, masks, T starting value
 ├── model_CP.jl          # simulated model, cell-level Poisson (block 4), N_s bisection, moments
 ├── profiling.jl         # closed-form prices, GE-Sinkhorn inversion T*(α, κ, χ, A)
-├── optimizer.jl         # PSO over (α, κ), in stages of narrowing boxes
+├── optimizer.jl         # global search over (α, κ): Sobol pre-test, then local searches (TikTak)
 ├── reporting.jl         # stage reports, run summaries, granular diagnostics, post-hoc economy
 ├── inference.jl         # fake worlds: W from Cov(β_world − β_sim), parametric-bootstrap inference
 │
@@ -106,7 +106,7 @@ all against synthetic fixtures — no run tree, no Julia, no real data.
 with `stats.csv` (`epsilon`, `labor_share`), `distances.npy`, `filter_N_upstream.{npy,csv}`,
 `w_rs.npy`, `regional_wages.npy`, `N_downstream_per_region.npy`, `input_share.npy`,
 `domestic_share.npy`, `emp_gamma_ls.npy`, `X_dr.csv`, `attraction_area_linkages.npy`,
-`G_K.csv`, `cells_ls.csv`, `beta_d_<n>.npy`, `beta_kappa_<n>.npy` (and `beta_d_1.npy`,
+`G_K.csv`, `cells_ls.csv`, `beta_d_<n>.npy`, `beta_kappa_<n>.npy`, optionally `beta_d_ppml_<n>.npy`, `beta_kappa_ppml_<n>.npy` (only compared with the Poisson target computed from `cells_ls.csv`) (and `beta_d_1.npy`,
 the α prior) and the foreign block of `build_moments.ipynb`: `foreign_parameters.csv`
 (`theta_alpha_foreign`, θα*), `foreign_countries.csv` (column `PYOD`, the country order),
 `gamma_ps.npy` (S × P, the country shares γ*_ps of each sector's imports),
@@ -123,7 +123,7 @@ worlds simulated by the model.
 From the directory containing the repository and the `baseline_<industry>/` folders:
 
 ```bash
-./SMM_Spatial_Comovement/run.sh aero                                   # n_coef=4, n_tau=4 (one α per segment)
+./SMM_Spatial_Comovement/run.sh aero                                   # n_coef=4, n_tau=1 (three distance coefficients, one α)
 ./SMM_Spatial_Comovement/run.sh aero --n_coef=1 --n_rho_inf=20000
 ./SMM_Spatial_Comovement/run.sh aero --relax_n_lo=false                # impose the lower bound on N_s
 ./SMM_Spatial_Comovement/run.sh both
@@ -133,7 +133,7 @@ From the directory containing the repository and the `baseline_<industry>/` fold
 |--------|--------|---------|---------|
 | `<industry>` | `aero`, `auto`, `car`, `both` | — | economy (`both` runs auto, then aero once auto has finished, in one background chain; one `logs.log` per industry) |
 | `--n_coef` | `1`, `4` | `4` | block-4 specification and file suffix: `1` = ln d; `4` = three distance categories, ]0,50], ]50,100], >100 km, against the downstream ZE of the area |
-| `--n_tau` | `1` or `n_coef` | `n_coef` | trade costs (`1` = τ = d^α; `n_coef` = one distance elasticity per segment between the category knots, 3 α's, increasing, nesting d^α) |
+| `--n_tau` | `1` or `n_coef` | `1` | trade costs (`1` = τ = d^α; `n_coef` = one distance elasticity per segment between the category knots, 3 α's, increasing, nesting d^α) |
 | `--n_rho_inf` | integer | `10000` | unused (inference now from fake worlds, at the estimation's `N_rho`); kept so old calls parse |
 | `--block4` | `ppml`, `cloglog` | `ppml` | regression targeted by (α, κ) on cells (sector × zone), sector × area fixed effects: `ppml` = Poisson of the number of suppliers `K_ls` (target computed from `cells_ls.csv`); `cloglog` = presence of a supplier (target read from `beta_d_<n>.npy`, `beta_kappa_<n>.npy`), the robustness |
 | `--relax_n_lo` | `true`, `false` | `true` | `true`: no lower bound on N_s (N_LO = 1); `false`: N_s ≥ N^obs_s/(R_d q_s) |
@@ -190,17 +190,17 @@ geography and the domestic supplier pool (the Python reporting computes them, wi
 domestic amplification D_r, in `diffusion_lib`). The counterfactuals hold every buyer's import share at its estimate, so they move the domestic
 network only; α* stays fixed in them.
 
-1. **Step 1** — identity-weighted PSO over `[α ; κ]` on block 4 (γ and Ḡ_s(0) are matched inside, by the profile and N_s). At each (α, κ), T and
+1. **Step 1** — identity-weighted search over `[α ; κ]` on block 4 (γ and Ḡ_s(0) are matched inside, by the profile and N_s). At each (α, κ), T and
    the aggregates (χ^L, χ^s, A) are profiled jointly (`profile_ge`): they reproduce the
    area-level sourcing shares and blocks 1–3 (labour share, sector shares, sales shares)
-   exactly. N_s by integer bisection on the zero-supplier share. A first stage on the whole
-   box, then stages in narrowing boxes → θ̂₁ (`step1/`).
+   exactly. N_s by integer bisection on the zero-supplier share. The search scores 200 Sobol points of
+   the box, then runs a Nelder–Mead from the 10 best (`optimizer.jl`) → θ̂₁ (`step1/`).
 2. **Step 2** — `WORLD_B_W` (1000) fake worlds at θ̂₁: one network of N̂_s varieties with
    i.i.d. draws, its own β, γ, G, π, labour and sector shares; T and the aggregates
    re-profiled on them, N calibrated, β
    simulated with the world's seed; `W = Cov(β_world − β_sim)^{-1}` on block 4 (`step2/`).
    Then the Step-4 inference at θ̂₁ with Step 1's weighting W = I (`step2/inference_world/`).
-3. **Step 3** — `[α ; κ]` re-estimated under W on block 4, starting at θ̂₁ (T and the aggregates re-profiled) → θ̂₂ (`step3/`).
+3. **Step 3** — `[α ; κ]` re-estimated under W on block 4 by the same search (T and the aggregates re-profiled) → θ̂₂ (`step3/`).
 4. **Step 4** — `WORLD_B_INF` (500) fake worlds at θ̂₂, the whole chain (profile of T and the aggregates, N, local
    search over α, κ) re-run in each (`step3/inference_world/`): sd, 2.5/97.5% quantiles and
    bias for every parameter, the dispersion of log T, and closed-form counterfactuals (mean sourcing distance, local share at 100/200 km

@@ -314,18 +314,6 @@ end
 
 ##################### Step 4: the whole chain in each world ###################
 
-# Nelder–Mead start: one vertex per coordinate, displaced by `steps`.
-struct WorldSimplexer <: Optim.Simplexer
-    steps::Vector{Float64}
-end
-function Optim.simplexer(world_simplexer::WorldSimplexer, x0::AbstractArray)
-    vertices = [copy(x0) for _ in 1:(length(x0) + 1)]
-    for i in eachindex(x0)
-        vertices[i + 1][i] += world_simplexer.steps[i]
-    end
-    return vertices
-end
-
 """
     estimate_world(world, ref, W, sim; max_iter)
         -> (ok, alpha, kappa, T, A, chi_L, chi_s, N, loss, iterations, theta_vec)
@@ -362,7 +350,7 @@ function estimate_world(world, ref, W::AbstractMatrix, sim; max_iter::Int = 150)
 
     start_point    = vcat(ref.alpha, ref.kappa)
     steps = vcat(0.1 .* max.(abs.(ref.alpha), 0.05), 0.1)
-    optimum = Optim.optimize(criterion, start_point, NelderMead(initial_simplex = WorldSimplexer(steps)),
+    optimum = Optim.optimize(criterion, start_point, NelderMead(initial_simplex = StepSimplexer(steps)),
                          Optim.Options(iterations = max_iter))
     alpha, kappa = alpha_kappa_of(Optim.minimizer(optimum))
     min_loss = Optim.minimum(optimum)

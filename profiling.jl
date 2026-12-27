@@ -514,7 +514,7 @@ const PROFILE_WARM_CACHE = Ref{Union{Nothing, Tuple{Matrix{Float64}, Vector{Floa
 """
 function profile_ge_warm(alpha; kwargs...)
     # Warm start. Successive objective evaluations on one worker (`profile_theta`, e.g. the
-    # PSO particles a worker scores) sit at nearby (α, κ), and the Sinkhorn fixed point converges linearly
+    # points a local search visits) sit at nearby (α, κ), and the Sinkhorn fixed point converges linearly
     # (≈ 0.98 per pass near α ≈ 1, hundreds of passes from T_rs_init). Starting from the last
     # converged (T*, x*) cuts that count; it is a SPEED device only, since a converged result
     # is the unique fixed point (up to the stopping tolerance, ≈ 1e-9 in logs, which is why

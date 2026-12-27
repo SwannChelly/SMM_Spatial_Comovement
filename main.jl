@@ -3,10 +3,10 @@
 # level, cell-level Poisson regression of the number of suppliers. The search runs over (α, κ); T and the
 # aggregates (χ^L, χ^s, A) are profiled out of it (profiling.jl).
 #
-#   Step 1  identity-weighted PSO on [α ; κ], loss on block 4   → θ̂_1   (step1/)
+#   Step 1  identity-weighted search on [α ; κ], loss on block 4   → θ̂_1   (step1/)
 #   Step 2  W = Cov(β_world − β_sim)⁻¹ over fake worlds at θ̂_1     (step2/), and
 #           inference at θ̂_1 from fake worlds, W = I as in Step 1  (step2/inference_world/)
-#   Step 3  W-weighted PSO on [α ; κ], loss on block 4      → θ̂_2   (step3/)
+#   Step 3  W-weighted search on [α ; κ], loss on block 4      → θ̂_2   (step3/)
 #   Step 4  inference from fake worlds at θ̂_2, whole chain re-estimated
 #           in each                                         (step3/inference_world/)
 #   Steps 2 and 4 end with the moment sensitivity at θ̂_1 / θ̂_2 (sensitivity.jl):
@@ -46,11 +46,12 @@ Random.seed!(seed)
 
 industry        = length(ARGS) >= 1 ? ARGS[1] : "auto"
 n_coef          = length(ARGS) >= 2 ? parse(Int, ARGS[2]) : 4
-n_tau           = length(ARGS) >= 3 && !isempty(strip(ARGS[3])) ? parse(Int, ARGS[3]) : n_coef
+n_tau           = length(ARGS) >= 3 && !isempty(strip(ARGS[3])) ? parse(Int, ARGS[3]) : 1
 n_rho_inference = length(ARGS) >= 4 ? parse(Int, ARGS[4]) : 10_000   # unused since the fake-world inference
 relax_n_lo      = length(ARGS) >= 5 ? lowercase(strip(ARGS[5])) in ("true", "1", "yes") : true
 # n_coef names the block-4 specification and its input files: 1 = ln d, 4 = the distance
-# categories against the downstream ZE (3 coefficients). n_tau = n_coef: one α per segment.
+# categories against the downstream ZE (3 coefficients). n_tau = 1: one distance elasticity, τ = d^α (main specification);
+# n_tau = n_coef: one α per distance segment.
 block4          = length(ARGS) >= 6 && !isempty(strip(ARGS[6])) ? String(strip(ARGS[6])) : "ppml"
 block4 in ("ppml", "cloglog") || error("block4 must be ppml or cloglog, got $block4")
 n_coef in (1, 4) || error("n_coef must be 1 or 4, got $n_coef")
@@ -62,7 +63,6 @@ run_step1 = true
 run_step2 = true
 run_step3 = true
 run_step4 = true
-K_loops = 20         # PSO stages after stage 0, per optimisation step
 B_w     = parse(Int, get(ENV, "WORLD_B_W", "1000"))    # fake worlds for W (Step 2)
 B_inf   = parse(Int, get(ENV, "WORLD_B_INF", "500"))   # fake worlds for inference (Step 4)
 # Moment sensitivity (sensitivity.jl): one-parameter profiles + CRN Jacobian at θ̂_1
@@ -94,8 +94,7 @@ if run_step1
     alpha_init = N_TAU == 1 ? [P_alpha] : copy(ALPHA_BIN_INIT)
     warm_start = vcat(agg_labor_share, agg_industry_share, ones(R_downstream), alpha_init,
                       KAPPA_PRIOR, vec(permutedims(T_rs_init))[T_MASK])
-    theta_hat_1, _ = run_optimization(; start = warm_start, output_subfolder = "step1",
-                                      max_loop = K_loops)
+    theta_hat_1, _ = run_optimization(; start = warm_start, output_subfolder = "step1")
     NPZ.npzwrite(joinpath(step1_dir, "theta_hat_1.npy"), theta_hat_1)
     report_granular(theta_hat_1, step1_dir; industry = industry, label = "theta_1")
 end
@@ -125,9 +124,8 @@ W_world = NPZ.npzread(joinpath(output_folder, "step2", "W_world.npy"))
 
 if run_step3
     println("\n" * "="^70 * "\nSTEP 3: W-weighted optimisation of [α ; κ] (block 4)\n" * "="^70)
-    theta_hat_2, _ = run_optimization(; start = theta_hat_1, fresh_start = false,
-                                      weight_matrix = W_world,
-                                      output_subfolder = "step3", max_loop = K_loops)
+    theta_hat_2, _ = run_optimization(; start = theta_hat_1, weight_matrix = W_world,
+                                      output_subfolder = "step3")
     NPZ.npzwrite(joinpath(step3_dir, "theta_hat_2.npy"), theta_hat_2)
 end
 

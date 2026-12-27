@@ -33,6 +33,7 @@ using Distributed
 const REPO = normpath(joinpath(@__DIR__, ".."))
 @everywhere include(joinpath($REPO, "model_CP.jl"))
 @everywhere include(joinpath($REPO, "profiling.jl"))
+@everywhere include(joinpath($REPO, "optimizer.jl"))
 @everywhere include(joinpath($REPO, "inference.jl"))
 
 industry        = length(ARGS) >= 1 ? ARGS[1] : "syn"

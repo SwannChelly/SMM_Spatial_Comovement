@@ -1,333 +1,196 @@
-##### optimizer.jl — PSO over (α, κ), in stages of narrowing boxes #####
+##### optimizer.jl — global search over (α, κ): Sobol pre-test, then local searches #####
 #
 # The search runs over (α, κ) only. T and the aggregates (χ^L, χ^s, A) are never
-# searched: every objective evaluation profiles them at the particle (profiling.jl). A
-# particle whose profile does not converge is REJECTED (loss Inf), never scored at a T
-# the model does not imply.
+# searched: every objective evaluation profiles them at the point (profiling.jl). A
+# point whose profile does not converge is REJECTED (loss Inf), never scored at a T the
+# model does not imply.
+#
+# The algorithm is TikTak (Arnoud, Guvenen and Kleineberg, "Benchmarking Global
+# Optimizers", NBER WP 26340). With one α there are two coordinates and the criterion is
+# smooth up to small steps (integer N_s, sampled networks): a few hundred evaluations
+# locate the minimum. The output folder keeps its `_pso` suffix, the name the Python
+# reporting reads.
 
 using Distributed
 using Random
 using Statistics
 using NPZ
 using Printf
+using Optim
 
-##################### PSO ###################
+##################### Local search ###################
+
+# Nelder–Mead start: one vertex per coordinate, displaced by `steps`.
+struct StepSimplexer <: Optim.Simplexer
+    steps::Vector{Float64}
+end
+function Optim.simplexer(step_simplexer::StepSimplexer, x0::AbstractArray)
+    vertices = [copy(x0) for _ in 1:(length(x0) + 1)]
+    for i in eachindex(x0)
+        vertices[i + 1][i] += step_simplexer.steps[i]
+    end
+    return vertices
+end
 
 """
-    parallel_pso_smm(objective, lb, ub; n_particles, max_iter, warm_start_particle,
-                     t_conv_probe, verbose) -> (best_x, best_f, history)
+    local_search(objective, z_start; step, max_iter) -> (z, loss, evaluations)
 
-Minimise `objective` over the box `[lb, ub]` by particle swarm optimisation (PSO).
-The initial swarm is a scrambled Sobol net, the walls reflect, the inertia decreases
-linearly and stagnant particles are periodically restarted. The warm start is always
-one of the particles, so a stage never ends worse than its incumbent.
+Nelder–Mead from `z_start` in the unit cube, with a first simplex of side `step` that
+stays inside it; a point outside the cube has loss `Inf`.
+"""
+function local_search(objective::Function, z_start::Vector{Float64}; step::Float64, max_iter::Int)
+    evaluations = Ref(0)
+    function criterion(z)
+        all(coordinate -> 0 <= coordinate <= 1, z) || return Inf
+        evaluations[] += 1
+        return objective(z)
+    end
+    steps = [coordinate + step > 1 ? -step : step for coordinate in z_start]
+    optimum = Optim.optimize(criterion, z_start, NelderMead(initial_simplex = StepSimplexer(steps)),
+                             Optim.Options(iterations = max_iter))
+    return (z = Optim.minimizer(optimum), loss = Optim.minimum(optimum), evaluations = evaluations[])
+end
+
+##################### Global search ###################
+
+"""
+    tiktak(objective, lb, ub; start, n_pretest, n_local, batch_size, step, max_iter, seed)
+        -> (best_x, best_loss, pretest_x, pretest_loss, local_x, local_loss, evaluations)
+
+Minimise `objective` over the box `[lb, ub]`.
+
+1. Pre-test: `start` and `n_pretest` Sobol points of the box are scored.
+2. Local searches: a Nelder–Mead starts from each of the `n_local` best points, in batches
+   of `batch_size`. The i-th start is `(1 − w_i) · point_i + w_i · incumbent`, w_i =
+   √(i/n_local) clamped to [0.1, 0.995] and the incumbent the best point after the previous
+   batch: the early searches explore the box, the later ones refine the best minimum found.
+
+`batch_size` is fixed, not set to the number of workers, so that the result does not depend
+on the machine. The returned loss is never above the loss at `start`.
 
 # Arguments
-- `objective`: the loss of one particle; it is evaluated in parallel with `pmap`, and `Inf` marks a rejected particle.
-- `lb`, `ub`: the lower and upper bounds of the search box, one entry per searched coordinate.
-- `n_particles`: the swarm size, which should be a multiple of `nworkers()`.
-- `max_iter`: the number of PSO iterations after the initial swarm.
-- `warm_start_particle`: a point that joins the swarm as one particle (clamped to the box); `nothing` means none.
-- `w_start`, `w_end`: the inertia weight at the first and last iteration (linear in between).
-- `c1`: the pull of each particle towards its own best position (cognitive weight).
-- `c2`: the pull of each particle towards the swarm's best position (social weight).
-- `bounce_damping`: the share of its velocity a particle keeps when it bounces off a wall.
-- `t_conv_probe`: an optional function that reports whether the T inversion converges at a particle; it is printed with the progress.
-- `verbose`: whether to print the progress every 5 iterations.
+- `objective`: the loss at a point of the box, evaluated in parallel with `pmap`; `Inf` marks a rejected point.
+- `start`: a point that joins the pre-test (clamped to the box).
+- `step`: the side of the first simplex, as a share of the box.
+- `max_iter`: the maximum number of Nelder–Mead iterations of one local search.
+- `seed`: the seed of the Sobol scramble.
 
 # Returns
-- `best_x`: the best position found, in the searched coordinates only.
-- `best_f`: the loss at `best_x`.
-- `history`: a `Dict` with the best and the mean finite loss at each iteration (entry 1 is the initial swarm).
+- `pretest_x` (points × d), `pretest_loss`: the pre-test, `start` first.
+- `local_x` (searches × d), `local_loss`: the end point of each local search. Their spread says whether the criterion has several minima.
+- `evaluations`: the total number of evaluations of `objective`.
 """
-function parallel_pso_smm(objective::Function, lb::Vector{Float64}, ub::Vector{Float64};
-                          n_particles::Int = 70, max_iter::Int = 100,
-                          warm_start_particle::Union{Vector{Float64}, Nothing} = nothing,
-                          w_start::Float64 = 0.9, w_end::Float64 = 0.4,
-                          c1::Float64 = 1.5, c2::Float64 = 2.5,
-                          bounce_damping::Float64 = 0.5,
-                          t_conv_probe::Union{Function, Nothing} = nothing,
-                          verbose::Bool = true)
+function tiktak(objective::Function, lb::Vector{Float64}, ub::Vector{Float64};
+                start::Vector{Float64}, n_pretest::Int, n_local::Int,
+                batch_size::Int = 5, step::Float64 = 0.05, max_iter::Int = 100, seed::Int = 1234)
     n_dims = length(lb)
+    to_box(z) = lb .+ z .* (ub .- lb)                  # unit cube → box
+    unit_objective(z) = objective(to_box(z))
 
-    # 1) Draw the initial swarm: a scrambled Sobol net over the box, plus the warm start.
-    n_random = warm_start_particle === nothing ? n_particles : n_particles - 1
-    particles = if n_random == 0
-        Vector{Vector{Float64}}()
-    else
-        net = sobol_scrambled_net(n_random, n_dims, Random.GLOBAL_RNG)
-        # The scramble comes from the global RNG (seeded in main.jl), so the swarm is reproducible.
-        [lb .+ net[i, :] .* (ub .- lb) for i in 1:n_random]
+    # 1) Pre-test: the start and a scrambled Sobol net.
+    net = sobol_scrambled_net(n_pretest, n_dims, MersenneTwister(seed))
+    points = vcat([(clamp.(start, lb, ub) .- lb) ./ (ub .- lb)], [net[i, :] for i in 1:n_pretest])
+    pretest_loss = Vector{Float64}(pmap(unit_objective, points))
+    ranked = filter(i -> isfinite(pretest_loss[i]), sortperm(pretest_loss))
+    isempty(ranked) && error("every point of the pre-test is rejected: the profile converges nowhere in the box")
+    n_local = min(n_local, length(ranked))
+    best_z, best_loss = points[ranked[1]], pretest_loss[ranked[1]]
+    n_rejected = count(!isfinite, pretest_loss)
+    @printf("[search] pre-test: %d points, %d rejected, best loss %.6g\n", length(points), n_rejected, best_loss)
+
+    # 2) Local searches, batch by batch; the incumbent is updated between batches.
+    local_z, local_loss, evaluations = Vector{Float64}[], Float64[], length(points)
+    for first_search in 1:batch_size:n_local
+        searches = first_search:min(first_search + batch_size - 1, n_local)
+        starts = map(searches) do i
+            weight = n_local == 1 ? 0.0 : clamp(sqrt(i / n_local), 0.1, 0.995)
+            (1 - weight) .* points[ranked[i]] .+ weight .* best_z
+        end
+        for result in pmap(z -> local_search(unit_objective, z; step = step, max_iter = max_iter), starts)
+            push!(local_z, result.z); push!(local_loss, result.loss)
+            evaluations += result.evaluations
+            result.loss < best_loss && ((best_z, best_loss) = (result.z, result.loss))
+        end
+        @printf("[search] local searches %d-%d of %d: best loss %.6g\n", first(searches), last(searches), n_local, best_loss)
+        flush(stdout)
     end
-    warm_start_particle === nothing ||
-        push!(particles, clamp.(warm_start_particle, lb, ub))
-    velocities = [0.1 * (ub .- lb) .* randn(n_dims) for _ in 1:length(particles)]
-
-    # 2) Score the initial swarm and set each particle's best and the swarm's best.
-    fitness = Vector{Float64}(pmap(objective, particles))
-    p_best, p_best_fitness = copy(particles), copy(fitness)
-    g_best_idx = argmin(p_best_fitness)
-    g_best, g_best_fitness = copy(p_best[g_best_idx]), p_best_fitness[g_best_idx]
-    history = Dict("best_fitness" => Float64[g_best_fitness],
-                   "mean_fitness" => Float64[mean(filter(isfinite, fitness))])
-    verbose && println("[PSO] $(length(particles)) particles, dimension $n_dims, " *
-                       "initial best $(round(g_best_fitness, digits=6))")
-    last_printed = g_best_fitness
-
-    for iter in 1:max_iter
-        t_start = time()
-        # 3) Move every particle: inertia plus pulls towards its own best and the swarm's best, with the step capped at 10% of the box and reflection at the walls.
-        inertia = w_start - (w_start - w_end) * (iter / max_iter)
-        v_max = 0.1 * (ub .- lb)
-        for i in 1:length(particles)
-            r1, r2 = rand(n_dims), rand(n_dims)
-            velocities[i] = clamp.(inertia * velocities[i] .+ c1 * r1 .* (p_best[i] .- particles[i]) .+
-                                   c2 * r2 .* (g_best .- particles[i]), -v_max, v_max)
-            particles[i] = particles[i] .+ velocities[i]
-            reflect_bounds!(particles[i], velocities[i], lb, ub, bounce_damping)
-        end
-
-        # 4) Score the new positions in parallel and update the personal and global bests.
-        fitness = Vector{Float64}(pmap(objective, particles))
-        for i in 1:length(particles)
-            if fitness[i] < p_best_fitness[i]
-                p_best[i] = copy(particles[i]); p_best_fitness[i] = fitness[i]
-            end
-        end
-        best_particle = argmin(p_best_fitness)
-        if p_best_fitness[best_particle] < g_best_fitness
-            g_best, g_best_fitness = copy(p_best[best_particle]), p_best_fitness[best_particle]
-        end
-
-        # 5) Every 25 iterations after the 30th, restart the particles whose loss exceeds 1.5 × the best at a random point.
-        if iter > 30 && iter % 25 == 0
-            for i in 1:length(particles)
-                fitness[i] > g_best_fitness * 1.5 || continue
-                particles[i] = lb .+ rand(n_dims) .* (ub .- lb)
-                velocities[i] = 0.1 * (ub .- lb) .* randn(n_dims)
-                p_best[i] = copy(particles[i]); p_best_fitness[i] = Inf
-            end
-        end
-
-        # 6) Record the history and print the progress, with the share of particles whose T inversion failed.
-        push!(history["best_fitness"], g_best_fitness)
-        push!(history["mean_fitness"], mean(filter(isfinite, fitness)))
-        if verbose && (iter % 5 == 0 || iter == 1 || iter == max_iter)
-            @printf("[PSO] iter %d/%d (%.2fs): best %.6g  mean %.6g  (%.2f%% since last report)\n",
-                    iter, max_iter, time() - t_start, g_best_fitness,
-                    mean(filter(isfinite, fitness)), 100 * (last_printed - g_best_fitness) / last_printed)
-            t_conv_probe === nothing || report_t_convergence(pmap(t_conv_probe, particles))
-            last_printed = g_best_fitness
-            flush(stdout)
-        end
-    end
-    return g_best, g_best_fitness, history
+    stack_points(z_list) = permutedims(reduce(hcat, to_box.(z_list)))
+    return (best_x = to_box(best_z), best_loss = best_loss, pretest_x = stack_points(points), pretest_loss = pretest_loss,
+            local_x = stack_points(local_z), local_loss = local_loss, evaluations = evaluations)
 end
 
-"""
-    reflect_bounds!(pos, vel, lb, ub, damping)
-
-Mirror any coordinate past a wall back inside and reverse its velocity, shrunk by
-`damping` (particles bounce instead of sticking to the bounds).
-"""
-function reflect_bounds!(pos::Vector{Float64}, vel::Vector{Float64},
-                         lb::Vector{Float64}, ub::Vector{Float64}, damping::Float64)
-    @inbounds for k in eachindex(pos)
-        if pos[k] < lb[k]
-            pos[k] = lb[k] + (lb[k] - pos[k]); vel[k] = -damping * vel[k]
-        elseif pos[k] > ub[k]
-            pos[k] = ub[k] - (pos[k] - ub[k]); vel[k] = -damping * vel[k]
-        end
-        pos[k] = clamp(pos[k], lb[k], ub[k])
-    end
-    return pos, vel
-end
+##################### Estimation of one step ###################
 
 """
-    report_t_convergence(probes; n_bins=5)
+    run_optimization(; start, weight_matrix, loss_blocks, output_subfolder, n_pretest, n_local)
+        -> (best_params, best_loss)
 
-Share of the swarm whose T inversion did not converge, overall and by α bin (a rate
-rising in α says the α box reaches past the solver's stability ceiling).
-"""
-function report_t_convergence(probes; n_bins::Int = 5)
-    n_particles = length(probes)
-    failed   = [!p.converged for p in probes]
-    n_failed = count(failed)
-    @printf("  T non-converged: %d/%d particles (%.1f%%)\n", n_failed, n_particles, 100 * n_failed / max(n_particles, 1))
-    n_failed == 0 && return
-    max_alpha = [isempty(p.alpha) ? NaN : maximum(p.alpha) for p in probes]
-    with_alpha = findall(isfinite, max_alpha)
-    length(with_alpha) < 2 && return
-    alpha_min, alpha_max = extrema(max_alpha[with_alpha])
-    alpha_max > alpha_min || return
-    bin_width = (alpha_max - alpha_min) / n_bins
-    for bin in 1:n_bins
-        bin_lo = alpha_min + (bin - 1) * bin_width; bin_hi = bin == n_bins ? alpha_max : alpha_min + bin * bin_width
-        in_bin = [i for i in with_alpha if max_alpha[i] >= bin_lo && (max_alpha[i] < bin_hi || bin == n_bins)]
-        isempty(in_bin) || @printf("    α ∈ [%.4g, %.4g)  %3d/%3d\n", bin_lo, bin_hi, count(i -> failed[i], in_bin), length(in_bin))
-    end
-end
-
-##################### Stages ###################
-
-# Binned α must be increasing (α_1 ≤ … ≤ α_K). The objective evaluates the α block
-# SORTED (`stage_to_full_params`), so it is symmetric in the order of the α coordinates and the
-# returned θ is increasing. A sorted point stays in the box when the bounds are sorted
-# too: with lo and hi each increasing, the k-th order statistic of any x ∈ [lo, hi] lies
-# in [lo_k, hi_k]. Sorting the bounds keeps lo ≤ hi entrywise and is a no-op for an
-# increasing anchor, or for N_TAU == 1.
-sorted_box(lo, hi) = (sort(lo), sort(hi))
-
-"""
-    train_stage(n_particles, max_iter; start, fresh, tightness, weight_matrix, moment_blocks)
-        -> (best_params, best_fitness, history)
-
-Run one PSO stage over (α, κ) and return the full parameter vector at its optimum. T and
-the aggregates (χ^L, χ^s, A) are profiled at every particle (`profile_theta`).
+One estimation step: the global search over (α, κ) in the whole box (every α_k in
+`[ALPHA_MIN, ALPHA_MAX]`, κ in `[KAPPA_LO, KAPPA_HI]`), T and the aggregates (χ^L, χ^s, A)
+being profiled at every point (`profile_theta`). Writes `<step>/0/` (the best point of the
+pre-test) and `<step>/epoch_1/1/` (the estimate), each with `best_params.npy` and its
+report, and `<step>/search_history.npz` (every pre-test point and the end of every local
+search, coordinates [α ; κ]).
 
 # Arguments
-- `n_particles`: the swarm size, which should be a multiple of `nworkers()`.
-- `max_iter`: the number of PSO iterations.
-- `start`: a full level vector whose (α, κ) joins the swarm as one particle and, unless `fresh`, centres the box; its other entries are ignored.
-- `fresh`: `true` searches the whole box (every α_k in `[ALPHA_MIN, ALPHA_MAX]`, κ in `[KAPPA_LO, KAPPA_HI]`); `false` a box around `start` set by `tightness`.
-- `tightness`: t ∈ (0, 1], how narrow the box around `start` is: `[α·t, α/t]` and `κ ± (1 − t)·(KAPPA_HI − KAPPA_LO)/2`, both clipped to the whole box, so a larger t narrows the box; ignored when `fresh`.
-- `weight_matrix`: the weighting matrix of the loss; `nothing` means `Weight_matrix_custom` (the identity).
-- `moment_blocks`: the moment blocks that enter the loss (`[4]` in both steps).
+- `start`: a full level vector whose (α, κ) joins the pre-test; its other entries are placeholders.
+- `weight_matrix`: the weighting matrix of the loss; `nothing` means the identity.
+- `loss_blocks`: the moment blocks in the loss, block 4 alone in both steps. Blocks 1–3 and γ (block 5) are matched by the profile and Ḡ_s(0) (block 6) by the choice of N_s at every (α, κ): what is left in blocks 5 and 6 is simulation noise, the integer N_s or a sector the model cannot fit, none of which identifies (α, κ).
+- `output_subfolder`: the step folder under `output_folder`.
+- `n_pretest`, `n_local`: the size of the pre-test and the number of local searches (by default 100 and 5 per searched coordinate).
 
 # Returns
-- `best_params`: the full level vector `[χ^L | χ^s | A | α | κ | T]` at the best particle, profiled there.
-- `best_fitness`: the loss at that particle.
-- `history`: the PSO history (`parallel_pso_smm`).
+- `best_params`: the full level vector `[χ^L | χ^s | A | α | κ | T]` at the optimum, profiled there.
+- `best_loss`: its loss.
 """
-function train_stage(n_particles::Int, max_iter::Int;
-                     start::Vector{Float64},
-                     fresh::Bool = false,
-                     tightness::Real = 0.9,
-                     weight_matrix::Union{Nothing, AbstractMatrix} = nothing,
-                     moment_blocks::Union{Nothing, Vector{Int}} = [4])
-    alpha0, kappa0 = start[alpha_range()], unpack_kappa(start)
-    box_lo, box_hi = fill(ALPHA_MIN, N_TAU), fill(ALPHA_MAX, N_TAU)
+function run_optimization(; start::Vector{Float64},
+                          weight_matrix::Union{Nothing, AbstractMatrix} = nothing,
+                          loss_blocks::Vector{Int} = [4],
+                          output_subfolder::String = "step1",
+                          n_pretest::Int = 100 * (N_TAU + 1),
+                          n_local::Int = 5 * (N_TAU + 1))
+    step_folder = joinpath(output_folder, output_subfolder)
+    mkpath(step_folder)
+    clear_stage_folders(step_folder)
 
-    # 1) Build the search box over (α, κ).
-    if fresh
-        # 1.1) Fresh start: the whole α box and the whole κ range.
-        alpha_lo, alpha_hi = box_lo, box_hi
-        kappa_lo, kappa_hi = KAPPA_LO, KAPPA_HI
-    else
-        # 1.2) Continue stage: a box around `start`, narrower as the tightness rises, clipped to the whole box.
-        alpha_lo = max.(alpha0 .* tightness, box_lo); alpha_hi = min.(alpha0 ./ tightness, box_hi)
-        above_cap = alpha_lo .>= alpha_hi                 # incumbent above the cap: reset to the whole box
-        alpha_lo = ifelse.(above_cap, box_lo, alpha_lo); alpha_hi = ifelse.(above_cap, box_hi, alpha_hi)
-        alpha_lo, alpha_hi = sorted_box(alpha_lo, alpha_hi)
-        kappa_half_width = (1 - tightness) * (KAPPA_HI - KAPPA_LO) / 2
-        kappa_lo, kappa_hi = max(kappa0 - kappa_half_width, KAPPA_LO), min(kappa0 + kappa_half_width, KAPPA_HI)
-        kappa_lo >= kappa_hi && ((kappa_lo, kappa_hi) = (KAPPA_LO, KAPPA_HI))
-    end
-    lb, ub = vcat(alpha_lo, kappa_lo), vcat(alpha_hi, kappa_hi)
-
-    # 2) Map a particle (α, κ) to a full level vector, with the α block sorted (see `sorted_box`).
+    # 1) Map a point (α, κ) to a full level vector. Binned α must be increasing
+    #    (α_1 ≤ … ≤ α_K): the α block is evaluated sorted, so the estimate is increasing.
     function to_full(x)
         theta_vec = copy(start)
         theta_vec[alpha_range()] = sort(x[1:N_TAU])
         theta_vec[kappa_index()] = x[end]
         return theta_vec
     end
-    # 3) Score a particle: profile T and the aggregates, then compute the loss on `moment_blocks`; Inf if the profile fails.
+    # 2) Score a point: profile T and the aggregates, then the loss on `loss_blocks`; Inf if the profile fails.
     function objective(x)
         profile = profile_theta(to_full(x))
         profile.converged || return Inf
-        result = safe_SMM(profile.theta_vec; W_override = weight_matrix, moment_blocks = moment_blocks)
+        result = safe_SMM(profile.theta_vec; W_override = weight_matrix, moment_blocks = loss_blocks)
         return (result === nothing || !isfinite(result[1][1])) ? Inf : result[1][1]
     end
-    # 4) Diagnostic only: report whether the profile converges at a particle, without scoring it.
-    function probe(x)
-        try
-            probe_profile = profile_theta(to_full(x))
-            return (converged = probe_profile.converged, alpha = probe_profile.alpha)
-        catch
-            return (converged = false, alpha = Float64[])
-        end
-    end
 
-    println("\n" * "="^60)
-    println("PSO stage (α, κ)", fresh ? ", fresh start" : ", tightness $tightness",
-            " | particles $n_particles | iterations $max_iter | dimension $(length(lb))")
-    println("="^60)
-    # 5) Run the PSO: each iteration scores every particle in parallel with `objective`.
-    best_x, best_fitness, history = parallel_pso_smm(objective, lb, ub;
-        n_particles = n_particles, max_iter = max_iter, warm_start_particle = vcat(alpha0, kappa0),
-        t_conv_probe = probe)
+    # 3) Search the whole box.
+    println("\n[$output_subfolder] search over (α, κ): $n_pretest Sobol points, $n_local local searches")
+    search = tiktak(objective, vcat(fill(ALPHA_MIN, N_TAU), KAPPA_LO), vcat(fill(ALPHA_MAX, N_TAU), KAPPA_HI);
+                    start = vcat(start[alpha_range()], unpack_kappa(start)), n_pretest = n_pretest, n_local = n_local)
+    @printf("[%s] loss %.6g after %d evaluations; local searches end between %.6g and %.6g\n", output_subfolder,
+            search.best_loss, search.evaluations, minimum(search.local_loss), maximum(search.local_loss))
+    NPZ.npzwrite(joinpath(step_folder, "search_history.npz"),
+                 Dict("pretest_x" => search.pretest_x, "pretest_loss" => search.pretest_loss,
+                      "local_x" => search.local_x, "local_loss" => search.local_loss,
+                      "evaluations" => [Float64(search.evaluations)]))
 
-    # 6) Profile once more at the best particle, because the PSO returns only (α, κ).
-    profile = profile_theta(to_full(best_x))
-    profile.converged || @warn "the profile did NOT converge at the stage optimum (no particle " *
-        "converged): the returned T is the last iterate." max_residual=profile.max_residual iterations=profile.iterations
-    return profile.theta_vec, best_fitness, history
-end
-
-"""
-    run_optimization(; start, fresh_start, weight_matrix, loss_blocks, output_subfolder,
-                     max_loop, n_particles, max_iter_initial, max_iter_stage)
-        -> (best_params, best_fitness)
-
-A first PSO stage (stage 0), then `max_loop` stages, each centred on the previous optimum,
-with a box tightness raised from 0.3 to 0.9 so the box narrows over the loops. Every
-stage writes `<step>/0/` or `<step>/epoch_k/k/` (`best_params.npy` and its report); the
-loops stop when the parameters move by less than 1e-6 between consecutive stages.
-
-# Arguments
-- `start`: the full level vector the search starts from (its (α, κ) is the warm-start particle).
-- `fresh_start`: `true` (Step 1) searches the whole box at stage 0; `false` (Step 3) a box of tightness 0.5 around `start`.
-- `weight_matrix`: the weighting matrix of the loss; `nothing` means the identity.
-- `loss_blocks`: the moment blocks in the loss, block 4 alone in both steps. Blocks 1–3 and γ (block 5) are matched by the profile and Ḡ_s(0) (block 6) by the choice of N_s at every (α, κ): what is left in blocks 5 and 6 is simulation noise, the integer N_s or a sector the model cannot fit, none of which identifies (α, κ).
-- `output_subfolder`: the step folder under `output_folder`.
-- `max_loop`: the maximum number of stages after stage 0.
-- `n_particles`: the swarm size, which should be a multiple of `nworkers()`.
-- `max_iter_initial`, `max_iter_stage`: the PSO iterations of stage 0 and of each later stage.
-
-# Returns
-- `best_params`: the full level vector at the last stage's optimum.
-- `best_fitness`: its loss.
-"""
-function run_optimization(; start::Vector{Float64},
-                          fresh_start::Bool = true,
-                          weight_matrix::Union{Nothing, AbstractMatrix} = nothing,
-                          loss_blocks::Vector{Int} = [4],
-                          output_subfolder::String = "step1",
-                          max_loop::Int = 20,
-                          n_particles::Int = 98,
-                          max_iter_initial::Int = 200,
-                          max_iter_stage::Int = 50)
-    loop_base = joinpath(output_folder, output_subfolder)
-    mkpath(loop_base)
-    clear_stage_folders(loop_base)
-    function save_stage(folder, params, label)
+    # 4) Profile once more at the two points kept, because the search returns only (α, κ), and report them.
+    function save_stage(folder, x, label)
+        profile = profile_theta(to_full(x))
+        profile.converged || @warn "the profile did not converge at the point kept ($label): T is the last iterate." max_residual=profile.max_residual iterations=profile.iterations
         mkpath(folder)
-        NPZ.npzwrite(joinpath(folder, "best_params.npy"), reshape(params, :, 1))
-        generate_report(folder, params; variable = label, weight_matrix = weight_matrix, moment_blocks = loss_blocks)
+        NPZ.npzwrite(joinpath(folder, "best_params.npy"), reshape(profile.theta_vec, :, 1))
+        generate_report(folder, profile.theta_vec; variable = label, weight_matrix = weight_matrix, moment_blocks = loss_blocks)
+        return profile.theta_vec
     end
-
-    # 1) Stage 0: the whole box (Step 1) or a box of tightness 0.5 around `start` (Step 3).
-    best_params, best_fitness, _ = train_stage(n_particles, max_iter_initial; start = start,
-        fresh = fresh_start, tightness = 0.5, weight_matrix = weight_matrix, moment_blocks = loss_blocks)
-    save_stage(joinpath(loop_base, "0"), best_params, "initial fit")
-
-    # 2) Later stages: centred on the previous optimum, the box narrowing as the tightness rises.
-    tight_start, tight_end = 0.3, 0.9
-    for loop in 1:max_loop
-        tightness = tight_start + (loop - 1) * (tight_end - tight_start) / max(max_loop - 1, 1)
-        println("\n[$output_subfolder] LOOP $loop/$max_loop  tightness=$tightness")
-        previous_params = best_params
-        best_params, best_fitness, _ = train_stage(n_particles, max_iter_stage; start = previous_params,
-            tightness = tightness, weight_matrix = weight_matrix, moment_blocks = loss_blocks)
-        save_stage(joinpath(loop_base, "epoch_$loop", string(loop)), best_params, "(α, κ), tightness $tightness")
-        println("  loop $loop done, fitness $(round(best_fitness, digits=6))")
-        # 3) Stop when the parameters no longer move.
-        if loop > 2 && maximum(abs.(best_params .- previous_params) ./ (abs.(previous_params) .+ 1e-10)) < 1e-6
-            println("  converged: Δparams < 1e-6.")
-            break
-        end
-    end
-    run_reporting(loop_base, max_loop; weight_matrix = weight_matrix, moment_blocks = loss_blocks)
-    return best_params, best_fitness
+    save_stage(joinpath(step_folder, "0"), search.pretest_x[argmin(search.pretest_loss), :], "(α, κ), best point of the pre-test")
+    best_params = save_stage(joinpath(step_folder, "epoch_1", "1"), search.best_x, "(α, κ), estimate")
+    run_reporting(step_folder; weight_matrix = weight_matrix, moment_blocks = loss_blocks)
+    return best_params, search.best_loss
 end

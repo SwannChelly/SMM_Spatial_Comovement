@@ -4,7 +4,8 @@ The Julia code estimates ONE specification: granular varieties (finite `N_s`),
 comparative advantage at the attraction-area level with `T_ls = T_{a(l)s} · n_ls^κ`,
 a cell-level Poisson regression of the number of suppliers (block 4 = `[β_d ; β_κ]`;
 cloglog of their presence as a robustness, `--block4=cloglog`), and ONE estimation
-mode: the PSO searches (α, κ) only, and T with the aggregates (χ^L, χ^s, A) is profiled
+mode: one trade-cost elasticity by default (`n_tau = 1`, τ = d^α, against three distance
+coefficients), a global search over (α, κ) only (TikTak: Sobol pre-test, then Nelder–Mead searches), and T with the aggregates (χ^L, χ^s, A) is profiled
 out of the search by a joint GE-Sinkhorn inversion (`profile_ge`), with foreign suppliers
 profiled with T: in a sector with a foreign geography one per country (T_ps, seen by buyer r
 at T_ps K_rps, K = d^{−θα*} from the entry zone, on f̂_s γ*_ps), elsewhere one global
@@ -27,6 +28,7 @@ names/locations below must not move.
 
 | Date | Files | Summary |
 |------|-------|---------|
+| 2026-12-27 | `optimizer.jl`, `main.jl`, `run.sh`, `load_parameters.jl`, `inference.jl`, `profiling.jl`, `reporting.jl`, `README.md`, `step_comparison.ipynb`, `test/{test_search.jl (new), test_profiling.jl, test_foreign.jl, test_sensitivity.jl, files.md}`, `CLAUDE.md` | **One elasticity by default, and a global search with about 150 times fewer evaluations than the PSO.** **(1) `n_tau` defaults to 1** (τ = d^α) with the three distance coefficients of `n_coef = 4`: block 4 has four moments for (α, κ), so the weighting matters and two restrictions are testable. `--n_tau=4` keeps one α per segment. **(2) Search**: the PSO and its narrowing stages (`parallel_pso_smm`, `train_stage`, the arguments `max_loop`, `n_particles`, `fresh_start`) are replaced by `tiktak` (Arnoud, Guvenen and Kleineberg, NBER WP 26340): 100 Sobol points per searched coordinate, then a Nelder–Mead from each of the 5 best per coordinate, starts pulled towards the best minimum found. Same box and same criterion, in Steps 1 and 3; the batch size is fixed, so the result does not depend on the number of workers. ≈ 800 evaluations per step against up to 120,000. **Artefacts**: `0/` is now the best pre-test point and `epoch_1/1/` the estimate (last column of `best_parameters_list.npy`, as before); new `search_history.npz`; the `_pso` suffix of the folder is kept (read by Python). `WorldSimplexer` → `StepSimplexer`, in `optimizer.jl`. **(3)** If the data notebook exports `beta_{d,kappa}_ppml_<n>.npy`, the load compares them with the target computed from `cells_ls.csv` and warns above 1e-3; the target is unchanged. **Verified (synthetic data)**: on 6 targets × 2 weightings the loss is at or below that of a 98 × 30 PSO in 10 cases and at most 2.3% above in the other two (α within 0.006); `test_search.jl`, `test_profiling.jl`, `test_foreign.jl`, `test_sensitivity.jl -p 2` pass; a small-budget chain through Step 4 has 60/60 and 12/12 usable worlds; with three α's Step 1 reaches a loss of 5e-6 in 3,810 evaluations. `main.jl` end to end and the real data not run. |
 | 2026-12-27 | `load_parameters.jl`, `optimizer.jl`, `inference.jl`, `sensitivity.jl`, `reporting.jl`, `CLAUDE.md` | **One search box for α, in the estimation and in the fake worlds; the N_s derivative never leaves the simulated range.** **(1)** The first search took each α_k in [0.1, 10] × its starting value (capped at 1.5), the fake worlds in [1e-4, 1.5]: the bootstrap was not the estimator. Both now use [`ALPHA_MIN`, `ALPHA_MAX`] = [1e-4, 1.5]; `alpha_box`, `BOUND_LO`, `BOUND_HI` are removed, with the two lines they drew on the T figure. κ already had one box. **(2)** The N_s column of the sensitivity Jacobian compared N_s + 1 and N_s − 1; when N̂_s equals the number of draws (3000), Ḡ_s(0) at N_s + 1 is not simulated and was read as 0. It is now a backward difference there. Estimates do not depend on it. **Verified (synthetic data)**: at N_s = number of draws the derivative of Ḡ_s(0) is −8.5e-4, against −8.9e-4 five varieties below; a small-budget chain through Step 4 runs with no rejected particle in Step 3; `test_profiling.jl`, `test_sensitivity.jl -p 2` pass. Real data not run. |
 | 2026-12-27 | `model_CP.jl`, `load_parameters.jl`, `main.jl`, `optimizer.jl`, `inference.jl`, `reporting.jl`, `run.sh`, `utils.py`, `report_lib.py`, `model_report.ipynb`, `step_comparison.ipynb`, `README.md`, `test/{test_ppml_newton.jl (new), test_profiling.jl, test_foreign.jl, test_sensitivity.jl, make_synthetic_baseline.py, _fixture_tree.py, test_analysis_granular.py, test_step_comparison.py, files.md}`, `CLAUDE.md` | **Block 4 is a Poisson regression of the NUMBER of suppliers, and Step 1 minimises block 4 alone.** **(1) Poisson** (`--block4=ppml`, default; 6th argument of `main.jl`, const `BLOCK4_PPML`): E[K_ls] = exp(a_g + β_d′x + β_κ ln n_ls), g = sector × area, K_ls = varieties won by the cell (one variety won = one supplier). Fixed effects concentrated out, Newton (`_poisson_newton`); a group enters if it has a supplier and at least two cells, so groups where every cell supplies are kept. Same index as the cloglog (−θα), hence the same priors. The target is computed from `K_ls` of `cells_ls.csv`, by Julia and, independently, by the Python loader (`cell_ppml_fit`, pyfixest, covariance clustered by ZE); no new export. **(2) Robustness** `--block4=cloglog`: the previous specification, targets read from `beta_d_<n>.npy`, `beta_kappa_<n>.npy`. **(3) Folders**: the Poisson run writes to `..._kappa[_nlo1]_ppml_pso/`; the cloglog keeps the old name. Python: `block4="ppml"` is the loader default, pass `"cloglog"` for an older tree. **(4) Step 1** minimised blocks 4–6 with W = I; blocks 5 and 6 are matched by the profile and the bisection up to Monte-Carlo noise and integer jumps, so they only added noise. Both steps now minimise block 4. With three α's it is just identified: with a root, Step 3 returns Step 1's estimate. **(5) Reporting**: the block-4 figure reads 100(exp β − 1) percent of the number of suppliers (AME in pp for the cloglog). **Verified (synthetic data)**: the cloglog option is bit-identical to the previous commit at given parameters; `test_ppml_newton.jl` 600 fits, 0 failures; at N_MAX = 3000, 18/100 failed networks with the cloglog, 0/100 with the Poisson; a small-budget chain through Step 4 has 40/40 and 12/12 usable worlds; Python target = Julia target to 4e-16; `test_profiling.jl`, `test_foreign.jl`, `test_sensitivity.jl` pass; Python gates pass (`test_local_share_dispersion.py` fails as before). `main.jl` itself end to end and the real data not run. The appendix of the paper still describes the cloglog. |
 | 2026-12-27 | `reporting.jl`, `optimizer.jl`, `CLAUDE.md` | **The scores of `report.txt` and `score_history.npy` are the criterion the step minimises.** They were computed on all six blocks with identity weights, whatever the step. `generate_report` and `run_reporting` take `weight_matrix` and `moment_blocks`, passed by `run_optimization` (Step 1: identity on blocks 4–6; Step 3: W on block 4); the report line names the blocks. No estimate changes. **Verified**: on tiny runs of both steps (synthetic tree, plots stubbed) the printed score equals the PSO loss to 1e-9 (Step 1) and exactly (Step 3). |
@@ -98,11 +100,11 @@ names/locations below must not move.
 | File | Role |
 |------|------|
 | `run.sh` | launcher (run from the repo's parent dir, next to `baseline_<ind>/`) |
-| `main.jl` | Steps 1–4 + post-hoc; flags `run_step1..4`, `K_loops`, `K_sim`, `K_jac` at the top |
+| `main.jl` | Steps 1–4 + post-hoc; flags `run_step1..4` at the top |
 | `load_parameters.jl` | data → `@everywhere const` globals, moment vector, masks, T init |
 | `model_CP.jl` | draws, `unpack_params`, `solve_network`, cell Poisson or cloglog (block 4), N̂_s bisection, `compute_moments`, `full_SMM` |
 | `profiling.jl` | closed-form EK prices, `profile_ge` (T + aggregates, Sinkhorn + Newton), `profile_theta` |
-| `optimizer.jl` | PSO over (α, κ), `train_stage`, `run_optimization` (stage 0 + stages in narrowing boxes) |
+| `optimizer.jl` | `tiktak` (Sobol pre-test + local searches over (α, κ)), `run_optimization` (one step), `local_search` |
 | `reporting.jl` | stage dashboard/report, `run_reporting`, `report_granular`, `write_post_hoc` |
 | `inference.jl` | fake worlds: `profile_world`, `world_weight_matrix` (Step 2), `world_inference` (Step 4) |
 | `sensitivity.jl` | moment sensitivity: `sensitivity_profiles` (Fig. D.1) and the CRN `sensitivity_jacobian` |
@@ -123,7 +125,8 @@ shares, country shares) and blocks 1–3 exactly. Every simulated economy (estim
 fake worlds, post-hoc, Python `simulate_economy`) takes its upper layer (P_sr, P_r, c_r, sector
 spending, sales) at the EXPECTED indices Γ_s Φ_rs^{−1/θ}; only the within-sector split across
 varieties uses the realised prices. The buyers' import shares are not targeted. A particle whose profile does not converge gets `Inf` (never scored at a
-fabricated T). The loss is block 4 in both steps (W = I, then W = Ω̃⁻¹).
+fabricated T). The loss is block 4 in both steps (W = I, then W = Ω̃⁻¹):
+four moments for (α, κ) with one α, so W matters and two restrictions are testable.
 
 Moment vector (masked): `[labor | industry (S−1) | π_r (R_d−1) | β_d (N_REG) ; β_κ | γ_{s,a} (active, non-ref) | Ḡ_s(0) (S)]`,
 `BLOCK_RANGES` a 6-tuple. Assemble with `moments_to_vec`, never by hand.
@@ -156,7 +159,8 @@ with `N_MAX` (ENV) > 0, N̂_s ∈ [n_lo_bound, N_MAX] (the data bound is dropped
 
 ## Steps and artefacts (`reporting_<ind>_profiled_aa_gran_kappa[_nlo1][_ppml]_pso/`, `_ppml` unless `--block4=cloglog`)
 
-- `step1/`: stages `0/`, `epoch_k/k/` (best_params, dashboard, report.txt),
+- `step1/`: stages `0/` (best pre-test point) and `epoch_1/1/` (the estimate) (best_params, dashboard, report.txt),
+  `search_history.npz` (pre-test points, end of every local search),
   `theta_hat_1.npy`, `best_simulated_moments.npy`, `granular_diagnostics.npz`, post-hoc files.
 - `step2/`: `Omega_world.npy`, `W_world.npy`, `world_residuals.npz`, `world_weight_report.txt`,
   `inference_world/` (the Step-4 inference at θ̂_1 with W = I), `granular_diagnostics.npz`.

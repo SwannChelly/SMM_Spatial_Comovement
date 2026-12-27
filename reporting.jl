@@ -68,14 +68,14 @@ _quartiles(values) = (nonzero = filter(!=(0), vec(values));
                   q3 = quantile(nonzero, 0.75), max_val = maximum(nonzero)))
 
 """
-    generate_report(folder, params; variable="", tightness="", weight_matrix=nothing, moment_blocks=nothing)
+    generate_report(folder, params; variable="", weight_matrix=nothing, moment_blocks=nothing)
 
 Writes `dashboard.png` (γ_{s,a} with the reconstructed reference areas, π_r, sector
 shares), the T plot, `pi_r.npy`, `productivity.npy` and `report.txt` (fit of every
 block, the profiled N̂_s with its clamps, block 4 against the data). The score is the
 criterion of the stage: `weight_matrix` (nothing: the identity) on `moment_blocks` (nothing: all).
 """
-function generate_report(folder::String, params::Vector{Float64}; variable::String = "", tightness = "",
+function generate_report(folder::String, params::Vector{Float64}; variable::String = "",
                          weight_matrix::Union{Nothing, AbstractMatrix} = nothing,
                          moment_blocks::Union{Nothing, Vector{Int}} = nothing)
     mkpath(folder)
@@ -106,7 +106,7 @@ function generate_report(folder::String, params::Vector{Float64}; variable::Stri
     granular = try granular_report(params) catch e; @warn "granular section skipped: $e"; nothing end
     open(joinpath(folder, "report.txt"), "w") do io
         println(io, "Date: $(Dates.format(now(), "yyyy-mm-dd HH:MM"))")
-        println(io, "Optimisation: $(isempty(variable) ? "All" : variable)   tightness: $tightness")
+        println(io, "Optimisation: $(isempty(variable) ? "All" : variable)")
         println(io, "Score: $(loss[1])   (criterion minimised, blocks $(moment_blocks === nothing ? "1-6" : join(moment_blocks, ", ")))")
         println(io, "α = $(round.(params[alpha_range()], digits = 4))   κ = $(round(unpack_kappa(params), digits = 4))\n")
         @printf(io, ">> Labour share   Empirical: %8.4f | Simulated: %8.4f\n", agg_labor_share, simulated[1][1])
@@ -172,7 +172,7 @@ end
     clear_stage_folders(step_folder)
 
 Deletes the stage folders (`0/`, `epoch_k/`) a previous run left in `step_folder`; its
-other files are kept. The number of stages varies from run to run, so a longer previous
+other files are kept. A previous version wrote a varying number of stages: a longer previous
 run would otherwise leave stages that `run_reporting` reads as the last ones.
 """
 function clear_stage_folders(step_folder::String)
