@@ -3445,17 +3445,19 @@ def load_truth_test(industry, base="..", relax_n_lo=False):
 
 
 def truth_test_curve(truth_test, parameter):
-    """The p-values along one elasticity, with the estimate itself at a deviation of zero."""
-    points = truth_test["points"]
-    return (points[points["parameter"].isin([parameter, "estimate"])]
-            .dropna(subset=["p_value"]).sort_values("deviation_pct"))
+    """The p-values along one elasticity, with its own p-value at the estimate (deviation of zero)."""
+    points, intervals = truth_test["points"], truth_test["intervals"].set_index("parameter")
+    curve = points[points["parameter"].isin([parameter, "estimate"])].copy()
+    curve.loc[curve["parameter"] == "estimate", "p_value"] = intervals.loc[parameter, "p_at_estimate"]
+    return curve.dropna(subset=["p_value"]).sort_values("deviation_pct")
 
 
 def plot_truth_test(truth_test, save_to=None, ncols=2):
     """
-    One panel per elasticity: the share of simulated networks at least as far from the model
-    as the data are, against the deviation of the candidate truth from the estimate. The
-    candidates under the horizontal line are rejected; the shaded range is the interval.
+    One panel per elasticity: p(v), the share of simulated networks at least as far from the
+    model as the observed one (D_b >= D), against the deviation of the imposed value v from the
+    estimate, the other elasticities being adjusted on both sides. The values under the
+    horizontal line are rejected; the shaded range is the confidence interval.
     """
     intervals = truth_test["intervals"]
     n_rows = int(np.ceil(len(intervals) / ncols))

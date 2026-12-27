@@ -10,7 +10,9 @@
 #   (2) The constrained estimate holds the moved elasticity, keeps α_1 ≤ … ≤ α_K and does not
 #       do worse than its starting point.
 #   (3) The p-value and the interval bounds on hand-made curves.
-#   (4) `truth_test` end to end: files written, x = 0 shared, two runs identical.
+#   (4) The adjustment of a simulated network: exact on a linear model, never above the raw gap,
+#       and equal to a random search of the search set when the order of the α binds.
+#   (5) `truth_test` end to end: files written, x = 0 shared, two runs identical.
 
 using Distributed
 @everywhere using Random, NPZ, DataFrames, CSV, Distributions, Statistics, QuasiMonteCarlo,
@@ -68,7 +70,42 @@ check("the farthest value that is not rejected sets the bound",
       interval_bound([0.0, 10.0, 20.0, 30.0], [0.9, 0.01, 0.10, 0.0], 0.05) == (25.0, "ok"))
 check("empty set", interval_bound([0.0, 10.0], [0.01, 0.0], 0.05)[2] == "empty")
 
-println("\n(4) End to end")
+println("\n(4) The other elasticities adjusted on a simulated network")
+mu0 = vcat(ref.alpha, ref.kappa)
+G = coefficient_derivatives(theta_vec)
+W_random = (L = randn(Xoshiro(1), n_block4, n_block4); L * L' + I)
+wide_mu0 = vcat(collect(range(0.2, 0.8; length = N_TAU)), 1.0)      # no constraint binds near this point
+for moved in 1:(N_TAU + 1)
+    free = setdiff(1:(N_TAU + 1), moved)
+    delta = 0.01 .* randn(Xoshiro(moved), length(free))
+    check("element $moved: a gap due to the other elasticities is absorbed",
+          adjusted_gap(G[:, free] * delta, W_random, G, wide_mu0, moved) < 1e-8 * n_block4 * (1 + maximum(abs, G))^2)
+    raw_gaps = [randn(Xoshiro(100 + b), n_block4) for b in 1:200]
+    check("element $moved: D_b ≤ J(e_b)", all(adjusted_gap(e, W_random, G, mu0, moved) <= dot(e, W_random * e) + 1e-10 for e in raw_gaps))
+end
+# Against a random search that narrows around its best point, where the constraints bind (equal α).
+if N_TAU > 1
+    tied_mu0 = vcat(fill(0.3, N_TAU), 0.5)
+    C, slack = elasticity_constraints(tied_mu0)
+    rng = Xoshiro(7)
+    G_test = randn(rng, n_block4, N_TAU + 1)
+    function searched_gap(e)
+        best, delta = dot(e, W_random * e), zeros(N_TAU + 1)
+        for step in 1:60_000
+            trial = delta .+ vcat(0.0, (0.3 * 0.9998^step + 1e-4) .* randn(rng, N_TAU))
+            all(C * trial .+ slack .>= 0) || continue
+            residual = e .- G_test * trial
+            J = dot(residual, W_random * residual)
+            J < best && ((best, delta) = (J, trial))
+        end
+        return best
+    end
+    pairs = [(adjusted_gap(e, W_random, G_test, tied_mu0, 1), searched_gap(e)) for e in [0.3 .* randn(rng, n_block4) for _ in 1:8]]
+    check("binding α order: the minimum of a random search of the search set (largest gap $(round(maximum(b - a for (a, b) in pairs), sigdigits = 2)))",
+          all(a <= b + 1e-10 && b <= a + 0.01 * (1 + a) for (a, b) in pairs))
+end
+
+println("\n(5) End to end")
 destinations = (mktempdir(), mktempdir())
 results = [truth_test(theta_vec, W; B = 12, grid_pct = [-50.0, 50.0], dest = dest) for dest in destinations]
 check("two runs identical", isequal(results[1].points, results[2].points))

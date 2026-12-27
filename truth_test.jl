@@ -1,26 +1,26 @@
 ##### truth_test.jl — how far from the estimate can the true elasticities be? #####
 #
-# Appendix, "Inference: how far can the truth be from the estimate?". For a candidate truth
-# μ₀ = (α, κ), the other parameters are calibrated on the data at μ₀, B networks are drawn
-# from the resulting model, and each network is treated as if it were the data. The gap
+# Appendix, "Inference: how far can the truth be from the estimate?". Confidence interval of ONE
+# elasticity μ_k of μ = (α, κ), whatever the others: a value v is imposed, and rejected when
+# the observed network would be an unlikely outcome of the model with μ_k = v. With
+# J(e) = e' W e and W the Step-2 weight matrix, the same at every v:
 #
-#     e_b(μ₀) = β̂_b − β̄_b(μ₀)          (`_world_residual`, inference.jl, as in Step 2)
+#   1. The observed network. D(v) = min_{μ: μ_k = v} J(β̂ − β̄(μ)), the other parameters being
+#      calibrated at each μ (`constrained_estimate`). The solution is μ₀(v).
+#   2. The simulated networks. B networks are drawn from the model at μ₀(v).
+#   3. The gaps due to chance. Each network goes through step 1 as if it were the observed one:
+#      D_b(v) = min_{μ: μ_k = v} J(β̂_b − β̄_b(μ)). Without this minimisation D_b would keep the
+#      noise that the other elasticities absorb in D, and v would be rejected too rarely.
+#   4. p(v) = [1 + Σ_b 1{D_b(v) ≥ D(v)}] / (B + 1). The interval is {v : p(v) ≥ 5%}.
 #
-# is what chance alone produces when μ₀ is the truth. With J(e) = e' W e, the share of
-# networks that lie at least as far from the model as the data do is
-#
-#     p(μ₀) = [1 + Σ_b 1{J(e_b(μ₀)) ≥ J(e(μ₀))}] / (B + 1),     e(μ₀) = β̂ − β̄(μ₀),
-#
-# and μ₀ is rejected when p(μ₀) < 5%. W is the Step-2 weight matrix, the same at every μ₀.
-#
-# The candidates move ONE elasticity at a time, by x% of its estimate. The other elasticities
-# are re-estimated on the data under this constraint (`constrained_estimate`), so the data
-# get their best chance at each x and the interval is conservative. No elasticity is
-# re-estimated in the networks: a candidate costs B evaluations of the model.
+# Step 3 uses the linear approximation of the model at μ₀(v), where the network was drawn:
+# D_b(v) ≈ min_δ J(e_b − G δ), with e_b = β̂_b − β̄_b(μ₀) (`_world_residual`, as in Step 2), G the
+# derivatives of β̄ with respect to the elasticities (`coefficient_derivatives`) and δ their
+# change, zero for μ_k (`adjusted_gap`). A value costs B evaluations of the model.
 #
 # What matters for the counterfactuals is not the error on μ but what it does to them. So the
 # outcomes of the last part of the paper (amplification, sourcing distance, local shares, under
-# the three regimes) are also computed at every candidate: their range over the candidates that
+# the three regimes) are also computed at every μ₀(v): their range over the candidates that
 # are not rejected is the uncertainty that the error on μ passes on to them.
 #
 # Seeds: network b uses the same draws at every candidate (common random numbers), so p moves
@@ -116,6 +116,77 @@ function constrained_estimate(theta_hat::AbstractVector, W::AbstractMatrix, move
 end
 
 """
+    coefficient_derivatives(theta_vec) -> Matrix (block 4 × [α ; κ]), or `nothing`
+
+G = ∂β̄/∂μ at the elasticities of `theta_vec`, the other parameters being calibrated on the data at
+each point. Central differences on the estimation draws, with the steps of the Nelder–Mead
+simplex: β̄ is a step function of μ at fixed draws, so a small step would measure its jumps.
+"""
+function coefficient_derivatives(theta_vec::AbstractVector)
+    ref = world_reference(theta_vec)
+    mu0 = vcat(ref.alpha, ref.kappa)
+    steps = vcat(0.1 .* max.(abs.(ref.alpha), 0.05), 0.1)
+    derivatives = zeros(length(BLOCK_RANGES[4]), N_TAU + 1)
+    gap_at(mu) = try data_gap(ref, mu[1:N_TAU], mu[N_TAU + 1]) catch; nothing end
+    for k in 1:(N_TAU + 1)
+        displaced(sign) = (mu = copy(mu0); mu[k] += sign * steps[k]; mu)
+        above, below = gap_at(displaced(1)), gap_at(displaced(-1))
+        (above === nothing || below === nothing) && return nothing
+        derivatives[:, k] = (below.e .- above.e) ./ (2 * steps[k])     # e = β̂ − β̄
+    end
+    return derivatives
+end
+
+"""
+    elasticity_constraints(mu0) -> (C, slack)
+
+The search set of the estimation, written C δ + slack ≥ 0 for a change δ from `mu0`:
+α_1 ≤ … ≤ α_K, α in [1e-4, ALPHA_MAX] and κ in [KAPPA_LO, KAPPA_HI].
+"""
+function elasticity_constraints(mu0::AbstractVector)
+    n = N_TAU + 1
+    unit(k) = Float64.((1:n) .== k)
+    rows   = vcat([unit(k + 1) .- unit(k) for k in 1:(N_TAU - 1)], [unit(1), -unit(N_TAU), unit(n), -unit(n)])
+    bounds = vcat(zeros(N_TAU - 1), [1e-4, -ALPHA_MAX, KAPPA_LO, -KAPPA_HI])
+    C = permutedims(reduce(hcat, rows))
+    return C, max.(C * mu0 .- bounds, 0.0)
+end
+
+"""
+    adjusted_gap(e, W, derivatives, mu0, moved) -> D_b
+
+min_δ J(e − G δ) over the changes δ of the elasticities other than `moved`, within
+`elasticity_constraints`. A weighted least squares problem: solved freely first, and, when
+the solution leaves the search set, over the sets of constraints that can bind (few of them:
+at most as many as free elasticities), of which the best admissible solution is the minimum.
+"""
+function adjusted_gap(e::AbstractVector, W::AbstractMatrix, derivatives::AbstractMatrix,
+                      mu0::AbstractVector, moved::Int)
+    free = setdiff(1:(N_TAU + 1), moved)
+    isempty(free) && return dot(e, W * e)
+    G = derivatives[:, free]
+    C, slack = elasticity_constraints(mu0)
+    C = C[:, free]
+    can_bind = findall(row -> any(!=(0), row), eachrow(C))
+    hessian, gradient = G' * W * G, G' * W * e
+    J_at(delta) = (residual = e .- G * delta; dot(residual, W * residual))
+    admissible(delta) = all(C * delta .+ slack .>= -1e-8)
+
+    delta = pinv(hessian) * gradient
+    admissible(delta) && return J_at(delta)
+    best = J_at(zeros(length(free)))
+    for code in 1:(2^length(can_bind) - 1)
+        count_ones(code) <= length(free) || continue
+        binding = can_bind[[(code >> (i - 1)) & 1 == 1 for i in eachindex(can_bind)]]
+        n_binding = length(binding)
+        system = [hessian C[binding, :]'; C[binding, :] zeros(n_binding, n_binding)]
+        delta = (pinv(system) * vcat(gradient, -slack[binding]))[1:length(free)]
+        admissible(delta) && (best = min(best, J_at(delta)))
+    end
+    return best
+end
+
+"""
     candidate_truths(theta_hat, grid_pct) -> Vector of (moved, deviation_pct, value)
 
 The estimate itself (`moved = 0`), then every element of [α ; κ] moved by each deviation of
@@ -133,14 +204,14 @@ function candidate_truths(theta_hat::AbstractVector, grid_pct::AbstractVector{<:
 end
 
 """
-    network_p_value(J_data, J_networks) -> p(μ₀)
+    network_p_value(D, D_networks) -> p(v)
 
-The Monte Carlo p-value of the header; networks whose J is not finite are excluded.
+The Monte Carlo p-value of the header; networks whose D_b is not finite are excluded.
 """
-function network_p_value(J_data::Real, J_networks::AbstractVector{<:Real})
-    usable = filter(isfinite, J_networks)
-    (isempty(usable) || !isfinite(J_data)) && return NaN
-    return (1 + count(>=(J_data), usable)) / (length(usable) + 1)
+function network_p_value(D::Real, D_networks::AbstractVector{<:Real})
+    usable = filter(isfinite, D_networks)
+    (isempty(usable) || !isfinite(D)) && return NaN
+    return (1 + count(>=(D), usable)) / (length(usable) + 1)
 end
 
 """
@@ -187,22 +258,25 @@ function interval_bound(deviations::AbstractVector, p_values::AbstractVector, le
 end
 
 """
-    truth_test(theta_hat, W; B = 1000, grid_pct, level = 0.05, dest) -> (points, intervals, outcomes)
+    truth_test(theta_hat, W; B = 100, grid_pct, level = 0.05, dest) -> (points, intervals, outcomes)
 
 The test of the header at every candidate of `candidate_truths`. Writes under `dest`:
   * `truth_test_points.csv`    — one row per candidate: `parameter`, `deviation_pct`, `value`,
-    `p_value`, `J_data`, `n_usable` networks, and the elasticities `mu_*` of the candidate;
+    `p_value`, `D`, `n_usable` networks, and the elasticities `mu_*` of μ₀(v);
   * `truth_test_intervals.csv` — one row per parameter: `estimate`, `lower_pct`, `upper_pct`,
-    `lower`, `upper`, and the status of each bound (`interval_bound`);
+    `lower`, `upper`, the status of each bound (`interval_bound`), and `p_at_estimate`;
   * `truth_test_outcomes.csv`  — `counterfactual_outcomes` at every candidate, with its
     `parameter`, `deviation_pct` and `p_value`;
-  * `truth_test_draws.npz`     — `J_networks` (candidate × B, NaN when excluded), `e_data`
-    (candidate × block 4), `N_hat` (candidate × S);
+  * `truth_test_draws.npz`     — `D_networks` (candidate × B, NaN when excluded), `e_networks`
+    (candidate × B × block 4, before the adjustment), `e_data` (candidate × block 4),
+    `derivatives` (candidate × block 4 × [α ; κ]), `N_hat` (candidate × S);
   * `truth_test_report.txt`.
-The candidate `estimate` belongs to every parameter's curve (x = 0). Its p-value is a test
-of fit: how often chance alone gives a gap as large as the one left at the estimate.
+The candidate `estimate` belongs to every parameter's curve (deviation 0). Its networks are
+adjusted by every elasticity but the one of the curve, so it has one p-value per parameter:
+`p_at_estimate` in the intervals, and the smallest of them in the points. A low value there means that
+the model does not reproduce block 4 even at its own estimate.
 """
-function truth_test(theta_hat::Vector{Float64}, W::AbstractMatrix; B::Int = 1000,
+function truth_test(theta_hat::Vector{Float64}, W::AbstractMatrix; B::Int = 100,
                     grid_pct::AbstractVector{<:Real} = TRUTH_GRID_PCT, level::Float64 = 0.05,
                     dest::AbstractString)
     mkpath(dest)
@@ -211,24 +285,32 @@ function truth_test(theta_hat::Vector{Float64}, W::AbstractMatrix; B::Int = 1000
     mu_hat = vcat(theta_hat[alpha_range()], theta_hat[kappa_index()])
     candidates = candidate_truths(theta_hat, grid_pct)
 
-    # 1) Re-estimate the other elasticities on the data at every candidate.
-    println("Truth test: $(length(candidates)) candidate truths, $B networks each"); flush(stdout)
+    # 1) The observed network: re-estimate the other elasticities at every imposed value, and
+    #    measure how the coefficients respond to the elasticities there.
+    println("Truth test: $(length(candidates)) imposed values, $B networks each"); flush(stdout)
     started = time()
     fits = pmap(candidates) do candidate
-        candidate.moved > 0 && return constrained_estimate(theta_hat, W, candidate.moved, candidate.value)
-        ref = world_reference(theta_hat)
-        gap = data_gap(ref, ref.alpha, ref.kappa)
-        gap === nothing && return nothing
-        return (alpha = ref.alpha, kappa = ref.kappa, J = dot(gap.e, W * gap.e), e = gap.e,
-                theta_vec = gap.theta_vec, N_hat = gap.N_hat)
+        fit = if candidate.moved > 0
+            constrained_estimate(theta_hat, W, candidate.moved, candidate.value)
+        else
+            ref = world_reference(theta_hat)
+            gap = data_gap(ref, ref.alpha, ref.kappa)
+            gap === nothing ? nothing : (alpha = ref.alpha, kappa = ref.kappa, J = dot(gap.e, W * gap.e), e = gap.e,
+                                         theta_vec = gap.theta_vec, N_hat = gap.N_hat)
+        end
+        fit === nothing && return nothing
+        derivatives = coefficient_derivatives(fit.theta_vec)
+        return derivatives === nothing ? nothing : (; fit..., derivatives = derivatives)
     end
-    fits[1] === nothing && error("truth_test: the calibration fails at the estimate itself")
+    fits[1] === nothing && error("truth_test: the calibration fails at the estimate itself, or next to it")
     @printf("  re-estimation on the data done in %.1f min\n", (time() - started) / 60); flush(stdout)
+
+    n_block4 = length(BLOCK_RANGES[4])
 
     # 2) Draw the networks of every candidate, in one pool so that no worker waits for a candidate.
     tasks = [(i, b) for i in eachindex(candidates) if fits[i] !== nothing for b in 1:B]
     n_done = 0
-    J_values = Float64[]
+    gaps = Vector{Float64}[]
     failures = Dict{Symbol, Int}()
     chunk_size = max(length(tasks) ÷ 10, 1)
     for chunk in Iterators.partition(tasks, chunk_size)
@@ -236,45 +318,55 @@ function truth_test(theta_hat::Vector{Float64}, W::AbstractMatrix; B::Int = 1000
             fit = fits[i]
             gap = _world_residual(fit.theta_vec, fit.N_hat, world_reference(fit.theta_vec),
                                   TRUTH_SEED_WORLD + b, TRUTH_SEED_SIM + b)
-            return gap.ok ? (dot(gap.e, W * gap.e), :none) : (NaN, gap.reason)
+            return gap.ok ? (Vector{Float64}(gap.e), :none) : (fill(NaN, n_block4), gap.reason)
         end
-        append!(J_values, first.(chunk_results))
+        append!(gaps, first.(chunk_results))
         for (_, reason) in chunk_results
             reason === :none || (failures[reason] = get(failures, reason, 0) + 1)
         end
         n_done += length(chunk)
         @printf("  networks: %d/%d (%.1f min)\n", n_done, length(tasks), (time() - started) / 60); flush(stdout)
     end
-    J_networks = fill(NaN, length(candidates), B)
-    for ((i, b), J_value) in zip(tasks, J_values)
-        J_networks[i, b] = J_value
+    e_networks = fill(NaN, length(candidates), B, n_block4)
+    for ((i, b), gap) in zip(tasks, gaps)
+        e_networks[i, b, :] = gap
     end
 
-    # 3) The p-value of every candidate.
-    n_block4 = length(BLOCK_RANGES[4])
+    # 3) Adjust the other elasticities on every network, then the p-value of every candidate.
+    function adjusted_gaps(i, moved)
+        fits[i] === nothing && return fill(NaN, B)
+        mu0 = vcat(fits[i].alpha, fits[i].kappa)
+        return [all(isfinite, e_networks[i, b, :]) ?
+                adjusted_gap(e_networks[i, b, :], W, fits[i].derivatives, mu0, moved) : NaN for b in 1:B]
+    end
+    p_at_estimate = [network_p_value(fits[1].J, adjusted_gaps(1, k)) for k in 1:(N_TAU + 1)]
+    D_networks = fill(NaN, length(candidates), B)
+    for i in 2:length(candidates)
+        D_networks[i, :] = adjusted_gaps(i, candidates[i].moved)
+    end
+    D_networks[1, :] = adjusted_gaps(1, argmin(p_at_estimate))
     mu_rows = [fit === nothing ? fill(NaN, N_TAU + 1) : vcat(fit.alpha, fit.kappa) for fit in fits]
     points = DataFrame(parameter = [c.moved == 0 ? "estimate" : parameter_labels[c.moved] for c in candidates],
                        deviation_pct = [c.deviation_pct for c in candidates],
                        value = [c.value for c in candidates],
-                       p_value = [fits[i] === nothing ? NaN : network_p_value(fits[i].J, J_networks[i, :])
+                       p_value = [fits[i] === nothing ? NaN : network_p_value(fits[i].J, D_networks[i, :])
                                   for i in eachindex(candidates)],
-                       J_data = [fit === nothing ? NaN : fit.J for fit in fits],
-                       n_usable = [count(isfinite, J_networks[i, :]) for i in eachindex(candidates)])
+                       D = [fit === nothing ? NaN : fit.J for fit in fits],
+                       n_usable = [count(isfinite, D_networks[i, :]) for i in eachindex(candidates)])
     for (k, label) in enumerate(parameter_labels)
         points[!, "mu_" * label] = [mu[k] for mu in mu_rows]
     end
 
     # 4) The interval of every parameter: the deviations that are not rejected.
-    p_at_estimate = points.p_value[1]
     interval_rows = map(enumerate(parameter_labels)) do (k, label)
         curve = sort(points[points.parameter .== label, :], :deviation_pct)
         above = curve[curve.deviation_pct .> 0, :]
         below = reverse(curve[curve.deviation_pct .< 0, :])
-        upper_pct, upper_status = interval_bound(vcat(0.0, above.deviation_pct), vcat(p_at_estimate, above.p_value), level)
-        lower_pct, lower_status = interval_bound(vcat(0.0, below.deviation_pct), vcat(p_at_estimate, below.p_value), level)
+        upper_pct, upper_status = interval_bound(vcat(0.0, above.deviation_pct), vcat(p_at_estimate[k], above.p_value), level)
+        lower_pct, lower_status = interval_bound(vcat(0.0, below.deviation_pct), vcat(p_at_estimate[k], below.p_value), level)
         (parameter = label, estimate = mu_hat[k], lower_pct = lower_pct, upper_pct = upper_pct,
          lower = mu_hat[k] * (1 + lower_pct / 100), upper = mu_hat[k] * (1 + upper_pct / 100),
-         lower_status = lower_status, upper_status = upper_status, level = level)
+         lower_status = lower_status, upper_status = upper_status, level = level, p_at_estimate = p_at_estimate[k])
     end
     intervals = DataFrame(interval_rows)
 
@@ -293,15 +385,18 @@ function truth_test(theta_hat::Vector{Float64}, W::AbstractMatrix; B::Int = 1000
     CSV.write(joinpath(dest, "truth_test_outcomes.csv"), outcomes)
     rows_of(f, width) = permutedims(reduce(hcat, (fit === nothing ? fill(NaN, width) : Float64.(f(fit)) for fit in fits)))
     NPZ.npzwrite(joinpath(dest, "truth_test_draws.npz"),
-                 Dict("J_networks" => J_networks, "e_data" => rows_of(fit -> fit.e, n_block4),
+                 Dict("D_networks" => D_networks, "e_networks" => e_networks,
+                      "derivatives" => permutedims(cat((fit === nothing ? fill(NaN, n_block4, N_TAU + 1) :
+                                                        fit.derivatives for fit in fits)...; dims = 3), (3, 1, 2)),
+                      "e_data" => rows_of(fit -> fit.e, n_block4),
                       "N_hat" => rows_of(fit -> fit.N_hat, S)))
     open(joinpath(dest, "truth_test_report.txt"), "w") do io
         for out in (stdout, io)
             println(out, "="^72, "\nHOW FAR CAN THE TRUTH BE FROM THE ESTIMATE?  ", now(), "\n", "="^72)
             @printf(out, "  %d networks per candidate; excluded over all candidates: %s\n", B,
                     isempty(failures) ? "none" : join(["$reason $n" for (reason, n) in failures], ", "))
-            @printf(out, "  p-value at the estimate (test of fit): %.3f\n", p_at_estimate)
-            p_at_estimate < level && println(out, "  WARNING: the model is rejected at its own estimate; the intervals below\n",
+            @printf(out, "  p-value at the estimate, one per parameter: %s\n", join([@sprintf("%.3f", p) for p in p_at_estimate], ", "))
+            minimum(p_at_estimate) < level && println(out, "  WARNING: the model is rejected at its own estimate; the intervals below\n",
                                              "  only collect the candidates that are not rejected.")
             @printf(out, "\n  %-10s %10s %10s %10s   %s\n", "parameter", "estimate", "lower %", "upper %", "bounds")
             for row in eachrow(intervals)
@@ -319,8 +414,8 @@ function truth_test(theta_hat::Vector{Float64}, W::AbstractMatrix; B::Int = 1000
             end
             println(out, "\n  p-value along each curve:")
             for row in eachrow(points)
-                @printf(out, "  %-10s %8.1f%%   p = %6.3f   J = %10.4g   usable %d\n", row.parameter,
-                        row.deviation_pct, row.p_value, row.J_data, row.n_usable)
+                @printf(out, "  %-10s %8.1f%%   p = %6.3f   D = %10.4g   usable %d\n", row.parameter,
+                        row.deviation_pct, row.p_value, row.D, row.n_usable)
             end
         end
     end

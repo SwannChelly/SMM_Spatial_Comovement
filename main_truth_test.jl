@@ -5,7 +5,7 @@
 #
 # It reads the finished run (θ̂_2 and the Step-2 weight matrix), with the specification of that
 # run, and writes `step3/truth_test/`, which truth_test.ipynb plots. ENV: N_WORKERS (50),
-# TRUTH_B networks per candidate (1000), TRUTH_GRID, the deviations in % separated by commas.
+# TRUTH_B networks per candidate (100), TRUTH_GRID, the deviations in % separated by commas.
 # run.sh stops every Julia process: do not start it while this script runs.
 
 using Distributed
@@ -60,6 +60,6 @@ length(theta_hat_2) == last(t_param_range()) ||
 W_world  = NPZ.npzread(joinpath(output_folder, "step2", "W_world.npy"))
 grid_pct = haskey(ENV, "TRUTH_GRID") ? parse.(Float64, split(ENV["TRUTH_GRID"], ",")) : TRUTH_GRID_PCT
 
-truth_test(theta_hat_2, W_world; B = parse(Int, get(ENV, "TRUTH_B", "1000")), grid_pct = grid_pct,
+truth_test(theta_hat_2, W_world; B = parse(Int, get(ENV, "TRUTH_B", "100")), grid_pct = grid_pct,
            dest = joinpath(step3_dir, "truth_test"))
 println("\nDone. Results under $(joinpath(step3_dir, "truth_test"))")

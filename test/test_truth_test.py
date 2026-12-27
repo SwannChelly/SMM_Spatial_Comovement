@@ -38,7 +38,8 @@ with tempfile.TemporaryDirectory() as base:
     points.loc[points.index[-1], "p_value"] = np.nan
     points.to_csv(folder / "truth_test_points.csv", index=False)
     pd.DataFrame({"parameter": parameters, "estimate": 0.2, "lower_pct": -37.5, "upper_pct": 37.5,
-                  "lower_status": "ok", "upper_status": "beyond_grid", "level": 0.05}).to_csv(folder / "truth_test_intervals.csv", index=False)
+                  "lower_status": "ok", "upper_status": "beyond_grid", "level": 0.05,
+                  "p_at_estimate": [0.9, 0.8, 0.7, 0.6]}).to_csv(folder / "truth_test_intervals.csv", index=False)
 
     # The local share falls by one point per 10% deviation; equalising T removes five points at each candidate.
     pd.DataFrame([{"parameter": p, "deviation_pct": x, "p_value": p_value, "regime": regime, "buyer": buyer,
@@ -52,6 +53,8 @@ with tempfile.TemporaryDirectory() as base:
     curve = report_lib.truth_test_curve(truth_test, "alpha_2")
     check("a curve has its own points and the shared estimate, in order",
           curve["deviation_pct"].tolist() == [-60, -30, 0, 30, 60])
+    check("each curve has its own p-value at the estimate",
+          report_lib.truth_test_curve(truth_test, "kappa").set_index("deviation_pct").loc[0, "p_value"] == 0.6)
     check("a candidate without a p-value is left out",
           len(report_lib.truth_test_curve(truth_test, "kappa")) == 4)
 
