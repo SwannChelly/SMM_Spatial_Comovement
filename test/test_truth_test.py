@@ -23,6 +23,16 @@ def check(name, passed):
     print(f"  [{'PASS' if passed else 'FAIL'}] {name}")
 
 
+julia_lines = ["Using 4 processes\n", "  progress | observed network | 30/300 | 0.1 min\n",
+               "  progress | observed network | 300/300 | 1.0 min\n",
+               "  progress | simulated networks | 5/10 | 0.5 min\n", "Done.\n"]
+with contextlib.redirect_stdout(io.StringIO()) as shown:
+    report_lib.show_julia_progress(iter(julia_lines))
+shown = shown.getvalue()
+check("progress lines become one bar per stage, the other lines are printed",
+      all(text in shown for text in ("Using 4 processes", "observed network: 100%", "simulated networks:  50%", "Done."))
+      and "progress |" not in shown)
+
 with tempfile.TemporaryDirectory() as base:
     folder = reporting_folder("test", base=base) / "step3" / "truth_test"
     try:

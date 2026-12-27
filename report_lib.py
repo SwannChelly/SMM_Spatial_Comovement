@@ -9,6 +9,7 @@ elasticity of spatial comovement.
 
 import os
 import re
+import sys
 import math
 from pathlib import Path
 from statistics import NormalDist
@@ -18,6 +19,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 import matplotlib as mpl
 import statsmodels.api as sm
+from tqdm import tqdm
 import pyfixest as pf          # PPML with absorbed fixed effects (ppmlhdfe)
 
 from utils import (
@@ -3428,6 +3430,32 @@ def plot_untargeted_ladder(ladder, industry, figsize=None, save_to=None):
 # ---------------------------------------------------------------------------
 # How far can the true elasticities be from the estimate? (truth_test.jl)
 # ---------------------------------------------------------------------------
+def show_julia_progress(julia_output):
+    """Print the output of main_truth_test.jl line by line, and turn its progress lines into bars.
+
+    A progress line reads `  progress | <stage> | <done>/<total> | <minutes> min`
+    (`pmap_with_progress` in truth_test.jl). Each stage has its own bar, with the elapsed and the
+    estimated remaining time.
+    """
+    stage_bar = None
+    try:
+        for line in julia_output:
+            progress = re.match(r"\s*progress \| (.+) \| (\d+)/(\d+) \|", line)
+            if progress is None:
+                tqdm.write(line.rstrip("\n"))
+                continue
+            stage, n_done, n_total = progress[1], int(progress[2]), int(progress[3])
+            if stage_bar is None or stage_bar.desc != f"{stage}: ":
+                if stage_bar is not None:
+                    stage_bar.close()
+                stage_bar = tqdm(total=n_total, desc=stage, file=sys.stdout,
+                                 bar_format="{l_bar}{bar:40}| {elapsed} elapsed, {remaining} left")
+            stage_bar.update(n_done - stage_bar.n)
+    finally:
+        if stage_bar is not None:
+            stage_bar.close()
+
+
 def load_truth_test(industry, base="..", relax_n_lo=False):
     """
     The output of `main_truth_test.jl`: `points` (one row per candidate truth, with its

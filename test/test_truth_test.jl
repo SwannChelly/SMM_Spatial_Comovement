@@ -108,6 +108,14 @@ end
 println("\n(5) End to end")
 destinations = (mktempdir(), mktempdir())
 results = [truth_test(theta_vec, W; B = 12, grid_pct = [-50.0, 50.0], dest = dest) for dest in destinations]
+progress_log = tempname()
+squares = open(progress_log, "w") do io
+    redirect_stdout(io) do
+        pmap_with_progress((x, advance) -> (advance(); x^2), 1:7, "squares"; steps_per_item = 3)
+    end
+end
+check("progress: same results as pmap, last line at the total",
+      squares == (1:7) .^ 2 && occursin("progress | squares | 21/21 |", last(readlines(progress_log))))
 check("two runs identical", isequal(results[1].points, results[2].points))
 check("one curve per elasticity, one shared estimate",
       nrow(results[1].points) == 1 + 2 * (N_TAU + 1) && count(==("estimate"), results[1].points.parameter) == 1)

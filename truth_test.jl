@@ -89,9 +89,10 @@ end
 The estimate of [α ; κ] on the DATA when element `moved` is held at `value`: Nelder–Mead on
 e(μ)' W e(μ) over the other elements, from their estimate, restarted once at the optimum
 because the criterion is a step function of μ at fixed draws. Same boxes as the estimation.
+`on_iteration()` is called at every iteration of the search (at most 2 × `max_iter`).
 """
 function constrained_estimate(theta_hat::AbstractVector, W::AbstractMatrix, moved::Int, value::Real;
-                              max_iter::Int = 150)
+                              max_iter::Int = 150, on_iteration = () -> nothing)
     ref = world_reference(theta_hat)
     function criterion(free)
         alpha, kappa = constrained_elasticities(free, moved, value)
@@ -105,7 +106,8 @@ function constrained_estimate(theta_hat::AbstractVector, W::AbstractMatrix, move
     free = mu_hat[others]
     for step_scale in (1.0, 0.5)
         optimum = Optim.optimize(criterion, free, NelderMead(initial_simplex = WorldSimplexer(step_scale .* steps)),
-                                 Optim.Options(iterations = max_iter))
+                                 Optim.Options(iterations = max_iter,
+                                               callback = _ -> (on_iteration(); false)))
         free = Optim.minimizer(optimum)
     end
     criterion(free) < WORLD_PENALTY || return nothing
@@ -258,6 +260,42 @@ function interval_bound(deviations::AbstractVector, p_values::AbstractVector, le
 end
 
 """
+    pmap_with_progress(task, items, label; steps_per_item = 1, batch_size = 1) -> Vector
+
+`pmap(item -> task(item, advance), items)`, printing one line each time another percent of the work
+is done: `  progress | <label> | <done>/<total> | <minutes> min`, which `report_lib.show_julia_progress`
+turns into a bar. An item is worth `steps_per_item` steps: `task` may declare some with
+`advance()`, and the others are counted when it returns, so the total is known from the start.
+"""
+function pmap_with_progress(task, items, label::AbstractString; steps_per_item::Int = 1, batch_size::Int = 1)
+    total = length(items) * steps_per_item
+    started = time()
+    finished_steps = RemoteChannel(() -> Channel{Int}(1024))
+    printer = @async begin
+        n_done, last_percent = 0, -1
+        while n_done < total
+            n_done += take!(finished_steps)
+            percent = 100 * n_done ÷ total
+            if percent > last_percent
+                last_percent = percent
+                @printf("  progress | %s | %d/%d | %.1f min\n", label, n_done, total, (time() - started) / 60)
+                flush(stdout)
+            end
+        end
+    end
+    results = pmap(items; batch_size = batch_size) do item
+        n_declared = 0
+        advance() = n_declared < steps_per_item && (n_declared += 1; put!(finished_steps, 1))
+        result = task(item, advance)
+        n_declared < steps_per_item && put!(finished_steps, steps_per_item - n_declared)
+        return result
+    end
+    wait(printer)
+    close(finished_steps)
+    return results
+end
+
+"""
     truth_test(theta_hat, W; B = 100, grid_pct, level = 0.05, dest) -> (points, intervals, outcomes)
 
 The test of the header at every candidate of `candidate_truths`. Writes under `dest`:
@@ -288,10 +326,11 @@ function truth_test(theta_hat::Vector{Float64}, W::AbstractMatrix; B::Int = 100,
     # 1) The observed network: re-estimate the other elasticities at every imposed value, and
     #    measure how the coefficients respond to the elasticities there.
     println("Truth test: $(length(candidates)) imposed values, $B networks each"); flush(stdout)
-    started = time()
-    fits = pmap(candidates) do candidate
+    max_iter = 150
+    fits = pmap_with_progress(candidates, "observed network"; steps_per_item = 2 * max_iter) do candidate, advance
         fit = if candidate.moved > 0
-            constrained_estimate(theta_hat, W, candidate.moved, candidate.value)
+            constrained_estimate(theta_hat, W, candidate.moved, candidate.value;
+                                 max_iter = max_iter, on_iteration = advance)
         else
             ref = world_reference(theta_hat)
             gap = data_gap(ref, ref.alpha, ref.kappa)
@@ -303,29 +342,21 @@ function truth_test(theta_hat::Vector{Float64}, W::AbstractMatrix; B::Int = 100,
         return derivatives === nothing ? nothing : (; fit..., derivatives = derivatives)
     end
     fits[1] === nothing && error("truth_test: the calibration fails at the estimate itself, or next to it")
-    @printf("  re-estimation on the data done in %.1f min\n", (time() - started) / 60); flush(stdout)
 
     n_block4 = length(BLOCK_RANGES[4])
 
     # 2) Draw the networks of every candidate, in one pool so that no worker waits for a candidate.
     tasks = [(i, b) for i in eachindex(candidates) if fits[i] !== nothing for b in 1:B]
-    n_done = 0
-    gaps = Vector{Float64}[]
+    network_results = pmap_with_progress(tasks, "simulated networks"; batch_size = 5) do (i, b), _
+        fit = fits[i]
+        gap = _world_residual(fit.theta_vec, fit.N_hat, world_reference(fit.theta_vec),
+                              TRUTH_SEED_WORLD + b, TRUTH_SEED_SIM + b)
+        return gap.ok ? (Vector{Float64}(gap.e), :none) : (fill(NaN, n_block4), gap.reason)
+    end
+    gaps = first.(network_results)
     failures = Dict{Symbol, Int}()
-    chunk_size = max(length(tasks) ÷ 10, 1)
-    for chunk in Iterators.partition(tasks, chunk_size)
-        chunk_results = pmap(chunk; batch_size = 5) do (i, b)
-            fit = fits[i]
-            gap = _world_residual(fit.theta_vec, fit.N_hat, world_reference(fit.theta_vec),
-                                  TRUTH_SEED_WORLD + b, TRUTH_SEED_SIM + b)
-            return gap.ok ? (Vector{Float64}(gap.e), :none) : (fill(NaN, n_block4), gap.reason)
-        end
-        append!(gaps, first.(chunk_results))
-        for (_, reason) in chunk_results
-            reason === :none || (failures[reason] = get(failures, reason, 0) + 1)
-        end
-        n_done += length(chunk)
-        @printf("  networks: %d/%d (%.1f min)\n", n_done, length(tasks), (time() - started) / 60); flush(stdout)
+    for (_, reason) in network_results
+        reason === :none || (failures[reason] = get(failures, reason, 0) + 1)
     end
     e_networks = fill(NaN, length(candidates), B, n_block4)
     for ((i, b), gap) in zip(tasks, gaps)
