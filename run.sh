@@ -6,7 +6,7 @@
 #
 #   ./run.sh aero
 #   ./run.sh aero --n_coef=4 --n_tau=1        # power law τ = d^α instead of one α per segment
-#   ./run.sh aero --relax_n_lo=true          # diagnostic: N_LO forced to 1
+#   ./run.sh aero --relax_n_lo=false         # impose the lower bound N^obs_s/R_d on N_s
 #   ./run.sh aero --n_max=3000               # N_s ≤ 3000 (data bound N^obs_s/q_s dropped), 3000 draws
 #   ./run.sh both                            # auto, then aero once auto has finished
 #
@@ -21,15 +21,15 @@ if [ -z "$1" ]; then
                 downstream ZE of the area: 3 coefficients; files beta_d_4.npy, ...) (default 4)"
     echo "  --n_tau     : trade costs: 1 (τ = d^α) or n_coef (one α per distance segment, the main spec) (default n_coef)"
     echo "  --n_rho_inf : UNUSED since inference moved to fake worlds (kept so old calls still parse)"
-    echo "  --relax_n_lo: DIAGNOSTIC — force the variety-count lower bound N_LO to 1 instead of"
-    echo "                ceil(N_supplier_s / R_downstream); outputs → ..._nlo1_pso/ (default false)"
+    echo "  --relax_n_lo: true drops the lower bound on the variety count (N_LO = 1 instead of"
+    echo "                ceil(N_supplier_s / R_downstream)); outputs → ..._nlo1_pso/ (default true)"
     echo "  --n_max     : upper bound on N_s replacing the data bound N^obs_s/q_s, and draw count N_rho"
     echo "                (default 0: automatic, N^obs_s/(1 − f̂_s) clamped at 2000)"
     exit 1
 fi
 
 INDUSTRY="$1"; shift
-N_COEF="4"; N_TAU=""; N_RHO_INF="10000"; RELAX_N_LO="false"; N_MAX="0"
+N_COEF="4"; N_TAU=""; N_RHO_INF="10000"; RELAX_N_LO="true"; N_MAX="0"
 for arg in "$@"; do
     case "$arg" in
         --n_coef=*)     N_COEF="${arg#--n_coef=}" ;;
@@ -49,7 +49,6 @@ fi
 [[ "$N_RHO_INF" =~ ^[0-9]+$ ]] || { echo "Error: --n_rho_inf must be a positive integer"; exit 1; }
 [[ "$N_MAX" =~ ^[0-9]+$ ]] || { echo "Error: --n_max must be a non-negative integer (0: automatic)"; exit 1; }
 case "$RELAX_N_LO" in true|false) ;; *) echo "Error: --relax_n_lo must be true or false"; exit 1 ;; esac
-[ "$RELAX_N_LO" = "true" ] && echo "Warning: --relax_n_lo=true drops the model's variety-count lower bound (diagnostic run)."
 
 JULIA_SCRIPT="SMM_Spatial_Comovement/main.jl"
 [ -f "$JULIA_SCRIPT" ] || { echo "Error: $JULIA_SCRIPT not found (run from the repository's parent directory)"; exit 1; }

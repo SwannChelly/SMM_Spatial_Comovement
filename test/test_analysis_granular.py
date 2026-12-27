@@ -52,7 +52,7 @@ def build_synthetic_tree(ROOT):
 def _build_industry(ROOT, industry, sectors):
     """Write one industry's baseline + reporting tree; return its expectations."""
     BASE = os.path.join(ROOT, f"baseline_{industry}")
-    RUN = os.path.join(ROOT, f"reporting_{industry}_profiled_aa_gran_kappa_pso")
+    RUN = os.path.join(ROOT, f"reporting_{industry}_profiled_aa_gran_kappa_nlo1_pso")
     for p in (BASE, RUN, f"{RUN}/step1", f"{RUN}/step2", f"{RUN}/step2/inference_world",
               f"{RUN}/step3", f"{RUN}/step3/inference_world"):
         os.makedirs(p, exist_ok=True)
@@ -403,7 +403,7 @@ def run_checks(ns, ROOT, exp):
 
     print("\n=== 1. loader: structure ===")
     d2 = ns["load_granular_data"]("test", mu=2, base=ROOT)
-    check("run folder resolved", d2["folder"].name == "reporting_test_profiled_aa_gran_kappa_pso")
+    check("run folder resolved", d2["folder"].name == "reporting_test_profiled_aa_gran_kappa_nlo1_pso")
     check("S / R / n_AA", (d2["S"], d2["R"], d2["n_AA"]) == (exp["S"], exp["R"], exp["n_AA"]))
     check("attraction-area names from X_dr.query('downstream').ze2010_downstream",
           d2["aa_names"] == exp["aa_names"], f'{d2["aa_names"]} vs {exp["aa_names"]}')
@@ -1011,7 +1011,7 @@ def run_checks(ns, ROOT, exp):
           bool((pt.loc["alpha", "slope"] < 0).all() and (pt.loc["alpha", "monotone"] == 1).all()))
     i_g0 = exp["n_mom_kept"] - S
     band = ns["world_data_band"](d2, i_g0)
-    Gw = np.load(os.path.join(ROOT, "reporting_test_profiled_aa_gran_kappa_pso", "step2",
+    Gw = np.load(os.path.join(ROOT, "reporting_test_profiled_aa_gran_kappa_nlo1_pso", "step2",
                               "world_residuals.npz"))["G_world"][:, 0]
     check("the G0 data band is the 5/95% of the worlds' empty-cell share",
           band is not None and close(band, np.quantile(Gw, [0.05, 0.95])))

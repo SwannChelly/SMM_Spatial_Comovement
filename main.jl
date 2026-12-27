@@ -96,7 +96,7 @@ if run_step1
     NPZ.npzwrite(joinpath(step1_dir, "theta_hat_1.npy"), theta_hat_1)
     report_granular(theta_hat_1, step1_dir; industry = industry, label = "theta_1")
 end
-theta_hat_1 = read_params(joinpath(find_last_stage_folder(step1_dir), "best_params.npy"))
+theta_hat_1 = read_params(joinpath(step1_dir, "theta_hat_1.npy"))
 
 ############## Steps 2–4 — fake worlds drawn from the model ##############
 
@@ -145,7 +145,7 @@ end
 
 ############## Post-hoc firm-level economy ##############
 
-for (path, dest) in ((joinpath(find_last_stage_folder(step1_dir), "best_params.npy"), step1_dir),
+for (path, dest) in ((joinpath(step1_dir, "theta_hat_1.npy"), step1_dir),
                      (joinpath(step3_dir, "theta_hat_2.npy"), step3_dir))
     isfile(path) || continue
     try

@@ -168,12 +168,19 @@ function all_stage_folders(step_folder::String, max_loop = nothing)
 end
 
 """
-    find_last_stage_folder(step_folder) -> the last stage of the last epoch (or "0")
+    clear_stage_folders(step_folder)
+
+Deletes the stage folders (`0/`, `epoch_k/`) a previous run left in `step_folder`; its
+other files are kept. The number of stages varies from run to run, so a longer previous
+run would otherwise leave stages that `run_reporting` reads as the last ones.
 """
-function find_last_stage_folder(step_folder::String)
-    folders = all_stage_folders(step_folder)
-    isempty(folders) && error("No stage folders found in $step_folder")
-    return folders[end]
+function clear_stage_folders(step_folder::String)
+    isdir(step_folder) || return nothing
+    for name in readdir(step_folder)
+        folder = joinpath(step_folder, name)
+        isdir(folder) && occursin(r"^(0|epoch_\d+)$", name) && rm(folder; recursive = true)
+    end
+    return nothing
 end
 
 """

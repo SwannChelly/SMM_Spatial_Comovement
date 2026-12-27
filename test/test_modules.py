@@ -121,6 +121,12 @@ assert max(D_fixed.values()) - min(D_fixed.values()) < 1e-9, \
      D_fixed)
 # the continuum benchmark is simulated here instead of read from a second parquet
 cont = utils.continuum_data(data, theta_plus, n_var=40, n_rep=2)
+# the count asked for replaces theta+'s, in every sector; by default it is the run's N_MAX
+continuum_counts = np.asarray(cont["post_hoc_N_hat"])
+assert (continuum_counts == 40).all(), continuum_counts
+default_counts = utils.continuum_economy(data, theta_plus, n_rep=1).meta["N"]
+expected_count = utils._draw_count_from_diagnostics(data) or utils.N_MAX_BASELINE
+assert (np.asarray(default_counts) == expected_count).all(), (default_counts, expected_count)
 rep = diffusion_lib.granularity_report(data=regs["Both forces"][1], radii=(200,),
                                        continuum=cont["suppliers"], verbose=False)
 assert "granularity" in rep.columns and np.isfinite(rep["granularity"]).any()

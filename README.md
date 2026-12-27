@@ -124,7 +124,7 @@ From the directory containing the repository and the `baseline_<industry>/` fold
 ```bash
 ./SMM_Spatial_Comovement/run.sh aero                                   # n_coef=4, n_tau=4 (one α per segment)
 ./SMM_Spatial_Comovement/run.sh aero --n_coef=1 --n_rho_inf=20000
-./SMM_Spatial_Comovement/run.sh aero --relax_n_lo=true                 # diagnostic
+./SMM_Spatial_Comovement/run.sh aero --relax_n_lo=false                # impose the lower bound on N_s
 ./SMM_Spatial_Comovement/run.sh both
 ```
 
@@ -134,7 +134,7 @@ From the directory containing the repository and the `baseline_<industry>/` fold
 | `--n_coef` | `1`, `4` | `4` | block-4 specification and file suffix: `1` = ln d; `4` = three distance categories, ]0,50], ]50,100], >100 km, against the downstream ZE of the area |
 | `--n_tau` | `1` or `n_coef` | `n_coef` | trade costs (`1` = τ = d^α; `n_coef` = one distance elasticity per segment between the category knots, 3 α's, increasing, nesting d^α) |
 | `--n_rho_inf` | integer | `10000` | unused (inference now from fake worlds, at the estimation's `N_rho`); kept so old calls parse |
-| `--relax_n_lo` | `true`, `false` | `false` | DIAGNOSTIC: N_LO forced to 1 (drops the model's bound) |
+| `--relax_n_lo` | `true`, `false` | `true` | `true`: no lower bound on N_s (N_LO = 1); `false`: N_s ≥ N^obs_s/(R_d q_s) |
 
 Outputs go to `reporting_<industry>_profiled_aa_gran_kappa[_nlo1]_pso/` (log in `logs.log`;
 stop with `pkill -f 'julia.*main'`). Worker count: `N_WORKERS` (default 50), heap per

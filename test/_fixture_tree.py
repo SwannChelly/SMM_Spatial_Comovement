@@ -42,7 +42,7 @@ def build(seed=11, alpha=(0.4,), category_geometry=False, foreign_geography=Fals
     rng = np.random.default_rng(seed)
     TMP = tempfile.mkdtemp(prefix="parts_gate_")
     inp = os.path.join(TMP, "baseline_test")
-    run = os.path.join(TMP, "reporting_test_profiled_aa_gran_kappa_pso")
+    run = os.path.join(TMP, "reporting_test_profiled_aa_gran_kappa_nlo1_pso")
     os.makedirs(inp); os.makedirs(os.path.join(run, "step3"))
 
     filt = np.zeros((S, R), dtype=int); filt[:, :6] = 1
@@ -133,9 +133,9 @@ def build(seed=11, alpha=(0.4,), category_geometry=False, foreign_geography=Fals
     np.save(f"{run}/step3/post_hoc_N_hat.npy", np.array([4, 7, 5]))
 
     KW = dict(base=TMP, profile_T=True, ca_level="aa", granular=True,
-              relax_n_lo=False, optimizer="pso")
+              relax_n_lo=True, optimizer="pso")
     return TMP, KW
 
 
 KW_TEMPLATE = dict(profile_T=True, ca_level="aa", granular=True,
-                   relax_n_lo=False, optimizer="pso")
+                   relax_n_lo=True, optimizer="pso")

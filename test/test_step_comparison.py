@@ -43,7 +43,7 @@ base = tempfile.mkdtemp(prefix="step_comparison_")
 try:
     with contextlib.redirect_stdout(io.StringIO()):
         fixture.build_synthetic_tree(base)
-    run = os.path.join(base, "reporting_test_profiled_aa_gran_kappa_pso")
+    run = os.path.join(base, "reporting_test_profiled_aa_gran_kappa_nlo1_pso")
 
     # 1. The planted tree: the tables are what the files imply.
     ns, out = run_notebook(base)

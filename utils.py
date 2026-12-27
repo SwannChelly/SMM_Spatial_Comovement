@@ -341,7 +341,7 @@ MU_DIRS = {1: ("step1", "step2"), 2: ("step3", "step3")}
 
 
 def reporting_folder(industry, base="..", profile_T=True, ca_level="aa",
-                     granular=True, relax_n_lo=False, optimizer="pso",
+                     granular=True, relax_n_lo=True, optimizer="pso",
                      kappa=True):
     """Reproduce main.jl's output_folder naming exactly.
 
@@ -573,7 +573,7 @@ def resolve_parts(parts):
 
 
 def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
-                       granular=True, relax_n_lo=False, optimizer="pso", K=-1,
+                       granular=True, relax_n_lo=True, optimizer="pso", K=-1,
                        k_max=None, parts=None, kappa=True):
     """
     Load everything the granular / attraction-area reporting needs.
@@ -1766,6 +1766,22 @@ def _n_hat_from_diagnostics(data):
     return None
 
 
+# Varieties per sector in the baseline run (`run.sh --n_max=3000`).
+N_MAX_BASELINE = 3000
+
+
+def _draw_count_from_diagnostics(data):
+    """The run's simulated varieties per sector (`n_draw`, equal to `N_MAX` when it is set),
+    or None when the run does not record it."""
+    for step in (data.get("step_dir", "step3"), "step3", "step1"):
+        diagnostics_path = data["folder"] / step / "granular_diagnostics.npz"
+        if diagnostics_path.exists():
+            with np.load(diagnostics_path, allow_pickle=True) as archive:
+                if "n_draw" in archive.files:
+                    return int(np.asarray(archive["n_draw"]).ravel()[0])
+    return None
+
+
 # ============================================================================
 # Sector ordering and buyer weights
 # ============================================================================
@@ -2016,6 +2032,8 @@ def simulate_economy(data, theta_plus=None, *, alpha=None, equalise_T=False, kap
     """
     if theta_plus is None:
         theta_plus = extended_parameters(data, n_hat=n_hat, verbose=verbose)
+    elif n_hat is not None:                              # the caller's count replaces theta+'s
+        theta_plus = {**theta_plus, "N": np.asarray(n_hat).ravel().astype(int)}
     active_geometry = (sourcing_geometry(data, alpha=alpha, equalise_T=equalise_T,
                            **({} if kappa is None else {"kappa": kappa}))
          if geometry is None else geometry)
@@ -2452,10 +2470,11 @@ def economy_frame(econ, theta_plus, drop_zero=False):
                 "sample_weight", "variety", "replication"]]
 
 
-def continuum_economy(data, theta_plus=None, n_var=200, n_rep=8, seed=20260913, **kw):
+def continuum_economy(data, theta_plus=None, n_var=None, n_rep=2, seed=20260913, **kw):
     """
-    The `N_s -> infinity` limit of the same economy: every sector given `n_var` varieties
-    instead of its calibrated `N_hat_s`.
+    The continuum benchmark: the same economy with `n_var` varieties in EVERY sector
+    instead of its calibrated `N_hat_s`. By default `n_var` is the run's `N_MAX` (`n_draw`
+    of its diagnostics), or `N_MAX_BASELINE` when the run does not record it.
 
     This replaces `suppliers_continuum.parquet`, which Julia wrote by solving the economy
     on the estimation draws (`N_rho` per sector) with flat weights -- i.e. the Monte-Carlo
@@ -2470,13 +2489,15 @@ def continuum_economy(data, theta_plus=None, n_var=200, n_rep=8, seed=20260913, 
     """
     if theta_plus is None:
         theta_plus = extended_parameters(data, verbose=False)
+    if n_var is None:
+        n_var = _draw_count_from_diagnostics(data) or N_MAX_BASELINE
     S = data["S"]
     return simulate_economy(data, theta_plus, n_rep=n_rep, seed=seed,
                             n_hat=np.full(S, int(n_var)), **kw)
 
 
-def continuum_data(data, theta_plus=None, n_var=200, n_rep=8, seed=20260913, **kw):
-    """`simulated_data` for the infinite-variety limit -- the benchmark frame."""
+def continuum_data(data, theta_plus=None, n_var=None, n_rep=2, seed=20260913, **kw):
+    """`simulated_data` for the continuum economy (`N_MAX` varieties in every sector)."""
     if theta_plus is None:
         theta_plus = extended_parameters(data, verbose=False)
     econ = continuum_economy(data, theta_plus, n_var=n_var, n_rep=n_rep, seed=seed, **kw)

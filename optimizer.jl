@@ -311,6 +311,7 @@ function run_optimization(; start::Vector{Float64},
                           max_iter_stage::Int = 50)
     loop_base = joinpath(output_folder, output_subfolder)
     mkpath(loop_base)
+    clear_stage_folders(loop_base)
     function save_stage(folder, params, label)
         mkpath(folder)
         NPZ.npzwrite(joinpath(folder, "best_params.npy"), reshape(params, :, 1))
