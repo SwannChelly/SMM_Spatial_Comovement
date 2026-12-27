@@ -36,8 +36,8 @@ end
 """
     plot_T_vs_initial(params, folder)
 
-Area-level T at `params` against its starting value `T_rs_init` (both ref-normalised),
-with the search-window lines ×BOUND_LO / ×BOUND_HI. Never blocks estimation.
+Area-level T at `params` against its starting value `T_rs_init` (both ref-normalised).
+Never blocks estimation.
 """
 function plot_T_vs_initial(params, folder)
     try
@@ -52,8 +52,6 @@ function plot_T_vs_initial(params, folder)
                     xlabel = "initial T / T_ref (α₀ = $(round(P_alpha, digits=3)))",
                     ylabel = "T / T_ref (α₁ = $alpha, κ = $kappa)", title = "T: initial vs current")
         plot!(figure, [axis_lo, axis_hi], [axis_lo, axis_hi]; color = :black, ls = :dash, label = "y = x")
-        plot!(figure, [axis_lo, axis_hi], BOUND_HI .* [axis_lo, axis_hi]; color = :firebrick, ls = :dot, label = "×$BOUND_LO / ×$BOUND_HI")
-        plot!(figure, [axis_lo, axis_hi], BOUND_LO .* [axis_lo, axis_hi]; color = :firebrick, ls = :dot, label = "")
         savefig(figure, joinpath(folder, "T_best_vs_initial_alpha$(alpha).png"))
         NPZ.npzwrite(joinpath(folder, "T_best_vs_initial_alpha$(alpha).npz"),
                      Dict("T_initial" => T_initial, "T_best" => T_current,

@@ -333,7 +333,7 @@ end
 The estimator applied to one fake world. For each candidate (α, κ): T re-inverted on the
 world's γ and blocks 1–3 (T and the aggregates profiled), N calibrated on its G, β simulated on the world's
 simulator; criterion `e' W e`, `e = β_world − β_sim`. Nelder–Mead over (α, κ) from the
-estimate, inside the estimation's κ box and every α_k ∈ [1e-4, ALPHA_MAX]; the α block
+estimate, inside the estimation's box (κ in [KAPPA_LO, KAPPA_HI], every α_k in [ALPHA_MIN, ALPHA_MAX]); the α block
 is read sorted, as in the estimation (α_1 ≤ … ≤ α_K). T and the Newton start of (χ^L, χ^s) are warm-started from the last converged
 evaluation of the world; the fixed point is unique, so this changes cost, not values.
 """
@@ -341,7 +341,7 @@ function estimate_world(world, ref, W::AbstractMatrix, sim; max_iter::Int = 150)
     n_alpha = N_TAU
     T_warm = Ref(ref.T); coordinates_warm = Ref{Any}(nothing)
     alpha_kappa_of(x) = (sort(x[1:n_alpha]), x[n_alpha + 1])
-    in_box(alpha, kappa) = KAPPA_LO <= kappa <= KAPPA_HI && all(a -> 1e-4 <= a <= ALPHA_MAX, alpha)
+    in_box(alpha, kappa) = KAPPA_LO <= kappa <= KAPPA_HI && all(a -> ALPHA_MIN <= a <= ALPHA_MAX, alpha)
 
     function criterion(x)
         alpha, kappa = alpha_kappa_of(x)

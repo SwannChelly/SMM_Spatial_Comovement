@@ -27,7 +27,8 @@
 #        T[s,a]    partial derivative, T free (every identified, non-reference area).
 #        aggregate partial derivative of χ^L, χ^s[2:S], A[2:R_d] (the normalised-out
 #                  χ^s[1] and A[1] are gauge directions and are skipped).
-#        N_s       unit difference in varieties, (m(N+1) − m(N−1))/2 (forward at N = 1),
+#        N_s       unit difference in varieties, (m(N+1) − m(N−1))/2 (forward at N = 1,
+#                  backward when N is the draw count, beyond which the model is not simulated),
 #                  other sectors pinned. Only blocks 4 and 6 move: the value blocks
 #                  are computed on the full draw set and carry no N_s.
 #      Log steps (θ·e^{±h}) for the positive parameters, an additive step for κ; the
@@ -139,7 +140,7 @@ function _sens_column_task(theta, column, k::Int, N_base::Vector{Int}, h::Float6
     try
         if column.kind === :N
             s = column.index
-            N_up = copy(N_base); N_up[s] += 1
+            N_up = copy(N_base); N_up[s] = min(N_base[s] + 1, size(draw_set.u, 1))   # never above the draw count
             N_down = copy(N_base); N_down[s] = max(N_base[s] - 1, 1)
             m_up, _ = sens_moments(theta, draw_set; N_fixed = N_up)
             m_down, _ = sens_moments(theta, draw_set; N_fixed = N_down)
@@ -210,7 +211,7 @@ end
 """
     profile_grid(theta, c; G=15, span=2.0, kappa_span=0.5) -> Vector
 
-α_k: `α̂ · span^{range(−1, 1)}`, inside `[1e-4, ALPHA_MAX]`. κ: `κ̂ ± kappa_span`, inside
+α_k: `α̂ · span^{range(−1, 1)}`, inside `[ALPHA_MIN, ALPHA_MAX]`. κ: `κ̂ ± kappa_span`, inside
 the κ box. N_s: the integers `round(N̂ · span^{range(−1, 1)})` in `[1, N_HI_CAP[s]]`. The
 estimate itself is always on the grid.
 """
@@ -219,7 +220,7 @@ function profile_grid(theta::AbstractVector, column, N_hat::Vector{Int}; G::Int 
     grid_steps = range(-1, 1; length = G)
     if column.kind === :alpha
         alpha_hat = theta[column.index]
-        return sort(unique(vcat(alpha_hat, clamp.(alpha_hat .* span .^ grid_steps, 1e-4, ALPHA_MAX))))
+        return sort(unique(vcat(alpha_hat, clamp.(alpha_hat .* span .^ grid_steps, ALPHA_MIN, ALPHA_MAX))))
     elseif column.kind === :kappa
         kappa = theta[column.index]
         return sort(unique(vcat(kappa, clamp.(kappa .+ kappa_span .* grid_steps, KAPPA_LO, KAPPA_HI))))

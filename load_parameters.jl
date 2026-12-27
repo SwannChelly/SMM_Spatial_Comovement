@@ -797,12 +797,11 @@ let positive_T = T_init_local[T_init_local .> 0]
 end
 @everywhere const T_rs_init = $(T_init_local)
 
-# Search box: α in [BOUND_LO, min(BOUND_HI, ALPHA_MAX/α₀)] × α₀, anchored on the scalar prior
-# (N_TAU == 1) or the per-segment starting values (bins) — so every α_k > 0; κ in
-# [KAPPA_LO, KAPPA_HI].
+# Starting values of α: the scalar prior (N_TAU == 1) or the per-segment values (bins).
+# Search box, the same for the estimation and for every fake world: every α_k in
+# [ALPHA_MIN, ALPHA_MAX], κ in [KAPPA_LO, KAPPA_HI].
 @everywhere const TAU_PRIOR = $(N_TAU == 1 ? [P_alpha] : _alpha_bin_init)
-@everywhere const BOUND_LO  = 0.1
-@everywhere const BOUND_HI  = 10
+@everywhere const ALPHA_MIN = 1e-4
 @everywhere const ALPHA_MAX = 1.5
 
 # ═══════════════════════════════════════════════════════════════════════════

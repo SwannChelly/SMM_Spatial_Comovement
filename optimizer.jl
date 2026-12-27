@@ -170,17 +170,6 @@ end
 
 ##################### Stages ###################
 
-"""
-    alpha_box(anchor) -> (lo, hi)
-
-α box `[BOUND_LO, BOUND_HI] × anchor`, capped at `ALPHA_MAX` in levels; the floor stays
-below half the ceiling so the box never collapses.
-"""
-function alpha_box(anchor)
-    upper = min.(anchor .* BOUND_HI, ALPHA_MAX)
-    return (min.(anchor .* BOUND_LO, 0.5 .* upper), upper)
-end
-
 # Binned α must be increasing (α_1 ≤ … ≤ α_K). The objective evaluates the α block
 # SORTED (`stage_to_full_params`), so it is symmetric in the order of the α coordinates and the
 # returned θ is increasing. A sorted point stays in the box when the bounds are sorted
@@ -200,7 +189,7 @@ the aggregates (χ^L, χ^s, A) are profiled at every particle (`profile_theta`).
 - `n_particles`: the swarm size, which should be a multiple of `nworkers()`.
 - `max_iter`: the number of PSO iterations.
 - `start`: a full level vector whose (α, κ) joins the swarm as one particle and, unless `fresh`, centres the box; its other entries are ignored.
-- `fresh`: `true` searches the whole box (α within `alpha_box` of its prior, κ in `[KAPPA_LO, KAPPA_HI]`); `false` a box around `start` set by `tightness`.
+- `fresh`: `true` searches the whole box (every α_k in `[ALPHA_MIN, ALPHA_MAX]`, κ in `[KAPPA_LO, KAPPA_HI]`); `false` a box around `start` set by `tightness`.
 - `tightness`: t ∈ (0, 1], how narrow the box around `start` is: `[α·t, α/t]` and `κ ± (1 − t)·(KAPPA_HI − KAPPA_LO)/2`, both clipped to the whole box, so a larger t narrows the box; ignored when `fresh`.
 - `weight_matrix`: the weighting matrix of the loss; `nothing` means `Weight_matrix_custom` (the identity).
 - `moment_blocks`: the moment blocks that enter the loss (`[4]` in both steps).
@@ -217,12 +206,12 @@ function train_stage(n_particles::Int, max_iter::Int;
                      weight_matrix::Union{Nothing, AbstractMatrix} = nothing,
                      moment_blocks::Union{Nothing, Vector{Int}} = [4])
     alpha0, kappa0 = start[alpha_range()], unpack_kappa(start)
-    box_lo, box_hi = alpha_box(TAU_PRIOR !== nothing ? TAU_PRIOR : alpha0)
+    box_lo, box_hi = fill(ALPHA_MIN, N_TAU), fill(ALPHA_MAX, N_TAU)
 
     # 1) Build the search box over (α, κ).
     if fresh
-        # 1.1) Fresh start: the whole α box around its prior and the whole κ range.
-        alpha_lo, alpha_hi = sorted_box(box_lo, box_hi)
+        # 1.1) Fresh start: the whole α box and the whole κ range.
+        alpha_lo, alpha_hi = box_lo, box_hi
         kappa_lo, kappa_hi = KAPPA_LO, KAPPA_HI
     else
         # 1.2) Continue stage: a box around `start`, narrower as the tightness rises, clipped to the whole box.
