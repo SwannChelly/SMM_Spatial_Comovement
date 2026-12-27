@@ -1,9 +1,9 @@
 ##### Three-step SMM — main specification #####
 # Granular varieties, comparative advantage T_{a(l)s} n_ls^κ at the attraction-area
-# level, cell-level cloglog extensive margin. The search runs over (α, κ); T and the
+# level, cell-level Poisson regression of the number of suppliers. The search runs over (α, κ); T and the
 # aggregates (χ^L, χ^s, A) are profiled out of it (profiling.jl).
 #
-#   Step 1  identity-weighted PSO on [α ; κ], loss on blocks 4–6 → θ̂_1   (step1/)
+#   Step 1  identity-weighted PSO on [α ; κ], loss on block 4   → θ̂_1   (step1/)
 #   Step 2  W = Cov(β_world − β_sim)⁻¹ over fake worlds at θ̂_1     (step2/), and
 #           inference at θ̂_1 from fake worlds, W = I as in Step 1  (step2/inference_world/)
 #   Step 3  W-weighted PSO on [α ; κ], loss on block 4      → θ̂_2   (step3/)
@@ -13,7 +13,7 @@
 #           one-parameter profiles and a common-random-numbers Jacobian (<step>/sensitivity/)
 #   Post-hoc: the firm-level economy at θ̂_1 and θ̂_2 (suppliers.parquet, ...)
 #
-# Usage: julia main.jl <industry> <n_coef> <n_tau> <n_rho_inf> <relax_n_lo>
+# Usage: julia main.jl <industry> <n_coef> <n_tau> <n_rho_inf> <relax_n_lo> <block4>
 # (run.sh builds the call). No data covariance is used: W and the inference both come
 # from worlds drawn from the model (inference.jl). World counts: ENV WORLD_B_W (1000),
 # WORLD_B_INF (500).
@@ -51,10 +51,12 @@ n_rho_inference = length(ARGS) >= 4 ? parse(Int, ARGS[4]) : 10_000   # unused si
 relax_n_lo      = length(ARGS) >= 5 ? lowercase(strip(ARGS[5])) in ("true", "1", "yes") : true
 # n_coef names the block-4 specification and its input files: 1 = ln d, 4 = the distance
 # categories against the downstream ZE (3 coefficients). n_tau = n_coef: one α per segment.
+block4          = length(ARGS) >= 6 && !isempty(strip(ARGS[6])) ? String(strip(ARGS[6])) : "ppml"
+block4 in ("ppml", "cloglog") || error("block4 must be ppml or cloglog, got $block4")
 n_coef in (1, 4) || error("n_coef must be 1 or 4, got $n_coef")
 n_tau in (1, n_coef) || error("n_tau must be 1 (τ = d^α) or n_coef (one α per distance segment), got $n_tau")
 n_rho_inference >= 1 || error("n_rho_inf must be ≥ 1")
-println("Industry: $industry | n_coef: $n_coef | n_tau: $n_tau | n_rho_inf: $n_rho_inference | relax_n_lo: $relax_n_lo")
+println("Industry: $industry | n_coef: $n_coef | n_tau: $n_tau | n_rho_inf: $n_rho_inference | relax_n_lo: $relax_n_lo | block4: $block4")
 
 run_step1 = true
 run_step2 = true
@@ -70,7 +72,8 @@ sens_K   = parse(Int, get(ENV, "SENS_K", "10"))     # independent draw sets
 sens_G   = parse(Int, get(ENV, "SENS_G", "15"))     # profile grid points
 
 input_folder  = "./baseline_$industry"
-output_folder = "./reporting_$(industry)_profiled_aa_gran_kappa" * (relax_n_lo ? "_nlo1" : "") * "_pso"
+output_folder = "./reporting_$(industry)_profiled_aa_gran_kappa" * (relax_n_lo ? "_nlo1" : "") *
+                (block4 == "ppml" ? "_ppml" : "") * "_pso"
 mkpath(output_folder)
 
 include("load_parameters.jl")
@@ -123,7 +126,7 @@ W_world = NPZ.npzread(joinpath(output_folder, "step2", "W_world.npy"))
 if run_step3
     println("\n" * "="^70 * "\nSTEP 3: W-weighted optimisation of [α ; κ] (block 4)\n" * "="^70)
     theta_hat_2, _ = run_optimization(; start = theta_hat_1, fresh_start = false,
-                                      weight_matrix = W_world, loss_blocks = [4],
+                                      weight_matrix = W_world,
                                       output_subfolder = "step3", max_loop = K_loops)
     NPZ.npzwrite(joinpath(step3_dir, "theta_hat_2.npy"), theta_hat_2)
 end

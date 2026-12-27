@@ -95,8 +95,11 @@ def build(out, S=3, R=60, R_D=6, seed=7, auto_like=0, foreign_mode=0):
                          "K": K, "N_supplier_s": 4 * n_sup})
     pd.DataFrame(rows).to_csv(f"{out}/G_K.csv", index=False)
     n_ls = rng.integers(1, 30, (S, R))
+    # K_ls: more suppliers near the downstream plants and in dense cells (own stream)
+    mean_suppliers = 4 * (np.maximum(dmin, 5) / 50) ** -0.6 * (n_ls / 10) ** 0.5
+    n_suppliers = np.where(sup, 1 + np.random.default_rng([seed, 6]).poisson(mean_suppliers), 0)
     pd.DataFrame([{"A129": sectors[s], "ze2010": int(ze[r]), "n_ls": int(n_ls[s, r]),
-                   "has_sup": int(sup[s, r])} for s in range(S) for r in range(R) if cells[s, r]]
+                   "K_ls": int(n_suppliers[s, r]), "has_sup": int(sup[s, r])} for s in range(S) for r in range(R) if cells[s, r]]
                  ).to_csv(f"{out}/cells_ls.csv", index=False)
 
     # n_coef = 4: three categories (]0,50], ]50,100], >100 km) against the downstream ZE.

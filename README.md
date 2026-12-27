@@ -26,7 +26,7 @@ SMM_Spatial_Comovement/
 ├── pkg.jl               # one-off: installs the Julia packages
 ├── main.jl              # Steps 1–4 + post-hoc
 ├── load_parameters.jl   # data → constants, moment vector, masks, T starting value
-├── model_CP.jl          # simulated model, cell-level cloglog (block 4), N_s bisection, moments
+├── model_CP.jl          # simulated model, cell-level Poisson (block 4), N_s bisection, moments
 ├── profiling.jl         # closed-form prices, GE-Sinkhorn inversion T*(α, κ, χ, A)
 ├── optimizer.jl         # PSO over (α, κ), in stages of narrowing boxes
 ├── reporting.jl         # stage reports, run summaries, granular diagnostics, post-hoc economy
@@ -44,7 +44,8 @@ SMM_Spatial_Comovement/
 
 The Julia code estimates one specification: finite varieties `N_s` per sector,
 comparative advantage `T_ls = T_{a(l)s} · n_ls^κ` at the attraction-area level, the
-cell-level cloglog extensive margin, and T profiled out of the search. GMM, the continuum
+cell-level Poisson regression of the number of suppliers (block 4; the cloglog of their presence is
+the robustness, `--block4=cloglog`), and T profiled out of the search. GMM, the continuum
 and ZE-level models, other optimizers and the diagnostic scripts live in `old_version/`.
 
 ---
@@ -134,9 +135,10 @@ From the directory containing the repository and the `baseline_<industry>/` fold
 | `--n_coef` | `1`, `4` | `4` | block-4 specification and file suffix: `1` = ln d; `4` = three distance categories, ]0,50], ]50,100], >100 km, against the downstream ZE of the area |
 | `--n_tau` | `1` or `n_coef` | `n_coef` | trade costs (`1` = τ = d^α; `n_coef` = one distance elasticity per segment between the category knots, 3 α's, increasing, nesting d^α) |
 | `--n_rho_inf` | integer | `10000` | unused (inference now from fake worlds, at the estimation's `N_rho`); kept so old calls parse |
+| `--block4` | `ppml`, `cloglog` | `ppml` | regression targeted by (α, κ) on cells (sector × zone), sector × area fixed effects: `ppml` = Poisson of the number of suppliers `K_ls` (target computed from `cells_ls.csv`); `cloglog` = presence of a supplier (target read from `beta_d_<n>.npy`, `beta_kappa_<n>.npy`), the robustness |
 | `--relax_n_lo` | `true`, `false` | `true` | `true`: no lower bound on N_s (N_LO = 1); `false`: N_s ≥ N^obs_s/(R_d q_s) |
 
-Outputs go to `reporting_<industry>_profiled_aa_gran_kappa[_nlo1]_pso/` (log in `logs.log`;
+Outputs go to `reporting_<industry>_profiled_aa_gran_kappa[_nlo1][_ppml]_pso/` (`_ppml` with the Poisson, no suffix with the cloglog; log in `logs.log`;
 stop with `pkill -f 'julia.*main'`). Worker count: `N_WORKERS` (default 50), heap per
 worker: `WORKER_HEAP_HINT` (default 2G).
 
@@ -188,7 +190,7 @@ geography and the domestic supplier pool (the Python reporting computes them, wi
 domestic amplification D_r, in `diffusion_lib`). The counterfactuals hold every buyer's import share at its estimate, so they move the domestic
 network only; α* stays fixed in them.
 
-1. **Step 1** — identity-weighted PSO over `[α ; κ]` on blocks 4–6. At each (α, κ), T and
+1. **Step 1** — identity-weighted PSO over `[α ; κ]` on block 4 (γ and Ḡ_s(0) are matched inside, by the profile and N_s). At each (α, κ), T and
    the aggregates (χ^L, χ^s, A) are profiled jointly (`profile_ge`): they reproduce the
    area-level sourcing shares and blocks 1–3 (labour share, sector shares, sales shares)
    exactly. N_s by integer bisection on the zero-supplier share. A first stage on the whole

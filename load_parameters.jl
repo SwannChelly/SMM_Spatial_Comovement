@@ -1,10 +1,10 @@
 # Data loading and constant distribution — main specification only:
 # granular varieties (finite N_s), comparative advantage at the attraction-area level
-# with T_ls = T_{a(l)s} · n_ls^κ, cell-level cloglog extensive margin, T and the
+# with T_ls = T_{a(l)s} · n_ls^κ, cell-level Poisson regression of the number of suppliers, T and the
 # aggregates (χ^L, χ^s, A) profiled, (α, κ) searched.
 #
 # Expects in the calling scope: input_folder, output_folder, n_coef, n_tau,
-# n_rho_inference, relax_n_lo. Everything is broadcast to the workers with `@everywhere const`.
+# n_rho_inference, relax_n_lo, block4 ("ppml" or "cloglog"). Everything is broadcast to the workers with `@everywhere const`.
 #
 # Parameter vector: [χ^L(1) | χ^s(S) | A(R_downstream) | α(N_TAU) | κ(1) | T(sum(T_MASK))]
 #   the T block holds the areas' T, the global foreign scale Φ^F_s of the sectors without a
@@ -85,8 +85,9 @@ _gamma_factor_local = [SpecialFunctions.gamma((theta + 1 - nu_s[s]) / theta)^(1 
 @everywhere const KAPPA_LO = -1.0
 @everywhere const KAPPA_HI =  3.0
 
-# α prior: the cell-level cloglog slope on `has_sup` is −θα.
-@everywhere const P_alpha = $(-Float64(vec(NPZ.npzread(joinpath(input_folder, "beta_d_1.npy")))[1]) / theta)
+# Block 4: Poisson on the number of suppliers (main) or cloglog on their presence (robustness).
+block4 in ("ppml", "cloglog") || error("block4 must be ppml or cloglog, got $block4")
+@everywhere const BLOCK4_PPML = $(block4 == "ppml")
 
 println("\n lambda = $lambda, epsilon = $epsilon, nu = $nu, nu_s = $(nu_s[1]), theta = $theta")
 RELAX_N_LO && println(" RELAX_N_LO = true: N_LO forced to 1 (the model's bound N^obs_s/R_downstream is NOT imposed)")
@@ -470,9 +471,91 @@ T_REF_REGION_local = [isempty(c) ? 0 : c[argmax(emp_gamma_T_local[c, s])]
 @everywhere const T_REF_REGION = $T_REF_REGION_local
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 6 — REMAINING TARGETS AND PARAMETER COUNTS
-# Block 4 = [β_d (N_REG) ; β_κ (1)]: the cell-level cloglog of has_sup on the distance
-# regressor(s) and ln n_ls, sector × AA fixed effect (data notebook).
+# 6 — CELLS: n_ls AND THE CELL-LEVEL REGRESSION SET (cells_ls.csv)
+#   LOG_N_LS (S, R)  ln n_ls on every simulated cell (enters T through n_ls^κ).
+#   REG_CELL_*       regression set 𝒜 = CELL_MASK ∩ {d > 0}: good index, regressors
+#                    [distance bins or ln d | ln n], sector × AA fixed effect, and the data
+#                    outcome K_ls, the number of suppliers.
+# ZE keys are normalised to 4-character strings so "51" and "0051" match.
+# ═══════════════════════════════════════════════════════════════════════════
+
+_ze_key(x) = (t = strip(string(x)); v = tryparse(Int, t); v === nothing ? t : lpad(string(v), 4, '0'))
+
+_cells_df = CSV.read(joinpath(input_folder, "cells_ls.csv"), DataFrame)
+for c in ("A129", "ze2010", "n_ls", "K_ls", "has_sup")
+    c in names(_cells_df) || error("cells_ls.csv has no `$c` column")
+end
+filter_N_upstream_df = CSV.read(joinpath(input_folder, "filter_N_upstream.csv"), DataFrame)
+_sec_keys = sort(unique(string.(filter_N_upstream_df.A129)))
+_ze_keys  = sort(unique(_ze_key.(filter_N_upstream_df.ze2010)))
+(length(_sec_keys) == S_ && length(_ze_keys) == R_full) ||
+    error("filter_N_upstream.csv does not match filter_N_upstream.npy ($S_ × $R_full)")
+_sector_index_of = Dict(k => i for (i, k) in enumerate(_sec_keys))
+_ze_index_of = Dict(k => i for (i, k) in enumerate(_ze_keys))
+
+log_n_ls_local = zeros(Float64, S_, R_full)
+_has_n_ls  = falses(S_, R_full)
+_n_suppliers_data = fill(NaN, S_, R_full)
+for row in eachrow(_cells_df)
+    sector_key = string(row.A129); ze_key = _ze_key(row.ze2010)
+    (haskey(_sector_index_of, sector_key) && haskey(_ze_index_of, ze_key)) || continue
+    s = _sector_index_of[sector_key]; l = _ze_index_of[ze_key]
+    cell_mask_local[s, l] || continue
+    n_firms = Float64(row.n_ls)
+    n_firms >= 1 || error("cells_ls.csv: n_ls = $n_firms < 1 for cell ($sector_key, $ze_key)")
+    log_n_ls_local[s, l] = log(n_firms)
+    _has_n_ls[s, l] = true
+    _n_suppliers_data[s, l] = Float64(row.K_ls)
+    (row.K_ls > 0) == (row.has_sup > 0) || error("cells_ls.csv: K_ls and has_sup disagree for cell ($sector_key, $ze_key)")
+end
+_n_missing_n_ls = count(cell_mask_local .& .!_has_n_ls)
+_n_missing_n_ls == 0 || error("$_n_missing_n_ls simulated cells have no n_ls in cells_ls.csv (T_ls = T_a n_ls^κ needs it).")
+
+# n_coef names the block-4 specification: 1 = ln d, 4 = the distance categories against the
+# downstream ZE, i.e. 3 distance coefficients (N_REG).
+n_distance_coef = n_coef == 1 ? 1 : _n_distance_categories
+n_reg = n_distance_coef + 1
+distance_category_local = [distance_category(closest_plant_dist_local[l], is_area_downstream_ze_local[l]) for l in 1:R_full]
+
+# Each cell's regressors: the distance to its nearest downstream plant (ln d, or the
+# category dummies with the downstream ZE of the area as reference) and ln n_ls, which
+# identifies κ.
+reg_cell_g_local = [g for g in 1:n_good_local
+                    if closest_plant_dist_local[GOOD_R_local[g]] > 0 &&
+                       isfinite(_n_suppliers_data[GOOD_S_local[g], GOOD_R_local[g]])]
+reg_cell_zone_local = GOOD_R_local[reg_cell_g_local]
+reg_cell_n_suppliers_local = [_n_suppliers_data[GOOD_S_local[g], GOOD_R_local[g]] for g in reg_cell_g_local]
+_fe_group_id = Dict{Tuple{Int,Int},Int}()
+reg_cell_fe_local = [get!(_fe_group_id, (GOOD_S_local[g], aa_of_ze_local[GOOD_R_local[g]]), length(_fe_group_id) + 1)
+                     for g in reg_cell_g_local]
+_reg_cell_log_n = [log_n_ls_local[GOOD_S_local[g], GOOD_R_local[g]] for g in reg_cell_g_local]
+_reg_cell_log_distance_X = hcat(log.(closest_plant_dist_local[reg_cell_zone_local]), _reg_cell_log_n)
+_reg_cell_category = distance_category_local[reg_cell_zone_local]
+reg_cell_X_local = n_coef == 1 ? _reg_cell_log_distance_X :
+    hcat([Float64.(_reg_cell_category .== c) for c in 1:n_distance_coef]..., _reg_cell_log_n)
+@everywhere const LOG_N_LS        = $log_n_ls_local
+@everywhere const REG_CELL_G      = $reg_cell_g_local
+@everywhere const REG_CELL_FE     = $reg_cell_fe_local
+@everywhere const REG_CELL_X      = $reg_cell_X_local
+@everywhere const REG_CELL_N_FE   = $(maximum(reg_cell_fe_local))
+@everywhere const REG_CELL_FE_ROWS = build_fe_group_rows(REG_CELL_FE)
+println(" regression set 𝒜: $(length(reg_cell_g_local)) cells ($(count(>(0), reg_cell_n_suppliers_local)) with a supplier, " *
+        "$(Int(sum(reg_cell_n_suppliers_local))) suppliers), $(length(_fe_group_id)) sector × AA groups")
+if n_coef != 1
+    # The reference holds at most one cell per sector × AA group. Under the cloglog, a network
+    # where every kept reference cell supplies is quasi-separated and its fit fails (reg_fail).
+    _reference_cells = _reg_cell_category .== 0
+    @printf(" distance categories in 𝒜 (reference = downstream ZE of the area, ]0,50], ]50,100], >100): %s ; data supply rate of the reference cells %.3f\n",
+            string([count(==(c), _reg_cell_category) for c in 0:n_distance_coef]),
+            any(_reference_cells) ? count(>(0), reg_cell_n_suppliers_local[_reference_cells]) / count(_reference_cells) : NaN)
+end
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 7 — REMAINING TARGETS AND PARAMETER COUNTS
+# Block 4 = [β_d (N_REG) ; β_κ (1)]: the cell-level regression on the distance regressor(s)
+# and ln n_ls, sector × AA fixed effect. Poisson on the number of suppliers K_ls: the target
+# is computed here from cells_ls.csv by the function applied to the simulated networks.
+# Cloglog (robustness): the target is the data notebook's, `beta_{d,kappa}_<n_coef>.npy`.
 # ═══════════════════════════════════════════════════════════════════════════
 
 X_dr_local = CSV.read(joinpath(input_folder, "X_dr.csv"), DataFrame).X_dr
@@ -481,21 +564,30 @@ emp_pi_r_local = X_dr_local ./ sum(X_dr_local)
 @everywhere const emp_pi_r_full = $(emp_pi_r_local)
 @everywhere const emp_pi_r      = $(emp_pi_r_local)
 
-# n_coef names the specification and the files (`beta_d_<n_coef>.npy`): 1 = ln d, 4 = the
-# distance categories against the downstream ZE, i.e. 3 distance coefficients (N_REG).
-n_distance_coef = n_coef == 1 ? 1 : _n_distance_categories
-_beta_d_target = vec(Float64.(NPZ.npzread(joinpath(input_folder, "beta_d_$(n_coef).npy"))))
-_beta_kappa_target = vec(Float64.(NPZ.npzread(joinpath(input_folder, "beta_kappa_$(n_coef).npy"))))
-length(_beta_d_target) == n_distance_coef ||
-    error("beta_d_$(n_coef).npy has $(length(_beta_d_target)) entries, expected $n_distance_coef " *
-          "(n_coef = 4: ]0,50], ]50,100], >100 km against the downstream ZE)")
-length(_beta_kappa_target) == 1      || error("beta_kappa_$(n_coef).npy has $(length(_beta_kappa_target)) entries, expected 1")
-reg_coef_local = vcat(_beta_d_target, _beta_kappa_target)
-# κ prior: the ln n coefficient of the continuous-distance specification.
-_beta_kappa_1_path = joinpath(input_folder, "beta_kappa_1.npy")
-kappa_prior_local = clamp(Float64(vec(NPZ.npzread(isfile(_beta_kappa_1_path) ? _beta_kappa_1_path :
-                          joinpath(input_folder, "beta_kappa_$(n_coef).npy")))[1]), -0.9, 2.9)
-n_reg = length(reg_coef_local)                # N_REG + 1
+if BLOCK4_PPML
+    reg_coef_local, _target_ok = cell_ppml_beta(reg_cell_n_suppliers_local)
+    _log_distance_coef, _prior_ok = cell_ppml_beta(reg_cell_n_suppliers_local; X = _reg_cell_log_distance_X)
+    (_target_ok && _prior_ok) || error("the Poisson regression of K_ls (cells_ls.csv) does not converge: " *
+                                       "check that every distance category has a supplier.")
+else
+    _read_coef(name) = vec(Float64.(NPZ.npzread(joinpath(input_folder, "$name.npy"))))
+    reg_coef_local = vcat(_read_coef("beta_d_$(n_coef)"), _read_coef("beta_kappa_$(n_coef)"))
+    length(reg_coef_local) == n_reg ||
+        error("beta_d_$(n_coef).npy and beta_kappa_$(n_coef).npy have $(length(reg_coef_local)) entries, expected $n_reg " *
+              "(n_coef = 4: ]0,50], ]50,100], >100 km against the downstream ZE, then ln n)")
+    _log_distance_coef = vcat(_read_coef("beta_d_1"),
+                              _read_coef(isfile(joinpath(input_folder, "beta_kappa_1.npy")) ? "beta_kappa_1" : "beta_kappa_$(n_coef)"))
+    # The Julia kernel on the DATA outcome must reproduce the notebook's targets: same cells,
+    # regressors, fixed effect and group-drop rule on both sides.
+    let (beta_data, ok) = cell_block4_beta(reg_cell_n_suppliers_local), gap = maximum(abs.(beta_data .- reg_coef_local))
+        println(" cell cloglog on the data outcome (Julia): $(round.(beta_data, digits=4))")
+        (ok && gap < 1e-3) || @warn "the Julia cell cloglog does not reproduce beta_d/beta_kappa " *
+            "(max gap $(round(gap, sigdigits=3)), converged = $ok): check the regression set."
+    end
+end
+# Priors, from the ln d specification: its slope is −θα, its ln n coefficient is κ.
+@everywhere const P_alpha = $(-_log_distance_coef[1] / theta)
+kappa_prior_local = clamp(_log_distance_coef[2], -0.9, 2.9)
 @everywhere const reg_coef    = $reg_coef_local
 n_tau_params = n_tau == 1 ? 1 : n_distance_coef     # one α per distance segment
 @everywhere const N_REG       = $(n_distance_coef) # number of DISTANCE coefficients
@@ -503,11 +595,12 @@ n_tau_params = n_tau == 1 ? 1 : n_distance_coef     # one α per distance segmen
 @everywhere const KAPPA_PRIOR = $(kappa_prior_local)
 _dist_labels = n_coef == 4 ? ["]0,50]", "]50,100]", ">100"] : ["ln d"]
 @everywhere const REG_COEF_LABELS = $(vcat(_dist_labels, "ln n"))
-println(" block 4 target: β_d = $(round.(_beta_d_target, digits=4)), β_κ = $(round(_beta_kappa_target[1], digits=4)) ; " *
+println(" block 4 target ($(BLOCK4_PPML ? "Poisson on the number of suppliers" : "cloglog")): " *
+        "β_d = $(round.(reg_coef_local[1:n_distance_coef], digits=4)), β_κ = $(round(reg_coef_local[end], digits=4)) ; " *
         "priors α₀ = $(round(P_alpha, digits=4)), κ₀ = $(round(kappa_prior_local, digits=4))")
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 7 — MOMENT VECTOR, MOMENT_MASK, BLOCK_RANGES
+# 8 — MOMENT VECTOR, MOMENT_MASK, BLOCK_RANGES
 # Dropped: the first industry share and the first π_r (sum-to-one), the inactive
 # (sector, area) γ entries and each sector's reference γ.
 # ═══════════════════════════════════════════════════════════════════════════
@@ -543,7 +636,7 @@ end
 @everywhere const Weight_matrix_custom = $(Diagonal(ones(N_moments)))
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 8 — OPTIMISATION DRAWS (frozen per-sector Sobol nets: the criterion is a
+# 9 — OPTIMISATION DRAWS (frozen per-sector Sobol nets: the criterion is a
 # deterministic function of θ). Inference resamples with i.i.d. draws.
 # ═══════════════════════════════════════════════════════════════════════════
 
@@ -555,109 +648,15 @@ u_draws_local, sample_weights_local = generate_draws(N_rho, n_good_local, :sobol
 @everywhere const FRECHET_U_DRAWS = frechet_draws(U_DRAWS)
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 9 — GEOGRAPHY BROADCASTS
+# 10 — GEOGRAPHY BROADCASTS
 # ═══════════════════════════════════════════════════════════════════════════
 
-distance_category_local = [distance_category(closest_plant_dist_local[l], is_area_downstream_ze_local[l]) for l in 1:R_full]
 LOG_DIST_DOWNSTREAM_local = log.(max.(distances_downstream_local, 1.0))
 @everywhere const DOWNSTREAM_REGIONS        = $(downstream_regions_local)
 @everywhere const CLOSEST_PLANT_DIST        = $(closest_plant_dist_local)
 @everywhere const CLOSEST_DOWNSTREAM_REGION = $(closest_downstream_region_local)
 @everywhere const LOG_DIST_DOWNSTREAM       = $LOG_DIST_DOWNSTREAM_local
 println(" N_moments = $N_moments, n_good = $n_good_local")
-
-# ═══════════════════════════════════════════════════════════════════════════
-# 10 — CELLS: n_ls AND THE CELL-LEVEL REGRESSION SET (cells_ls.csv)
-#   LOG_N_LS (S, R)  ln n_ls on every simulated cell (enters T through n_ls^κ).
-#   REG_CELL_*       regression set 𝒜 = CELL_MASK ∩ {d > 0}: good index, regressors
-#                    [distance bins or ln d | ln n], sector × AA fixed effect, data y.
-# ZE keys are normalised to 4-character strings so "51" and "0051" match.
-# ═══════════════════════════════════════════════════════════════════════════
-
-_ze_key(x) = (t = strip(string(x)); v = tryparse(Int, t); v === nothing ? t : lpad(string(v), 4, '0'))
-
-_cells_df = CSV.read(joinpath(input_folder, "cells_ls.csv"), DataFrame)
-for c in ("A129", "ze2010", "n_ls", "has_sup")
-    c in names(_cells_df) || error("cells_ls.csv has no `$c` column")
-end
-filter_N_upstream_df = CSV.read(joinpath(input_folder, "filter_N_upstream.csv"), DataFrame)
-_sec_keys = sort(unique(string.(filter_N_upstream_df.A129)))
-_ze_keys  = sort(unique(_ze_key.(filter_N_upstream_df.ze2010)))
-(length(_sec_keys) == S_ && length(_ze_keys) == R_full) ||
-    error("filter_N_upstream.csv does not match filter_N_upstream.npy ($S_ × $R_full)")
-_sector_index_of = Dict(k => i for (i, k) in enumerate(_sec_keys))
-_ze_index_of = Dict(k => i for (i, k) in enumerate(_ze_keys))
-
-log_n_ls_local = zeros(Float64, S_, R_full)
-_has_n_ls  = falses(S_, R_full)
-_has_supplier_data = fill(NaN, S_, R_full)
-for row in eachrow(_cells_df)
-    sector_key = string(row.A129); ze_key = _ze_key(row.ze2010)
-    (haskey(_sector_index_of, sector_key) && haskey(_ze_index_of, ze_key)) || continue
-    s = _sector_index_of[sector_key]; l = _ze_index_of[ze_key]
-    cell_mask_local[s, l] || continue
-    n_firms = Float64(row.n_ls)
-    n_firms >= 1 || error("cells_ls.csv: n_ls = $n_firms < 1 for cell ($sector_key, $ze_key)")
-    log_n_ls_local[s, l] = log(n_firms)
-    _has_n_ls[s, l] = true
-    _has_supplier_data[s, l] = Float64(row.has_sup)
-end
-_n_missing_n_ls = count(cell_mask_local .& .!_has_n_ls)
-_n_missing_n_ls == 0 || error("$_n_missing_n_ls simulated cells have no n_ls in cells_ls.csv (T_ls = T_a n_ls^κ needs it).")
-
-reg_cell_g_local  = Int[]
-reg_cell_fe_local = Int[]
-reg_cell_y_local  = Float64[]
-_regressor_rows = Vector{Vector{Float64}}()
-_fe_group_id  = Dict{Tuple{Int,Int},Int}()
-# Each cell's regressors: the distance to its nearest downstream plant (ln d, or the
-# category dummies with the downstream ZE of the area as reference) and ln n_ls, which
-# identifies κ.
-for g in 1:n_good_local
-    s = GOOD_S_local[g]; l = GOOD_R_local[g]
-    distance = closest_plant_dist_local[l]
-    (distance > 0 && isfinite(_has_supplier_data[s, l])) || continue
-    regressors = zeros(Float64, n_reg)
-    if n_coef == 1
-        regressors[1] = log(distance)
-    else
-        category = distance_category_local[l]
-        category > 0 && (regressors[category] = 1.0)
-    end
-    regressors[end] = log_n_ls_local[s, l]
-    push!(reg_cell_g_local, g); push!(_regressor_rows, regressors); push!(reg_cell_y_local, _has_supplier_data[s, l])
-    push!(reg_cell_fe_local, get!(_fe_group_id, (s, aa_of_ze_local[l]), length(_fe_group_id) + 1))
-end
-@everywhere const LOG_N_LS        = $log_n_ls_local
-@everywhere const REG_CELL_G      = $reg_cell_g_local
-@everywhere const REG_CELL_FE     = $reg_cell_fe_local
-@everywhere const REG_CELL_X      = $(permutedims(reduce(hcat, _regressor_rows)))
-@everywhere const REG_CELL_N_FE   = $(maximum(reg_cell_fe_local))
-@everywhere const REG_CELL_Y_DATA = $reg_cell_y_local
-println(" regression set 𝒜: $(length(reg_cell_g_local)) cells ($(Int(sum(reg_cell_y_local))) with a supplier), " *
-        "$(length(_fe_group_id)) sector × AA groups")
-
-# The Julia kernel on the DATA outcome must reproduce the data targets: same cells,
-# regressors, fixed effect and group-drop rule on both sides.
-let (beta_data, ok) = cell_cloglog_beta(reg_cell_y_local)
-    println(" cell cloglog on the data outcome (Julia) vs targets:")
-    for i in 1:n_reg
-        @printf("   %-10s  Julia %9.4f   target %9.4f\n", REG_COEF_LABELS[i], beta_data[i], reg_coef_local[i])
-    end
-    gap = maximum(abs.(beta_data .- reg_coef_local))
-    (ok && gap < 1e-3) || @warn "the Julia cell cloglog does not reproduce beta_d/beta_kappa " *
-        "(max gap $(round(gap, sigdigits=3)), converged = $ok): check the regression set."
-end
-# The reference holds at most one cell per sector × AA group. When nearly all of them
-# supply, a simulated network where every kept reference cell supplies is quasi-separated
-# and its fit fails (counted in reg_fail; such a fake world is excluded).
-if n_coef != 1
-    _cell_categories = distance_category_local[GOOD_R_local[reg_cell_g_local]]
-    _reference_cells = _cell_categories .== 0
-    @printf(" distance categories in 𝒜 (reference = downstream ZE of the area, ]0,50], ]50,100], >100): %s ; data supply rate of the reference cells %.3f\n",
-            string([count(==(c), _cell_categories) for c in 0:N_REG]),
-            any(_reference_cells) ? sum(reg_cell_y_local[_reference_cells]) / count(_reference_cells) : NaN)
-end
 
 # ═══════════════════════════════════════════════════════════════════════════
 # 11 — T STARTING VALUE: closed-form Sinkhorn inversion of γ at the priors (α₀, κ₀),
@@ -739,8 +738,9 @@ end
 # The categories are the regression's: the downstream ZE of the area (reference), then
 # ]0,50], ]50,100] and >100 km. The reference is not a distance interval, so each knot
 # d̄_c is the geometric mean of the distance to the nearest downstream region over the
-# cells of category c in the data estimation sample (𝒜 without the sector × AA groups
-# where the data y does not vary, as the cloglog drops them): ln d̄_c = mean ln d. The
+# cells of category c in the data estimation sample: 𝒜 without the sector × AA groups that
+# carry no information (no supplier, or a single cell; for the cloglog, no variation in the
+# presence of a supplier): ln d̄_c = mean ln d. The
 # knots d̄_0 < … < d̄_K are those of build_tau. Starting values from the data:
 # ln τ(d̄_0) = 0, ln τ(d̄_c) = −β_c/θ, slopes Δ ln τ / Δ ln d̄ between successive knots.
 # The first two segments start at the same α, the slope from ]0,50] to ]50,100] (as if
@@ -754,10 +754,10 @@ if n_tau > 1
     n_tau == n_coef || error("n_tau must be 1 or n_coef ($n_coef), got $n_tau")
     let n_supplying = zeros(REG_CELL_N_FE), n_cells = zeros(REG_CELL_N_FE)
         for (i, group) in enumerate(reg_cell_fe_local)
-            n_supplying[group] += reg_cell_y_local[i]; n_cells[group] += 1
+            n_supplying[group] += reg_cell_n_suppliers_local[i] > 0; n_cells[group] += 1
         end
-        group_has_both = (n_supplying .> 0) .& (n_supplying .< n_cells)
-        estimation_cells = findall(i -> group_has_both[reg_cell_fe_local[i]], eachindex(reg_cell_g_local))
+        informative = BLOCK4_PPML ? (n_supplying .> 0) .& (n_cells .> 1) : (n_supplying .> 0) .& (n_supplying .< n_cells)
+        estimation_cells = findall(i -> informative[reg_cell_fe_local[i]], eachindex(reg_cell_g_local))
         cell_zones = GOOD_R_local[reg_cell_g_local[estimation_cells]]
         for c in 0:N_TAU
             zones_in_category = cell_zones[distance_category_local[cell_zones] .== c]
@@ -769,7 +769,7 @@ if n_tau > 1
     end
     all(diff(_tau_log_knots) .> 0) || error("the knots of the binned τ are not increasing: " *
         "d̄ = $(round.(exp.(_tau_log_knots), digits=1)) km (reference = downstream ZE of the area first).")
-    _log_tau_at_knots = vcat(0.0, -_beta_d_target ./ theta)
+    _log_tau_at_knots = vcat(0.0, -reg_coef_local[1:N_REG] ./ theta)
     _segment_slope  = diff(_log_tau_at_knots) ./ diff(_tau_log_knots)
     let previous = _segment_slope[2] > 0 ? _segment_slope[2] : P_alpha
         push!(_alpha_bin_init, previous, previous)

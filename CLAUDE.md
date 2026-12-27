@@ -2,7 +2,8 @@
 
 The Julia code estimates ONE specification: granular varieties (finite `N_s`),
 comparative advantage at the attraction-area level with `T_ls = T_{a(l)s} · n_ls^κ`,
-the cell-level cloglog extensive margin (block 4 = `[β_d ; β_κ]`), and ONE estimation
+a cell-level Poisson regression of the number of suppliers (block 4 = `[β_d ; β_κ]`;
+cloglog of their presence as a robustness, `--block4=cloglog`), and ONE estimation
 mode: the PSO searches (α, κ) only, and T with the aggregates (χ^L, χ^s, A) is profiled
 out of the search by a joint GE-Sinkhorn inversion (`profile_ge`), with foreign suppliers
 profiled with T: in a sector with a foreign geography one per country (T_ps, seen by buyer r
@@ -26,6 +27,7 @@ names/locations below must not move.
 
 | Date | Files | Summary |
 |------|-------|---------|
+| 2026-12-27 | `model_CP.jl`, `load_parameters.jl`, `main.jl`, `optimizer.jl`, `inference.jl`, `reporting.jl`, `run.sh`, `utils.py`, `report_lib.py`, `model_report.ipynb`, `step_comparison.ipynb`, `README.md`, `test/{test_ppml_newton.jl (new), test_profiling.jl, test_foreign.jl, test_sensitivity.jl, make_synthetic_baseline.py, _fixture_tree.py, test_analysis_granular.py, test_step_comparison.py, files.md}`, `CLAUDE.md` | **Block 4 is a Poisson regression of the NUMBER of suppliers, and Step 1 minimises block 4 alone.** **(1) Poisson** (`--block4=ppml`, default; 6th argument of `main.jl`, const `BLOCK4_PPML`): E[K_ls] = exp(a_g + β_d′x + β_κ ln n_ls), g = sector × area, K_ls = varieties won by the cell (one variety won = one supplier). Fixed effects concentrated out, Newton (`_poisson_newton`); a group enters if it has a supplier and at least two cells, so groups where every cell supplies are kept. Same index as the cloglog (−θα), hence the same priors. The target is computed from `K_ls` of `cells_ls.csv`, by Julia and, independently, by the Python loader (`cell_ppml_fit`, pyfixest, covariance clustered by ZE); no new export. **(2) Robustness** `--block4=cloglog`: the previous specification, targets read from `beta_d_<n>.npy`, `beta_kappa_<n>.npy`. **(3) Folders**: the Poisson run writes to `..._kappa[_nlo1]_ppml_pso/`; the cloglog keeps the old name. Python: `block4="ppml"` is the loader default, pass `"cloglog"` for an older tree. **(4) Step 1** minimised blocks 4–6 with W = I; blocks 5 and 6 are matched by the profile and the bisection up to Monte-Carlo noise and integer jumps, so they only added noise. Both steps now minimise block 4. With three α's it is just identified: with a root, Step 3 returns Step 1's estimate. **(5) Reporting**: the block-4 figure reads 100(exp β − 1) percent of the number of suppliers (AME in pp for the cloglog). **Verified (synthetic data)**: the cloglog option is bit-identical to the previous commit at given parameters; `test_ppml_newton.jl` 600 fits, 0 failures; at N_MAX = 3000, 18/100 failed networks with the cloglog, 0/100 with the Poisson; a small-budget chain through Step 4 has 40/40 and 12/12 usable worlds; Python target = Julia target to 4e-16; `test_profiling.jl`, `test_foreign.jl`, `test_sensitivity.jl` pass; Python gates pass (`test_local_share_dispersion.py` fails as before). `main.jl` itself end to end and the real data not run. The appendix of the paper still describes the cloglog. |
 | 2026-12-27 | `reporting.jl`, `optimizer.jl`, `CLAUDE.md` | **The scores of `report.txt` and `score_history.npy` are the criterion the step minimises.** They were computed on all six blocks with identity weights, whatever the step. `generate_report` and `run_reporting` take `weight_matrix` and `moment_blocks`, passed by `run_optimization` (Step 1: identity on blocks 4–6; Step 3: W on block 4); the report line names the blocks. No estimate changes. **Verified**: on tiny runs of both steps (synthetic tree, plots stubbed) the printed score equals the PSO loss to 1e-9 (Step 1) and exactly (Step 3). |
 | 2026-12-27 | `main.jl`, `optimizer.jl`, `reporting.jl`, `run.sh`, `utils.py`, `README.md`, `model_report.ipynb`, `tests_counterfactuals.ipynb`, `tests_counterfactuals_local.ipynb`, `step_comparison.ipynb`, `test/{_fixture_tree,test_analysis_granular,test_modules,test_step_comparison}.py`, `CLAUDE.md` | **θ̂₁ is read from its own file, the continuum is the N_MAX economy, `relax_n_lo` defaults to true.** **(1) Stale stages**: `main.jl` reads `step1/theta_hat_1.npy` (Steps 2–3 and post-hoc) instead of the last `epoch_k/` on disk, which could belong to a longer previous run; `run_optimization` first deletes the `0/` and `epoch_k/` folders of its own step (`clear_stage_folders`), so `run_reporting`, hence Python's `best_parameters_list.npy`, stacks this run's stages only. `find_last_stage_folder` removed. **(2) Continuum** (`continuum_economy`, `continuum_data`): `n_var` varieties in every sector, by default the run's draw count (`n_draw` of its diagnostics = `N_MAX`), else `N_MAX_BASELINE` = 3000; `simulate_economy` now applies `n_hat` when `theta_plus` is also given (it was ignored, so the 'continuum' was the granular economy); `n_rep` 8 → 2. The stored outputs of test 7 in `tests_counterfactuals.ipynb` are wrong until re-run. **(3) `relax_n_lo` = true** in `run.sh`, the Python loader and the four notebooks (`main.jl` already had it): the default tree is `..._kappa_nlo1_pso/`; pass false to read or launch a run with the lower bound. **Modelling choices recorded (no code)**: with `N_MAX` = 3000, N̂_s may exceed the number of observed suppliers although each variety won is read as one supplier; and the misfit of Ḡ_s(0) in sectors with a very high import share (C26E) is accepted. **Verified**: a 3-stage `run_optimization` in a folder holding 10 older stages keeps its own 3 and its last column is θ̂; new continuum gate in `test_modules.py`; Python gates pass (`test_local_share_dispersion.py` fails as before). `main.jl` end to end and the real data not run. |
 | 2026-12-27 | `model_CP.jl`, `test/test_cloglog_newton.jl` (new), `test/files.md`, `CLAUDE.md` | **The cell cloglog (block 4) is fitted by Newton's method instead of Fisher scoring** (`_cloglog_irls` → `_cloglog_newton`, same arguments and output). Same likelihood, hence the same β̂ wherever Fisher converged. Fisher weights a cell by its EXPECTED information, almost zero for a cell predicted to supply that does not: its steps overshoot and may cycle up to the 100-iteration cap, so the network was dropped (`reg_fail`) although its maximum exists. Newton uses the observed information (≥ 0: the likelihood is concave). **Consequence**: networks and fake worlds that were excluded now enter β̄(μ), Ω̃ and the intervals, so the estimates move: Steps 1–4 to re-run. **Verified (Julia 1.10.5)**: 7 sets of 100 networks on an auto-like synthetic tree (3,000 varieties; N̂_s and ×0.3 to ×0.01): Fisher fails on 3 to 10 networks per set, Newton on none (≤ 8 iterations); where both converge the coefficients agree to 6e-10; the likelihood is never lower; a set takes 20–50 ms against 49–196 ms. New gate `test_cloglog_newton.jl` (zero scores at β̂, 1,000 fits); `test_profiling.jl` (4/4), `test_foreign.jl`, `test_sensitivity.jl` pass. `main.jl` end to end and the real data not run. |
@@ -97,7 +99,7 @@ names/locations below must not move.
 | `run.sh` | launcher (run from the repo's parent dir, next to `baseline_<ind>/`) |
 | `main.jl` | Steps 1–4 + post-hoc; flags `run_step1..4`, `K_loops`, `K_sim`, `K_jac` at the top |
 | `load_parameters.jl` | data → `@everywhere const` globals, moment vector, masks, T init |
-| `model_CP.jl` | draws, `unpack_params`, `solve_network`, cell cloglog (block 4), N̂_s bisection, `compute_moments`, `full_SMM` |
+| `model_CP.jl` | draws, `unpack_params`, `solve_network`, cell Poisson or cloglog (block 4), N̂_s bisection, `compute_moments`, `full_SMM` |
 | `profiling.jl` | closed-form EK prices, `profile_ge` (T + aggregates, Sinkhorn + Newton), `profile_theta` |
 | `optimizer.jl` | PSO over (α, κ), `train_stage`, `run_optimization` (stage 0 + stages in narrowing boxes) |
 | `reporting.jl` | stage dashboard/report, `run_reporting`, `report_granular`, `write_post_hoc` |
@@ -120,7 +122,7 @@ shares, country shares) and blocks 1–3 exactly. Every simulated economy (estim
 fake worlds, post-hoc, Python `simulate_economy`) takes its upper layer (P_sr, P_r, c_r, sector
 spending, sales) at the EXPECTED indices Γ_s Φ_rs^{−1/θ}; only the within-sector split across
 varieties uses the realised prices. The buyers' import shares are not targeted. A particle whose profile does not converge gets `Inf` (never scored at a
-fabricated T). The loss is blocks 4–6 in Step 1 and block 4 in Step 3.
+fabricated T). The loss is block 4 in both steps (W = I, then W = Ω̃⁻¹).
 
 Moment vector (masked): `[labor | industry (S−1) | π_r (R_d−1) | β_d (N_REG) ; β_κ | γ_{s,a} (active, non-ref) | Ḡ_s(0) (S)]`,
 `BLOCK_RANGES` a 6-tuple. Assemble with `moments_to_vec`, never by hand.
@@ -151,7 +153,7 @@ included; target: `G_TARGET` = Ĝ_s(0) of `G_K.csv` as is). Foreign suppliers ar
 of the count. N̂_s ∈ [n_lo_bound, min(N^obs_s/q_s, N_HI_CAP)] by default;
 with `N_MAX` (ENV) > 0, N̂_s ∈ [n_lo_bound, N_MAX] (the data bound is dropped) and N_rho = N_MAX.
 
-## Steps and artefacts (`reporting_<ind>_profiled_aa_gran_kappa[_nlo1]_pso/`)
+## Steps and artefacts (`reporting_<ind>_profiled_aa_gran_kappa[_nlo1][_ppml]_pso/`, `_ppml` unless `--block4=cloglog`)
 
 - `step1/`: stages `0/`, `epoch_k/k/` (best_params, dashboard, report.txt),
   `theta_hat_1.npy`, `best_simulated_moments.npy`, `granular_diagnostics.npz`, post-hoc files.
@@ -185,8 +187,9 @@ with `N_MAX` (ENV) > 0, N̂_s ∈ [n_lo_bound, N_MAX] (the data bound is dropped
 - Ḡ_s(0) counts French regions only (no foreign supplier is observed at the firm level);
   imports shape it through p_l only. `N_MAX` sets the draw count: the default (≈ max N^obs/(1 − f̂)) biased Ḡ_s(0) on the
   synthetic tree; check the worlds' mean residual of G when choosing it.
-- Block 4's reference is the downstream ZE of each area: at most one cell per sector × AA
+- With `--block4=cloglog`, block 4's reference is the downstream ZE of each area: at most one cell per sector × AA
   group, and it supplies in most networks. A network where every kept reference cell
   supplies can be quasi-separated, and its fit then fails (`reg_fail`; such a fake world is
   excluded). Most failures reported before 2026-12-27 were Fisher scoring not converging.
+  The Poisson fails only if a distance category has no supplier in the kept groups.
   Watch the load line "data supply rate of the reference cells" and `reg_fail`.

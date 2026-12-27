@@ -203,7 +203,7 @@ the aggregates (χ^L, χ^s, A) are profiled at every particle (`profile_theta`).
 - `fresh`: `true` searches the whole box (α within `alpha_box` of its prior, κ in `[KAPPA_LO, KAPPA_HI]`); `false` a box around `start` set by `tightness`.
 - `tightness`: t ∈ (0, 1], how narrow the box around `start` is: `[α·t, α/t]` and `κ ± (1 − t)·(KAPPA_HI − KAPPA_LO)/2`, both clipped to the whole box, so a larger t narrows the box; ignored when `fresh`.
 - `weight_matrix`: the weighting matrix of the loss; `nothing` means `Weight_matrix_custom` (the identity).
-- `moment_blocks`: the moment blocks that enter the loss (`[4, 5, 6]` in Step 1, `[4]` in Step 3).
+- `moment_blocks`: the moment blocks that enter the loss (`[4]` in both steps).
 
 # Returns
 - `best_params`: the full level vector `[χ^L | χ^s | A | α | κ | T]` at the best particle, profiled there.
@@ -215,7 +215,7 @@ function train_stage(n_particles::Int, max_iter::Int;
                      fresh::Bool = false,
                      tightness::Real = 0.9,
                      weight_matrix::Union{Nothing, AbstractMatrix} = nothing,
-                     moment_blocks::Union{Nothing, Vector{Int}} = [4, 5, 6])
+                     moment_blocks::Union{Nothing, Vector{Int}} = [4])
     alpha0, kappa0 = start[alpha_range()], unpack_kappa(start)
     box_lo, box_hi = alpha_box(TAU_PRIOR !== nothing ? TAU_PRIOR : alpha0)
 
@@ -290,7 +290,7 @@ loops stop when the parameters move by less than 1e-6 between consecutive stages
 - `start`: the full level vector the search starts from (its (α, κ) is the warm-start particle).
 - `fresh_start`: `true` (Step 1) searches the whole box at stage 0; `false` (Step 3) a box of tightness 0.5 around `start`.
 - `weight_matrix`: the weighting matrix of the loss; `nothing` means the identity.
-- `loss_blocks`: the moment blocks in the loss. Step 1 uses `[4, 5, 6]`: blocks 1–3 and γ are matched by the profile; the SIMULATED blocks 1–3 equal it exactly (the upper layer of `solve_network` is at the expected indices) and the simulated γ differs from it by the Monte-Carlo error of the within-sector split. Step 3 uses `[4]` with the fake-world W.
+- `loss_blocks`: the moment blocks in the loss, block 4 alone in both steps. Blocks 1–3 and γ (block 5) are matched by the profile and Ḡ_s(0) (block 6) by the choice of N_s at every (α, κ): what is left in blocks 5 and 6 is simulation noise, the integer N_s or a sector the model cannot fit, none of which identifies (α, κ).
 - `output_subfolder`: the step folder under `output_folder`.
 - `max_loop`: the maximum number of stages after stage 0.
 - `n_particles`: the swarm size, which should be a multiple of `nworkers()`.
@@ -303,7 +303,7 @@ loops stop when the parameters move by less than 1e-6 between consecutive stages
 function run_optimization(; start::Vector{Float64},
                           fresh_start::Bool = true,
                           weight_matrix::Union{Nothing, AbstractMatrix} = nothing,
-                          loss_blocks::Vector{Int} = [4, 5, 6],
+                          loss_blocks::Vector{Int} = [4],
                           output_subfolder::String = "step1",
                           max_loop::Int = 20,
                           n_particles::Int = 98,

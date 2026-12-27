@@ -127,7 +127,7 @@ function generate_report(folder::String, params::Vector{Float64}; variable::Stri
             @printf(io, "%-10s Empirical: %8.3f | Simulated: %8.3f\n", SECTOR_NAMES[s], agg_industry_share[s], simulated[2][s])
         end
         print(io, foreign_supplier_table(params, simulated[5]))
-        println(io, "\n>> Block 4 — cell-level cloglog:")
+        println(io, "\n>> Block 4 — cell-level $(BLOCK4_PPML ? "Poisson regression of the number of suppliers" : "cloglog"):")
         for (i, lab) in enumerate(REG_COEF_LABELS)
             @printf(io, "%-10s Empirical: %8.3f | Simulated: %8.3f\n", lab, reg_coef[i], simulated[4][i])
         end
@@ -256,7 +256,7 @@ function report_granular(theta::Vector{Float64}, folder::String; industry::Strin
                  "G0_fit" => Float64.(granular.G0), "G0_target" => Float64.(collect(G_TARGET)),
                  "n_draw" => [Float64(granular.n_draw)],
                  "N_count" => Float64.(granular.N_count), "q_hat" => Float64.(granular.q_hat),
-                 "reg_coef_model" => Float64.(granular.reg_coef), "reg_coef_sd_reps" => Float64.(granular.reg_sd),
+                 "reg_coef_target" => Float64.(collect(reg_coef)), "reg_coef_model" => Float64.(granular.reg_coef), "reg_coef_sd_reps" => Float64.(granular.reg_sd),
                  "reg_coef_expected" => Float64.(granular.beta_expected),
                  "reg_fail" => [Float64(granular.reg_fail)], "EK" => Float64.(granular.EK)))
         return granular

@@ -86,8 +86,8 @@ One fake world at `theta`: a single network with `N_hat[s]` varieties per sector
 (i.i.d. draws, weight `1/N̂_s`, rows past `N̂_s` padded at u = 0.5 with weight zero) and
 the statistics computed on it as on the real data:
 
-  * `beta`  — the cell cloglog of `has_sup_ls = 1{cell l wins one of the N̂_s varieties
-              for at least one buyer}`: ONE network, ONE fit (`ok = false` if it fails);
+  * `beta`  — block 4 on the number of the N̂_s varieties each cell wins for at least one
+              buyer (`cell_block4_beta`): ONE network, ONE fit (`ok = false` if it fails);
   * `G`     — per sector, the share of cells hosting no supplier;
   * `gamma` — the shares of total purchases by area, and each foreign supplier's share on
               its column (global or country), summing to one per sector (the form
@@ -108,17 +108,17 @@ function draw_world(theta::AbstractVector, N_hat::Vector{Int}, seed::Integer)
         u_draws_world[(n_varieties + 1):N_max, g] .= 0.5
     end
     network = solve_network(theta; u_draws = u_draws_world, sample_weights = weights_world)
-    supplies = falses(n_good)
+    n_suppliers = zeros(n_good)
     @inbounds for g in 1:n_good
-        supplies[g] = any(view(network.linkages_flat, 1:N_hat[GOOD_S[g]], g))
+        n_suppliers[g] = count(!=(0), view(network.linkages_flat, 1:N_hat[GOOD_S[g]], g))
     end
-    beta, ok = cell_cloglog_beta(Float64[supplies[g] for g in REG_CELL_G])
+    beta, ok = cell_block4_beta(n_suppliers[REG_CELL_G])
     # Ḡ_s(0) as in the data target: the share of the French cells without a buyer.
     G = zeros(S)
     for s in 1:S
         cells = CELLS_OF_SECTOR[s]
         isempty(cells) && continue
-        G[s] = count(g -> !supplies[g], cells) / length(cells)
+        G[s] = count(g -> n_suppliers[g] == 0, cells) / length(cells)
     end
     X_ls = zeros(R, S)
     X_s = copy(network.X_F_flat)                         # total purchases: imports + areas
@@ -199,7 +199,7 @@ end
     simulate_beta(params, G_target, sim) -> (beta, N_hat, n_fail)
 
 Block 4 at `params` on a world's simulator: one Ricardian solve, `N̂_s` calibrated on
-the world's empty-cell shares `G_target`, then the cell cloglog averaged over the
+the world's empty-cell shares `G_target`, then the cell regression averaged over the
 simulator's networks.
 """
 function simulate_beta(params::AbstractVector, G_target::AbstractVector, sim)
@@ -209,7 +209,7 @@ function simulate_beta(params::AbstractVector, G_target::AbstractVector, sim)
     n_draws = size(linkages, 1)
     N_hat, _ = concentrate_N_s(vec(sum(linkages; dims = 1)), n_draws; target = G_target,
                                q = french_variety_share(linkages))
-    beta, n_fail, _ = cell_cloglog_moment(linkages, N_hat; perms = sim.perms)
+    beta, n_fail, _ = cell_block4_moment(linkages, N_hat; perms = sim.perms)
     return beta, N_hat, n_fail
 end
 

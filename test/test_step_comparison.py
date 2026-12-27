@@ -27,6 +27,7 @@ def run_notebook(base):
     source = "\n".join("".join(c["source"]) for c in cells if c["cell_type"] == "code")
     assert 'BASE = ".."' in source and 'INDUSTRY = "auto"' in source
     source = source.replace('BASE = ".."', f"BASE = {base!r}").replace('INDUSTRY = "auto"', 'INDUSTRY = "test"')
+    source = source.replace('BLOCK4 = "ppml"', 'BLOCK4 = "cloglog"')
     namespace = {"display": lambda table: None}
     printed = io.StringIO()
     cwd = os.getcwd()

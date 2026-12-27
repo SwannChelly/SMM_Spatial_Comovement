@@ -25,6 +25,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 import matplotlib as mpl
 import matplotlib.patheffects as pe
+import pyfixest as pf
 
 try:
     import geopandas as gpd
@@ -342,11 +343,12 @@ MU_DIRS = {1: ("step1", "step2"), 2: ("step3", "step3")}
 
 def reporting_folder(industry, base="..", profile_T=True, ca_level="aa",
                      granular=True, relax_n_lo=True, optimizer="pso",
-                     kappa=True):
+                     kappa=True, block4="ppml"):
     """Reproduce main.jl's output_folder naming exactly.
 
-    The current Julia code estimates one specification and names its tree
-    `reporting_<ind>_profiled_aa_gran_kappa[_nlo1]_pso`. `kappa=False`
+    The current Julia code names its tree `reporting_<ind>_profiled_aa_gran_kappa[_nlo1][_ppml]_pso`:
+    `block4="ppml"` (Poisson on the number of suppliers, the main specification) or
+    "cloglog" (robustness, and every run before the Poisson one). `kappa=False`
     rebuilds the pre-kappa name (`..._gran[_nlo1]_pso`), whose parameter and moment
     layouts this loader no longer reads -- it is kept only so the error is a clear
     layout mismatch rather than a missing folder.
@@ -357,6 +359,9 @@ def reporting_folder(industry, base="..", profile_T=True, ca_level="aa",
     name += "_gran" if granular else ""
     name += "_kappa" if (kappa and granular) else ""
     name += "_nlo1" if (relax_n_lo and granular) else ""
+    if block4 not in ("ppml", "cloglog"):
+        raise ValueError(f"block4 must be 'ppml' or 'cloglog', got {block4!r}")
+    name += "_ppml" if (block4 == "ppml" and kappa and granular) else ""
     name += f"_{optimizer}"
     return Path(base) / name
 
@@ -574,7 +579,7 @@ def resolve_parts(parts):
 
 def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
                        granular=True, relax_n_lo=True, optimizer="pso", K=-1,
-                       k_max=None, parts=None, kappa=True):
+                       k_max=None, parts=None, kappa=True, block4="ppml"):
     """
     Load everything the granular / attraction-area reporting needs.
 
@@ -585,6 +590,8 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
                             parameters (mu_2, the efficient estimate).
     K        : int          which stage column of best_simulated_moments to read
                             (-1 = the last, i.e. the final stage of the step).
+    block4   : str          "ppml" (Poisson on the number of suppliers) or "cloglog"
+                            (robustness): which run tree, and which data target.
     parts    : iterable     which optional blocks to read. `None` (the default) reads
                             everything, as this function always did. Naming a subset
                             makes the loader SPECIALISED: a part that is not asked for
@@ -643,17 +650,17 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     input_folder = Path(base) / f"baseline_{industry}"
     folder = reporting_folder(industry, base=base, profile_T=profile_T, ca_level=ca_level,
                               granular=granular, relax_n_lo=relax_n_lo, optimizer=optimizer,
-                              kappa=kappa)
+                              kappa=kappa, block4=block4)
     if not folder.exists():
         found = sorted(file_path.name for file_path in Path(base).glob(f"reporting_{industry}_*") if file_path.is_dir())
         hint = ("existing trees for this industry: " + ", ".join(found)) if found else \
                f"no reporting_{industry}_* tree under {Path(base).resolve()}"
         raise FileNotFoundError(f"run folder {folder} not found — {hint}. Set relax_n_lo "
-                                "(_nlo1) to the flag the run was "
+                                "(_nlo1) and block4 (_ppml) to the flags the run was "
                                 "launched with; a tree without _kappa is pre-kappa and not readable.")
 
-    # n_reg_coef.npy holds the block-4 SPECIFICATION, which also names the input files
-    # (beta_d_<coef_spec>.npy): 1 = ln d, 4 = the distance categories against the downstream
+    # n_reg_coef.npy holds the block-4 SPECIFICATION, which also names the cloglog's input
+    # files (beta_d_<coef_spec>.npy): 1 = ln d, 4 = the distance categories against the downstream
     # ZE of the area. `n_coef` is the number of DISTANCE coefficients (1 or 3), Julia's N_REG.
     coef_spec = int(np.load(folder / "n_reg_coef.npy"))
     if coef_spec not in N_DISTANCE_COEF:
@@ -685,27 +692,6 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     emp_pi_r = X_dr["X_dr"].values[N_downstream != 0].astype(float)
     emp_pi_r = emp_pi_r / emp_pi_r.sum()
 
-    # Block 4 = [beta_d (n_coef) ; beta_kappa (1)]: the CELL-level cloglog of has_sup on
-    # the distance regressor(s) and ln n_ls, sector x AA fixed effect -- the same files
-    # load_parameters.jl reads, in the same order.
-    beta_d = np.load(input_folder / f"beta_d_{coef_spec}.npy").astype(float).ravel()
-    beta_kappa = np.load(input_folder / f"beta_kappa_{coef_spec}.npy").astype(float).ravel()
-    if beta_d.size != n_coef or beta_kappa.size != 1:
-        raise ValueError(f"beta_d_{coef_spec}.npy has {beta_d.size} entries (expected {n_coef}) "
-                         f"and beta_kappa_{coef_spec}.npy {beta_kappa.size} (expected 1)")
-    reg_coef = np.concatenate([beta_d, beta_kappa])
-    # Sampling covariance of the DATA estimate of block 4 (cluster-robust by ZE, from the
-    # data notebook's statsmodels fit), same order. Optional: Julia never reads it, it
-    # only gives the empirical point its interval in the figures.
-    reg_coef_cov_path = input_folder / f"beta_cov_{coef_spec}.npy"
-    reg_coef_cov = None
-    if reg_coef_cov_path.exists():
-        reg_coef_cov = np.load(reg_coef_cov_path).astype(float)
-        if reg_coef_cov.shape != (reg_coef.size, reg_coef.size):
-            raise ValueError(f"{reg_coef_cov_path.name} is {reg_coef_cov.shape}, "
-                             f"expected {(reg_coef.size, reg_coef.size)} ([beta_d ; beta_kappa])")
-    reg_coef_labels = (list(DISTANCE_CATEGORY_LABELS) if coef_spec == 4 else ["ln d"]) + ["ln n"]
-
     # ------------------------------------------------- attraction-area mapping
     AA_link = np.load(input_folder / "attraction_area_linkages.npy")   # (R, R_downstream)
     if AA_link.shape[0] != R:
@@ -726,6 +712,32 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     for s in range(S):
         AA_ACTIVE[s, aa_of_ze[supplier_cells[s]]] = True
     CELL_MASK = (filter_N_upstream == 1) & AA_ACTIVE[:, aa_of_ze]
+
+    # Block 4 = [beta_d (n_coef) ; beta_kappa (1)]: the CELL-level regression on the distance
+    # regressor(s) and ln n_ls, sector x AA fixed effect, and its sampling covariance
+    # (clustered by ZE), which Julia never reads: it gives the empirical point its interval.
+    if block4 == "ppml":
+        # Poisson of the number of suppliers, estimated here from cells_ls.csv, as
+        # load_parameters.jl computes its own target.
+        reg_coef, reg_coef_cov = cell_ppml_fit(reg_cell_sample(
+            {"input_folder": input_folder, "S": S, "R": R, "CELL_MASK": CELL_MASK, "aa_of_ze": aa_of_ze,
+             "N_downstream": N_downstream, "n_AA": n_AA, "block4": block4}), n_coef)
+    else:
+        # Cloglog of has_sup: the files of the data notebook, as load_parameters.jl reads them.
+        beta_d = np.load(input_folder / f"beta_d_{coef_spec}.npy").astype(float).ravel()
+        beta_kappa = np.load(input_folder / f"beta_kappa_{coef_spec}.npy").astype(float).ravel()
+        if beta_d.size != n_coef or beta_kappa.size != 1:
+            raise ValueError(f"beta_d_{coef_spec}.npy has {beta_d.size} entries (expected {n_coef}) "
+                             f"and beta_kappa_{coef_spec}.npy {beta_kappa.size} (expected 1)")
+        reg_coef = np.concatenate([beta_d, beta_kappa])
+        reg_coef_cov_path = input_folder / f"beta_cov_{coef_spec}.npy"        # optional
+        reg_coef_cov = None
+        if reg_coef_cov_path.exists():
+            reg_coef_cov = np.load(reg_coef_cov_path).astype(float)
+            if reg_coef_cov.shape != (reg_coef.size, reg_coef.size):
+                raise ValueError(f"{reg_coef_cov_path.name} is {reg_coef_cov.shape}, "
+                                 f"expected {(reg_coef.size, reg_coef.size)} ([beta_d ; beta_kappa])")
+    reg_coef_labels = (list(DISTANCE_CATEGORY_LABELS) if coef_spec == 4 else ["ln d"]) + ["ln n"]
 
     # gamma target at the AA level: sum over EVERY cell of the area, controls included
     emp_gamma_aa = np.zeros((S, n_AA))                                 # (S, n_AA)
@@ -1229,7 +1241,7 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
         "epsilon": epsilon, "agg_labor_share": agg_labor_share,
         "agg_industry_share": agg_industry_share, "emp_pi_r": emp_pi_r,
         "reg_coef": reg_coef, "reg_coef_labels": reg_coef_labels, "reg_coef_cov": reg_coef_cov,
-        "beta_d": beta_d, "beta_kappa": float(beta_kappa[0]), "log_n_ls": log_n_ls,
+        "beta_d": reg_coef[:n_coef], "beta_kappa": float(reg_coef[-1]), "block4": block4, "log_n_ls": log_n_ls,
         "G_target": G_target,
         "N_supplier_s": N_supplier_s,
         # the WHOLE empirical count curve, Pr(K_ls <= K) by (sector, K); only the
@@ -1478,17 +1490,18 @@ def distance_category(distance, is_area_downstream_ze):
     return np.where(np.asarray(is_area_downstream_ze, bool), 0, category)
 
 
-def reg_cell_sample(data, drop_constant_groups=True):
+def reg_cell_sample(data, drop_uninformative_groups=True):
     """
-    The regression set A of block 4, rebuilt as `load_parameters.jl` SECTION 10 builds
+    The regression set A of block 4, rebuilt as `load_parameters.jl` SECTION 6 builds
     `REG_CELL_*`: simulated cells (CELL_MASK) with a has_sup entry in cells_ls.csv and
     d > 0, d the distance to the nearest downstream region, the distance category of the
     cell (`distance_category`: 0 = the downstream ZE of its area, the reference) or ln d
     when n_coef = 1, ln n_ls, and the sector x attraction-area group.
 
-    With `drop_constant_groups`, groups without variation in the data y are dropped (the
-    cloglog drops them; their fixed effect would be infinite): the data estimation sample.
-    Returns a DataFrame, one row per cell (columns s, ze, group, y, dist, bin, log_d, log_n).
+    With `drop_uninformative_groups`, the groups that carry no information are dropped: no
+    supplier or a single cell under `data["block4"] == "ppml"`, no variation in y for the
+    cloglog. Returns a DataFrame, one row per cell (columns s, ze, group, y = 1{K > 0},
+    n_suppliers = K, dist, bin, log_d, log_n).
     """
     input_folder = data["input_folder"]
     S, R = data["S"], data["R"]
@@ -1502,7 +1515,10 @@ def reg_cell_sample(data, drop_constant_groups=True):
     sector_index_of = {k: i for i, k in enumerate(sector_keys)}
     ze_index_of = {k: i for i, k in enumerate(ze_keys)}
     y = np.full((S, R), np.nan)
+    n_suppliers = np.full((S, R), np.nan)
     log_n = np.zeros((S, R))
+    if data["block4"] == "ppml" and "K_ls" not in cells_df:
+        raise ValueError("cells_ls.csv has no K_ls column: the Poisson regression needs the number of suppliers.")
     sector_index = cells_df["A129"].astype(str).map(sector_index_of)
     ze_index = cells_df["ze2010"].map(_ze_key).map(ze_index_of)
     ok = sector_index.notna() & ze_index.notna()
@@ -1510,6 +1526,8 @@ def reg_cell_sample(data, drop_constant_groups=True):
     keep = CELL_MASK[sector_index, ze_index]
     sector_index, ze_index = sector_index[keep], ze_index[keep]
     y[sector_index, ze_index] = cells_df.loc[ok, "has_sup"].to_numpy(float)[keep]
+    if "K_ls" in cells_df:
+        n_suppliers[sector_index, ze_index] = cells_df.loc[ok, "K_ls"].to_numpy(float)[keep]
     log_n[sector_index, ze_index] = np.log(cells_df.loc[ok, "n_ls"].to_numpy(float)[keep])
 
     distances = np.load(input_folder / "distances.npy")[:R, :R]
@@ -1528,13 +1546,33 @@ def reg_cell_sample(data, drop_constant_groups=True):
     in_sample = (distance[cell_ze] > 0) & np.isfinite(y[cell_sector, cell_ze])
     cell_sector, cell_ze = cell_sector[in_sample], cell_ze[in_sample]
     sample = pd.DataFrame({"s": cell_sector, "ze": cell_ze, "group": cell_sector * (area_of_ze.max() + 1) + area_of_ze[cell_ze],
-                           "y": y[cell_sector, cell_ze], "dist": distance[cell_ze], "bin": category[cell_ze],
+                           "y": y[cell_sector, cell_ze], "n_suppliers": n_suppliers[cell_sector, cell_ze], "dist": distance[cell_ze], "bin": category[cell_ze],
                            "log_d": np.log(distance[cell_ze]), "log_n": log_n[cell_sector, cell_ze]})
-    if drop_constant_groups:
-        group_mean_y = sample.groupby("group")["y"].transform("mean")
-        sample = sample[(group_mean_y > 0) & (group_mean_y < 1)].reset_index(drop=True)
+    if drop_uninformative_groups:
+        cells_of_group = sample.groupby("group")["y"]
+        group_mean_y = cells_of_group.transform("mean")
+        informative = (cells_of_group.transform("size") > 1) if data["block4"] == "ppml" else (group_mean_y < 1)
+        sample = sample[(group_mean_y > 0) & informative].reset_index(drop=True)
     sample["group"] = pd.factorize(sample["group"])[0]
     return sample
+
+
+def cell_ppml_fit(sample, n_coef):
+    """
+    Block 4 of the main specification on the data: Poisson regression of the number of
+    suppliers of a cell on its distance (ln d, or the categories against the downstream ZE)
+    and ln n_ls, sector x area fixed effect. Returns `(beta, cov)` in the order
+    [beta_d ; beta_kappa], the covariance clustered by ZE.
+    """
+    if n_coef == 1:
+        distance_terms = ["log_d"]
+    else:
+        distance_terms = [f"category_{c}" for c in range(1, n_coef + 1)]
+        sample = sample.assign(**{f"category_{c}": (sample["bin"] == c).astype(float) for c in range(1, n_coef + 1)})
+    terms = distance_terms + ["log_n"]
+    fit = pf.fepois(f"n_suppliers ~ {' + '.join(terms)} | group", data=sample, vcov={"CRV1": "ze"}, iwls_tol=1e-10)
+    order = [fit._coefnames.index(term) for term in terms]
+    return fit.coef()[terms].to_numpy(float), np.asarray(fit._vcov, float)[np.ix_(order, order)]
 
 
 def tau_log_knots(data):
