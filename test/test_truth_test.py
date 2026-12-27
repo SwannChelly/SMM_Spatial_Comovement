@@ -1,7 +1,7 @@
 """Gate for the display of the truth test (`report_lib.load_truth_test`, `plot_truth_test`,
 `truth_test.ipynb`). Reads files in the format of `truth_test.jl`; Julia is not run.
 """
-import contextlib, io, json, os, sys, tempfile
+import contextlib, io, json, os, shutil, sys, tempfile
 import matplotlib
 matplotlib.use("Agg")
 import numpy as np
@@ -76,12 +76,42 @@ with tempfile.TemporaryDirectory() as base:
 
     cells = json.load(open(os.path.join(ROOT, "truth_test.ipynb"), encoding="utf-8"))["cells"]
     source = "\n".join("".join(c["source"]) for c in cells if c["cell_type"] == "code")
-    source = source.replace('BASE = ".."', f"BASE = {base!r}").replace('INDUSTRY = "auto"', 'INDUSTRY = "test"')
-    with contextlib.redirect_stdout(io.StringIO()):
-        exec(compile(source, "truth_test.ipynb", "exec"), {})
+    source = source.replace('BASE = ".."', f"BASE = {base!r}")
     figures = ("p_values", "intervals", "outcome_curves", "amplification", "distance_km", "local_share_200km")
-    check("the notebook runs and saves its six figures",
-          all((folder / f"truth_test_{name}_test.pdf").exists() for name in figures))
+
+
+    def run_notebook(notebook_source):
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            try:
+                exec(compile(notebook_source, "truth_test.ipynb", "exec"), {})
+            except AssertionError as error:
+                print(error)
+        return printed.getvalue()
+
+
+    def saved_figures(industry):
+        return sum((industry_folders[industry] / f"truth_test_{name}_{industry}.pdf").exists() for name in figures)
+
+
+    industry_folders = {industry: reporting_folder(industry, base=base) / "step3" / "truth_test"
+                        for industry in ("auto", "aero")}
+    shutil.copytree(folder, industry_folders["auto"])
+    printed = run_notebook(source)
+    check("with one industry computed, the notebook plots it and names the other",
+          saved_figures("auto") == 6 and "Aerospace left out" in printed)
+    shutil.copytree(folder, industry_folders["aero"])
+    printed = run_notebook(source)
+    check("with both computed, six figures for each", saved_figures("aero") == 6 and "left out" not in printed)
+
+    # A stand-in for Julia that prints its industry and fails on the first one.
+    fake_julia = os.path.join(base, "julia")
+    with open(fake_julia, "w") as script:
+        script.write('#!/bin/sh\necho "computing $2"\n[ "$2" = aero ]\n')
+    os.chmod(fake_julia, 0o755)
+    os.environ["PATH"] = base + os.pathsep + os.environ["PATH"]
+    printed = run_notebook(source.replace("RUN_JULIA = []", 'RUN_JULIA = ["auto", "aero"]'))
+    check("both industries are launched in order, and a failure of the first is reported at the end",
+          0 <= printed.find("computing auto") < printed.find("computing aero") < printed.find("stopped on ['auto']"))
 
 
 print("ALL GATES PASS" if failures == 0 else f"{failures} GATE(S) FAILED")
