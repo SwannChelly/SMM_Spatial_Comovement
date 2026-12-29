@@ -6,9 +6,9 @@
 #     julia -p 3 SMM_Spatial_Comovement/test/test_sensitivity.jl syn [n_coef]
 #
 #   (1) DETERMINISM: the estimation-draw Jacobian is a function of θ (two runs agree).
-#   (2) STRUCTURAL ZEROS: the N_s columns are exactly zero outside blocks 4 and 6 (the
+#   (2) STRUCTURAL ZEROS: the N_s columns are exactly zero outside blocks 5 and 6 (the
 #       value blocks use the full draw set), and the aggregate columns exactly zero on
-#       blocks 4 and 6 (with wages ≡ 1 the aggregates do not change who wins).
+#       blocks 5 and 6 (with wages ≡ 1 the aggregates do not change who wins).
 #   (3) PROFILES: the point at the estimate reproduces the base moments on the
 #       estimation draws (α, κ: T re-inverted at θ̂ is θ̂'s own T*), and Ḡ_s(0) is
 #       strictly decreasing along the N_s grid.
@@ -19,6 +19,7 @@ using Distributed
 const REPO = normpath(joinpath(@__DIR__, ".."))
 @everywhere include(joinpath($REPO, "model_CP.jl"))
 @everywhere include(joinpath($REPO, "profiling.jl"))
+@everywhere include(joinpath($REPO, "optimizer.jl"))
 @everywhere include(joinpath($REPO, "inference.jl"))
 @everywhere include(joinpath($REPO, "sensitivity.jl"))
 
@@ -27,6 +28,7 @@ n_coef          = length(ARGS) >= 2 ? parse(Int, ARGS[2]) : 4
 n_tau           = 1
 n_rho_inference = 1000
 relax_n_lo      = false
+regression      = get(ENV, "REGRESSION", "ppml")
 input_folder    = get(ENV, "INPUT_FOLDER", "./baseline_$industry")
 output_folder   = mktempdir()
 include(joinpath(REPO, "load_parameters.jl"))
@@ -51,11 +53,11 @@ for (b, rg) in enumerate(BLOCK_RANGES); block_of_moment[rg] .= b; end
 columns = sens_columns(theta_vec)
 N_columns = findall(c -> c.kind === :N, columns)
 aggregate_columns = findall(c -> c.kind === :aggregate, columns)
-outside_blocks_4_6 = findall(b -> !(b in (4, 6)), block_of_moment)
-in_blocks_4_6  = findall(b -> b in (4, 6), block_of_moment)
-check("N_s columns exactly zero outside blocks 4 and 6", all(jacobian_run1.J_est[outside_blocks_4_6, N_columns] .== 0))
+outside_blocks_5_6 = findall(b -> !(b in (5, 6)), block_of_moment)
+in_blocks_5_6  = findall(b -> b in (5, 6), block_of_moment)
+check("N_s columns exactly zero outside blocks 5 and 6", all(jacobian_run1.J_est[outside_blocks_5_6, N_columns] .== 0))
 check("N_s columns move Ḡ_s(0)", all(any(jacobian_run1.J_est[collect(BLOCK_RANGES[6]), j] .!= 0) for j in N_columns))
-check("aggregate columns exactly zero on blocks 4 and 6", all(jacobian_run1.J_est[in_blocks_4_6, aggregate_columns] .== 0))
+check("aggregate columns exactly zero on blocks 5 and 6", all(jacobian_run1.J_est[in_blocks_5_6, aggregate_columns] .== 0))
 check("every column finite on the estimation draws", all(isfinite, jacobian_run1.J_est))
 
 println("\n(3) Profiles")

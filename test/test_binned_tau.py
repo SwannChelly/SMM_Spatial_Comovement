@@ -4,13 +4,13 @@
 off `sourcing_geometry` instead of writing `alpha * log d`. This gate checks the port
 against a line-by-line transcription of the Julia loop, the knots against
 `load_parameters.jl`'s formula, and then the properties every consumer relies on, on a
-real (fixture) run tree with N_TAU = 3 (block-4 specification 4):
+real (fixture) run tree with N_TAU = 3 (block-5 specification 4):
 
   1. `log_tau` == the Julia loop, for K = 1, 3, 4, below the first knot and beyond the last;
   2. continuity, and d log tau / d log d == `tau_elasticity` (the segment's alpha_k);
   3. homogeneity of degree one in the alpha vector; alpha = 0 (scalar) is tau == 1;
   4. `tau_log_knots` == mean ln d of each distance category (0 = the downstream ZE of the
-     area) over the data estimation sample of block 4;
+     area) over the data estimation sample of block 5;
   5. equal alpha_k reproduce the power law's geometry and the SAME realised winners;
   6. `No trade cost` sets every segment to zero, in the geometry and in the economy;
   7. the closed-form identities still close under binned tau (variance split, distance

@@ -801,15 +801,89 @@ function solve_network(params; u_draws::Matrix{Float64},
                            mu = mu, P = P_agg))
 end
 
-##################### Block 4: the cell-level cloglog ###################
+##################### Block 5: the cell-level regression ###################
 #
-# Data: one cloglog per (sector, ZE) cell of the regression set 𝒜, has_sup on the
-# distance regressor(s) and ln n_ls, sector × AA fixed effect, groups without variation
-# dropped. Model: the same statistic averaged over R_CELL_REG networks, network j being
-# the first N̂_s entries of a fixed random permutation of the m simulated varieties
-# (nested in N), y_ls = 1{cell l wins one of them for at least one buyer} — exactly
-# `linkages_flat`. Averaging the statistic (not the statistic of the average) matches a
-# data moment computed on ONE network.
+# Data: one regression over the (sector, ZE) cells of the regression set 𝒜, on the distance
+# regressor(s) and ln n_ls, with a sector × AA fixed effect. The outcome is K_ls, the number
+# of suppliers of the cell, by Poisson (REGRESSION_PPML, the main specification), or 1{K_ls > 0}
+# by cloglog (robustness). Model: the same statistic averaged over R_CELL_REG networks,
+# network j being the first N̂_s entries of a fixed random permutation of the m simulated
+# varieties (nested in N), K_ls the number of them that cell l wins for at least one buyer
+# (`linkages_flat`): one variety won is one supplier. Averaging the statistic (not the
+# statistic of the average) matches a data moment computed on ONE network.
+
+"""
+    _poisson_newton(y, X, group_rows; max_iter=100, tol=1e-9, iters_out) -> β
+
+Poisson regression E[y] = exp(Xβ + a_fe) with one fixed effect, by Newton's method. `y`
+(n), `X` (n × k), `group_rows` the rows of each fixed-effect group (`build_fe_group_rows`).
+The fixed effects have a closed form given β, so β maximises the concentrated likelihood
+    Σ_g [ Σ_{i∈g} y_i x_i'β − Y_g log Σ_{i∈g} exp(x_i'β) ],     Y_g = Σ_{i∈g} y_i,
+which is concave. A group without any supplier (Y_g = 0) or with one cell drops out by
+itself; a group where every cell supplies is informative. A step that lowers the
+likelihood is halved. `iters_out` receives the iteration count.
+"""
+function _poisson_newton(y::AbstractVector{<:Real}, X::AbstractMatrix{<:Real},
+                         group_rows::Vector{Vector{Int}}; max_iter::Int = 100, tol::Float64 = 1e-9,
+                         iters_out::Union{Nothing,Base.RefValue{Int}} = nothing)
+    n, k = size(X)
+    rows_of_group = [rows for rows in group_rows if length(rows) > 1 && sum(i -> y[i], rows) > 0]
+    group_total = [sum(i -> Float64(y[i]), rows) for rows in rows_of_group]
+    share = Vector{Float64}(undef, n)                      # exp(x'β) over its group sum
+    x_mean = Vector{Float64}(undef, k)
+
+    # Concentrated log-likelihood at β; fills `share`.
+    function log_likelihood!(beta)
+        X_beta = X * beta
+        value = 0.0
+        @inbounds for (group, rows) in enumerate(rows_of_group)
+            largest = maximum(i -> X_beta[i], rows)
+            group_sum = 0.0
+            for i in rows
+                share[i] = exp(X_beta[i] - largest); group_sum += share[i]
+                value += y[i] * X_beta[i]
+            end
+            for i in rows
+                share[i] /= group_sum
+            end
+            value -= group_total[group] * (largest + log(group_sum))
+        end
+        return value
+    end
+
+    beta = zeros(k)
+    likelihood = log_likelihood!(beta)
+    iterations = 0
+    for _ in 1:max_iter
+        iterations += 1
+        # 1) Score and information: within-group deviations weighted by the predicted shares.
+        score = zeros(k); information = zeros(k, k)
+        @inbounds for (group, rows) in enumerate(rows_of_group)
+            total = group_total[group]
+            for a in 1:k
+                x_mean[a] = sum(i -> share[i] * X[i, a], rows)
+            end
+            for i in rows, a in 1:k
+                score[a] += y[i] * (X[i, a] - x_mean[a])
+                for b in 1:a
+                    information[a, b] += total * share[i] * (X[i, a] - x_mean[a]) * (X[i, b] - x_mean[b])
+                end
+            end
+        end
+        # 2) Newton step, halved while it lowers the likelihood.
+        step = Matrix(Symmetric(information, :L)) \ score
+        new_likelihood = log_likelihood!(beta .+ step)
+        for _ in 1:30
+            new_likelihood >= likelihood - 1e-10 * (1 + abs(likelihood)) && break
+            step ./= 2
+            new_likelihood = log_likelihood!(beta .+ step)
+        end
+        beta .+= step; likelihood = new_likelihood
+        maximum(abs, step) < tol && break
+    end
+    iters_out === nothing || (iters_out[] = iterations)
+    return beta
+end
 
 """
     build_fe_group_rows(fe_group) -> Vector{Vector{Int}}  (row indices per group)
@@ -839,56 +913,54 @@ function build_fe_group_rows(fe_group::AbstractVector{<:Integer})
 end
 
 """
-    _cloglog_irls(y, X, w, fe_group; max_iter=50, tol=1e-9, eta_clamp=30.0, iters_out) -> β
+    _cloglog_newton(y, X, w, fe_group; max_iter=50, tol=1e-9, eta_clamp=30.0, iters_out) -> β
 
-Complementary-log-log GLM `P(y=1) = 1 − exp(−exp(η))`, `η = Xβ + a_fe`, by IRLS with the
-single fixed effect absorbed by weighted within-group demeaning (exact for one FE).
-`y` (n), `X` (n × k), weights `w` (n), `fe_group` (n) integer labels. Each iteration
-forms the working response z = η + (y − μ)/(dμ/dη) and weights w (dμ/dη)²/(μ(1−μ)),
-demeans z and X within groups (Frisch–Waugh–Lovell), solves the weighted least squares
-for β and recovers the fixed effects from the group means. `iters_out` receives the
-iteration count.
+Complementary-log-log GLM `P(y=1) = 1 − exp(−exp(η))`, `η = Xβ + a_fe`, by Newton's
+method, with the single fixed effect absorbed by weighted within-group demeaning (exact
+for one FE). `y` (n), `X` (n × k), weights `w` (n), `fe_group` (n) integer labels.
+With u = exp(η), one observation has score and observed information
+    score = u (y − μ)/μ,    W = (1 − y) u + y u/(e^u − 1) (u/μ − 1) ≥ 0,
+so the likelihood is concave. Each iteration solves the least squares of the working
+response η + score/W with weights W (Frisch–Waugh–Lovell) and recovers the fixed effects
+from the group means. Fisher scoring uses the expected information instead of W: it is
+almost zero for a cell predicted to supply that does not, so its steps overshoot and may
+cycle without reaching the maximum. `iters_out` receives the iteration count.
 """
-function _cloglog_irls(y::AbstractVector{<:Real}, X::AbstractMatrix{<:Real},
-                       w::AbstractVector{<:Real}, fe_group::AbstractVector{<:Integer};
-                       max_iter::Int=50, tol::Float64=1e-9, eta_clamp::Float64=30.0,
-                       iters_out::Union{Nothing,Base.RefValue{Int}}=nothing)
+function _cloglog_newton(y::AbstractVector{<:Real}, X::AbstractMatrix{<:Real},
+                         w::AbstractVector{<:Real}, fe_group::AbstractVector{<:Integer};
+                         max_iter::Int=50, tol::Float64=1e-9, eta_clamp::Float64=30.0,
+                         iters_out::Union{Nothing,Base.RefValue{Int}}=nothing)
     n, k = size(X)
     yf = Float64.(y); Xf = Matrix{Float64}(X); wf = Float64.(w)
     group_rows = build_fe_group_rows(fe_group)
 
-    mu = (yf .+ 0.5) ./ 2
-    eta = clamp.(log.(.-log.(1 .- mu)), -eta_clamp, eta_clamp)
-    z_working = Vector{Float64}(undef, n); W = Vector{Float64}(undef, n)
-    z_demeaned = Vector{Float64}(undef, n); X_demeaned = Matrix{Float64}(undef, n, k)
-    X_beta = Vector{Float64}(undef, n);    eta_new = Vector{Float64}(undef, n)
-    group_weight = Vector{Float64}(undef, length(group_rows))
-    # Buffers of the weighted least squares, reused across iterations.
-    W_X_demeaned = Matrix{Float64}(undef, n, k); W_z_demeaned = Vector{Float64}(undef, n)
-    XtWX = Matrix{Float64}(undef, k, k);         XtWz = Vector{Float64}(undef, k)
+    eta = clamp.(log.(.-log.(1 .- (yf .+ 0.5) ./ 2)), -eta_clamp, eta_clamp)
+    W = Vector{Float64}(undef, n); W_z = Vector{Float64}(undef, n)
+    X_demeaned = Matrix{Float64}(undef, n, k); W_X_demeaned = Matrix{Float64}(undef, n, k)
+    X_beta = Vector{Float64}(undef, n)
+    group_weight = Vector{Float64}(undef, length(group_rows)); group_W_z = similar(group_weight)
+    XtWX = Matrix{Float64}(undef, k, k); XtWz = Vector{Float64}(undef, k)
 
     beta = zeros(k)
     iterations = 0
     for _ in 1:max_iter
         iterations += 1
-        # 1) Working response and IRLS weights at the current linear index.
+        # 1) Observed information W and W × working response = W η + score. The product
+        #    is formed directly: W vanishes for a supplier predicted with certainty.
         @inbounds for i in 1:n
-            exp_eta      = exp(eta[i])
-            mu_i         = clamp(1 - exp(-exp_eta), 1e-12, 1 - 1e-12)
-            dmu_deta     = exp_eta * (1 - mu_i)
-            z_working[i] = eta[i] + (yf[i] - mu_i) / dmu_deta
-            W[i]         = wf[i] * (dmu_deta^2) / (mu_i * (1 - mu_i))
-            z_demeaned[i] = z_working[i]
+            u     = exp(eta[i])
+            mu_i  = -expm1(-u)
+            hazard = u * exp(-u) / mu_i                                   # u/(e^u − 1)
+            excess = u < 1e-4 ? u / 2 + u^2 / 12 : u / mu_i - 1           # series: no cancellation
+            W[i]   = wf[i] * ((1 - yf[i]) * u + yf[i] * hazard * excess)
+            W_z[i] = W[i] * eta[i] + wf[i] * (yf[i] * hazard - (1 - yf[i]) * u)
         end
-        # 2) Absorb the fixed effect: weighted within-group demeaning of z and X.
+        # 2) Absorb the fixed effect: weighted within-group demeaning of X.
         copyto!(X_demeaned, Xf)
         @inbounds for (group, rows) in enumerate(group_rows)
             weight_sum = sum(@view W[rows]); group_weight[group] = weight_sum
+            group_W_z[group] = sum(@view W_z[rows])
             weight_sum < 1e-300 && continue
-            z_mean = sum(i -> W[i] * z_working[i], rows) / weight_sum
-            for i in rows
-                z_demeaned[i] -= z_mean
-            end
             for j in 1:k
                 x_mean = sum(i -> W[i] * Xf[i, j], rows) / weight_sum
                 for i in rows
@@ -896,30 +968,23 @@ function _cloglog_irls(y::AbstractVector{<:Real}, X::AbstractMatrix{<:Real},
                 end
             end
         end
-        # 3) Weighted least squares on the demeaned data, then the fixed effects back.
+        # 3) Newton step (demeaned X is W-orthogonal to the group means, so z needs no
+        #    demeaning), then the fixed effects back.
         W_X_demeaned .= W .* X_demeaned
-        W_z_demeaned .= W .* z_demeaned
         mul!(XtWX, X_demeaned', W_X_demeaned)
-        mul!(XtWz, X_demeaned', W_z_demeaned)
+        mul!(XtWz, X_demeaned', W_z)
         beta_new = XtWX \ XtWz
         mul!(X_beta, Xf, beta_new)
-        @inbounds for i in 1:n
-            eta_new[i] = X_beta[i]
-        end
         @inbounds for (group, rows) in enumerate(group_rows)
             weight_sum = group_weight[group]
-            weight_sum < 1e-300 && continue
-            fixed_effect = sum(i -> W[i] * (z_working[i] - X_beta[i]), rows) / weight_sum
+            fixed_effect = weight_sum < 1e-300 ? 0.0 :
+                (group_W_z[group] - sum(i -> W[i] * X_beta[i], rows)) / weight_sum
             for i in rows
-                eta_new[i] += fixed_effect
+                eta[i] = clamp(X_beta[i] + fixed_effect, -eta_clamp, eta_clamp)
             end
-        end
-        @inbounds for i in 1:n
-            eta_new[i] = clamp(eta_new[i], -eta_clamp, eta_clamp)
         end
         max_change = maximum(abs.(beta_new .- beta))
         beta = beta_new
-        copyto!(eta, eta_new)
         max_change < tol && break
     end
     iters_out === nothing || (iters_out[] = iterations)
@@ -959,9 +1024,36 @@ function draw_cell_perms(m::Int, rng::AbstractRNG)
 end
 
 """
+    cell_ppml_beta(y; X=REG_CELL_X, max_iter=100) -> (β, ok)
+
+The main statistic on 𝒜: Poisson regression of `y`, the number of suppliers of each cell
+of 𝒜. `ok = false` on non-convergence (e.g. a distance category without any supplier, whose
+coefficient is −∞) or a singular design.
+"""
+function cell_ppml_beta(y::AbstractVector{<:Real}; X::AbstractMatrix{<:Real} = REG_CELL_X, max_iter::Int = 100)
+    iterations = Ref(0)
+    beta = try
+        _poisson_newton(y, X, REG_CELL_FE_ROWS; max_iter = max_iter, iters_out = iterations)
+    catch e
+        e isa LinearAlgebra.SingularException || rethrow()
+        return (fill(NaN, size(X, 2)), false)
+    end
+    return (beta, all(isfinite, beta) && iterations[] < max_iter)
+end
+
+"""
+    cell_regression_beta(n_suppliers) -> (β, ok)
+
+Block 5 on ONE network, from the number of suppliers of each cell of 𝒜: Poisson on the
+count (REGRESSION_PPML) or cloglog on its indicator.
+"""
+cell_regression_beta(n_suppliers::AbstractVector{<:Real}) =
+    REGRESSION_PPML ? cell_ppml_beta(n_suppliers) : cell_cloglog_beta(Float64.(n_suppliers .> 0))
+
+"""
     cell_cloglog_beta(y; max_iter=100) -> (β, ok)
 
-The data statistic on 𝒜 (`REG_CELL_*`): cloglog of `y` (one entry per cell of 𝒜) with
+The robustness statistic on 𝒜 (`REG_CELL_*`): cloglog of `y` (one entry per cell of 𝒜) with
 groups without variation in `y` dropped, since a group that always or never supplies
 carries no within-group information. `ok = false` on non-convergence or a non-finite
 coefficient.
@@ -993,8 +1085,8 @@ function cell_cloglog_beta(y::AbstractVector{<:Real}; max_iter::Int = 100)
     length(kept_rows) <= n_regressors && return (fill(NaN, n_regressors), false)
     iterations = Ref(0)
     beta = try
-        _cloglog_irls(view(y, kept_rows), REG_CELL_X[kept_rows, :], ones(length(kept_rows)),
-                      REG_CELL_FE[kept_rows]; max_iter = max_iter, iters_out = iterations)
+        _cloglog_newton(view(y, kept_rows), REG_CELL_X[kept_rows, :], ones(length(kept_rows)),
+                        REG_CELL_FE[kept_rows]; max_iter = max_iter, iters_out = iterations)
     catch e
         # A regressor without variation on the kept rows (e.g. an empty distance bin in
         # one network) makes the design singular: a failed fit, like quasi-separation.
@@ -1005,34 +1097,63 @@ function cell_cloglog_beta(y::AbstractVector{<:Real}; max_iter::Int = 100)
 end
 
 """
-    cell_cloglog_moment(linkages, N_hat; perms = cell_perms(m)) -> (β̄, n_fail, β_reps)
+    winning_cells(linkages) -> (first_entry, cells)
 
-Block 4: the mean of `cell_cloglog_beta` over the `R_CELL_REG` nested networks. Network j
-gives each sector its first N̂_s varieties of permutation j, and a cell of 𝒜 is a
-supplier if it wins at least one of them. Failed fits are excluded from the mean and
+The cells of 𝒜 that win each variety for at least one buyer: those of (variety t, sector s)
+are `cells[first_entry[t, s]:(first_entry[t + 1, s] - 1)]`, positions in `REG_CELL_G`.
+`linkages` is `linkages_flat` (m × n_good). A variety has few winners, so counting from
+this list is much faster than scanning the varieties of each cell.
+"""
+function winning_cells(linkages)
+    m = size(linkages, 1)
+    first_entry = zeros(Int, m + 1, S)
+    @inbounds for g in REG_CELL_G, t in 1:m
+        linkages[t, g] != 0 && (first_entry[t + 1, GOOD_S[g]] += 1)
+    end
+    n_before = 1
+    @inbounds for s in 1:S
+        first_entry[1, s] = n_before
+        for t in 1:m
+            first_entry[t + 1, s] += first_entry[t, s]
+        end
+        n_before = first_entry[m + 1, s]
+    end
+    cells = Vector{Int32}(undef, n_before - 1)
+    next_entry = copy(first_entry)
+    @inbounds for (i, g) in enumerate(REG_CELL_G), t in 1:m
+        if linkages[t, g] != 0
+            cells[next_entry[t, GOOD_S[g]]] = i
+            next_entry[t, GOOD_S[g]] += 1
+        end
+    end
+    return first_entry, cells
+end
+
+"""
+    cell_regression_moment(linkages, N_hat; perms = cell_perms(m)) -> (β̄, n_fail, β_reps)
+
+Block 5: the mean of `cell_regression_beta` over the `R_CELL_REG` nested networks. Network j
+gives each sector its first N̂_s varieties of permutation j, and the number of suppliers of
+a cell of 𝒜 is the number of them it wins. Failed fits are excluded from the mean and
 counted. `β_reps` is `n_regressors × R_CELL_REG` (NaN for a failed network).
 """
-function cell_cloglog_moment(linkages, N_hat::AbstractVector{<:Integer};
-                             perms::Union{Nothing, Vector{Matrix{Int32}}} = nothing)
+function cell_regression_moment(linkages, N_hat::AbstractVector{<:Integer};
+                            perms::Union{Nothing, Vector{Matrix{Int32}}} = nothing)
     network_perms = perms === nothing ? cell_perms(size(linkages, 1)) : perms
-    n_cells      = length(REG_CELL_G)
+    first_entry, cells = winning_cells(linkages)
     n_regressors = size(REG_CELL_X, 2)
-    y  = Vector{Float64}(undef, n_cells)
+    n_suppliers  = Vector{Float64}(undef, length(REG_CELL_G))
     beta_by_network = fill(NaN, n_regressors, R_CELL_REG)
     beta_sum = zeros(n_regressors); n_ok = 0
     @inbounds for j in 1:R_CELL_REG
-        for i in 1:n_cells
-            g = REG_CELL_G[i]; sector_perm = network_perms[GOOD_S[g]]
-            supplies = false
-            for t in 1:min(N_hat[GOOD_S[g]], size(sector_perm, 1))
-                if linkages[sector_perm[t, j], g] != 0
-                    supplies = true
-                    break
-                end
+        fill!(n_suppliers, 0.0)
+        for s in 1:S, position in 1:min(N_hat[s], size(network_perms[s], 1))
+            t = network_perms[s][position, j]
+            for entry in first_entry[t, s]:(first_entry[t + 1, s] - 1)
+                n_suppliers[cells[entry]] += 1.0
             end
-            y[i] = supplies ? 1.0 : 0.0
         end
-        beta, ok = cell_cloglog_beta(y)
+        beta, ok = cell_regression_beta(n_suppliers)
         if ok
             beta_by_network[:, j] .= beta; beta_sum .+= beta; n_ok += 1
         end
@@ -1075,9 +1196,9 @@ end
 """
     compute_moments(network, params; N_fixed=nothing, perms=nothing) -> NamedTuple
 
-Blocks 1–6 (labour share, industry shares, π_r, [β_d ; β_κ], γ_{s,a}, Ḡ_s(0)) and the
+Blocks 1–6 (labour share, industry shares, π_r, γ_{s,a}, [β_d ; β_κ], Ḡ_s(0): the order of the paper's appendix) and the
 non-moment diagnostics. `N_fixed` pins the variety count (finite differences: N̂_s is a
-step function of θ). `perms` replaces the block-4 network permutations (default: the
+step function of θ). `perms` replaces the block-5 network permutations (default: the
 estimation's `cell_perms`), so a draw set other than the estimation's carries its own.
 The field `gamma_ls` holds the AREA-level shares γ (T_COL_DIM × S), foreign columns included
 (global and by country); `foreign_share` (S) the sector's import share.
@@ -1102,10 +1223,10 @@ function compute_moments(network, params; N_fixed::Union{Nothing, Vector{Int}}=n
     X_s = sum(X_ls, dims=1) .+ reshape(network.X_F_flat, 1, S)
     model_industry_share = X_s ./ sum(X_s)
 
-    # 5. Sourcing shares of total purchases: areas, and each foreign supplier's share on its column
+    # 4. Sourcing shares of total purchases: areas, and each foreign supplier's share on its column
     gamma_area = gamma_T_from_flows(X_ls, network.X_F_supplier_flat)
 
-    # 4b/6. Win counts → N̂_s (bisection) → Ḡ_s(0), Ḡ_s(K); all closed form in k.
+    # 5–6. Win counts → N̂_s (bisection) → Ḡ_s(0), Ḡ_s(K); all closed form in k.
     n_draw = size(linkages_flat, 1)
     k_counts = Vector{Int}(undef, n_good)
     @inbounds for g in 1:n_good
@@ -1120,8 +1241,8 @@ function compute_moments(network, params; N_fixed::Union{Nothing, Vector{Int}}=n
     N_hat_free, clamped = concentrate_N_s(k_counts, n_draw; q = q_french)
     N_hat = N_fixed === nothing ? N_hat_free : copy(N_fixed)
 
-    # 4. The cell-level cloglog on networks of N̂_s varieties.
-    reg_coef, reg_fail, _ = cell_cloglog_moment(linkages_flat, N_hat; perms = perms)
+    # 5. The cell-level regression on networks of N̂_s varieties.
+    reg_coef, reg_fail, _ = cell_regression_moment(linkages_flat, N_hat; perms = perms)
 
     # 6. The share of French regions without a buyer, and the supplier-count curve (both
     # on the French cells, as G_K.csv).
@@ -1151,7 +1272,7 @@ end
     moment_blocks_tuple(moments) -> the six moment blocks of a `compute_moments` result, in order
 """
 moment_blocks_tuple(moments) = (moments.agg_labor_share, moments.agg_industry_share, moments.pi_r,
-                                moments.reg_coef, moments.gamma_ls, moments.G0)
+                                moments.gamma_ls, moments.reg_coef, moments.G0)
 
 """
     moments_to_vec(sim) -> masked moment vector (from the 6-block tuple or the NamedTuple)
@@ -1223,7 +1344,7 @@ Non-moment diagnostics: N̂_s and clamps, the bisection's bounds `N_lo` (N^obs_s
 and `N_hi` (N^obs_s/q_s with imports) and the French variety share `q_french`, the simulated import share,
 q̂ per cell, Ḡ_s(0), the second route to N_s
 `N^count_s = N_supplier_s / Σ_l q̂_ls`, expected supplier counts `N̂_s q̂` (`EK`, per cell),
-and block 4 as model `E[β̂(y)]`, its sd across networks and `β̂(E[y])` (the cloglog on the
+and block 5 as model `E[β̂(y)]`, its sd across networks and `β̂(E[y])` (the regression on the
 expected network — the gap to `E[β̂(y)]` is what one network's granularity adds).
 """
 function granular_report(params; u_draws=U_DRAWS, sample_weights=SAMPLE_WEIGHTS,
@@ -1235,11 +1356,15 @@ function granular_report(params; u_draws=U_DRAWS, sample_weights=SAMPLE_WEIGHTS,
         sum_q > 0 ? N_HI[s] / sum_q : NaN
     end for s in 1:S]
     expected_suppliers = [moments.N_hat[GOOD_S[g]] * moments.q_hat[g] for g in 1:n_good]
-    log_factorial = gbar_logfact_table(moments.n_draw)
-    expected_y = [1.0 - gbar_cell(moments.k_counts[g], moments.n_draw, moments.N_hat[GOOD_S[g]], log_factorial)
-                  for g in REG_CELL_G]
-    beta_expected, _ = cell_cloglog_beta(expected_y)
-    _, _, beta_by_network = cell_cloglog_moment(network.linkages_flat, moments.N_hat)
+    if REGRESSION_PPML
+        beta_expected, _ = cell_ppml_beta(expected_suppliers[REG_CELL_G])
+    else
+        log_factorial = gbar_logfact_table(moments.n_draw)
+        supply_probability = [1.0 - gbar_cell(moments.k_counts[g], moments.n_draw, moments.N_hat[GOOD_S[g]], log_factorial)
+                              for g in REG_CELL_G]
+        beta_expected, _ = cell_cloglog_beta(supply_probability)
+    end
+    _, _, beta_by_network = cell_regression_moment(network.linkages_flat, moments.N_hat)
     reg_sd = [std(filter(isfinite, beta_by_network[i, :])) for i in 1:size(beta_by_network, 1)]
     N_hi = [n_hi_bound(s, moments.n_draw, moments.q_french) for s in 1:S]
     N_lo = [min(n_lo_bound(s, moments.q_french), N_hi[s]) for s in 1:S]

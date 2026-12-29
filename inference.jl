@@ -9,9 +9,9 @@
 #   real data. T and the aggregates are re-profiled on them (`profile_world`), N is
 #   calibrated on G_b, β is simulated
 #   at μ̂₁ with a seed proper to the world and at the estimation's m, and
-#   e_b = β_b − β_sim is kept. Ω̃ = Cov(e) and W = Ω̃⁻¹, on block 4 only: γ and G are
+#   e_b = β_b − β_sim is kept. Ω̃ = Cov(e) and W = Ω̃⁻¹, on block 5 only: γ and G are
 #   reproduced exactly by the T inversion and the N bisection, so their weight does not
-#   matter. No derivative is computed. When block 4 has as many entries as (α, κ) the
+#   matter. No derivative is computed. When block 5 has as many entries as (α, κ) the
 #   system is exactly identified and W does not move the point estimate.
 #
 #   Step 4 (`world_inference`). At θ̂₂, draw B worlds and re-run the WHOLE chain in each,
@@ -48,7 +48,7 @@
 #
 # ── Seeds ────────────────────────────────────────────────────────────────────
 # World b uses seed_world + b for its network and seed_sim + b for its simulator (Sobol
-# draws at N_rho randomised by that seed, and its own R_CELL_REG block-4 permutations).
+# draws at N_rho randomised by that seed, and its own R_CELL_REG block-5 permutations).
 # Within a world the simulator is held fixed across the local search (common random
 # numbers), so the world's criterion is deterministic in (α, κ).
 
@@ -86,8 +86,8 @@ One fake world at `theta`: a single network with `N_hat[s]` varieties per sector
 (i.i.d. draws, weight `1/N̂_s`, rows past `N̂_s` padded at u = 0.5 with weight zero) and
 the statistics computed on it as on the real data:
 
-  * `beta`  — the cell cloglog of `has_sup_ls = 1{cell l wins one of the N̂_s varieties
-              for at least one buyer}`: ONE network, ONE fit (`ok = false` if it fails);
+  * `beta`  — block 5 on the number of the N̂_s varieties each cell wins for at least one
+              buyer (`cell_regression_beta`): ONE network, ONE fit (`ok = false` if it fails);
   * `G`     — per sector, the share of cells hosting no supplier;
   * `gamma` — the shares of total purchases by area, and each foreign supplier's share on
               its column (global or country), summing to one per sector (the form
@@ -108,17 +108,17 @@ function draw_world(theta::AbstractVector, N_hat::Vector{Int}, seed::Integer)
         u_draws_world[(n_varieties + 1):N_max, g] .= 0.5
     end
     network = solve_network(theta; u_draws = u_draws_world, sample_weights = weights_world)
-    supplies = falses(n_good)
+    n_suppliers = zeros(n_good)
     @inbounds for g in 1:n_good
-        supplies[g] = any(view(network.linkages_flat, 1:N_hat[GOOD_S[g]], g))
+        n_suppliers[g] = count(!=(0), view(network.linkages_flat, 1:N_hat[GOOD_S[g]], g))
     end
-    beta, ok = cell_cloglog_beta(Float64[supplies[g] for g in REG_CELL_G])
+    beta, ok = cell_regression_beta(n_suppliers[REG_CELL_G])
     # Ḡ_s(0) as in the data target: the share of the French cells without a buyer.
     G = zeros(S)
     for s in 1:S
         cells = CELLS_OF_SECTOR[s]
         isempty(cells) && continue
-        G[s] = count(g -> !supplies[g], cells) / length(cells)
+        G[s] = count(g -> n_suppliers[g] == 0, cells) / length(cells)
     end
     X_ls = zeros(R, S)
     X_s = copy(network.X_F_flat)                         # total purchases: imports + areas
@@ -185,7 +185,7 @@ end
     world_simulator(seed) -> (u, w, perms, frechet)
 
 The simulator of one world: `N_rho` Sobol draws (the estimation's m and design)
-randomised by the world's seed, the world's own block-4 network permutations, and the
+randomised by the world's seed, the world's own block-5 network permutations, and the
 parameter-free part of the Fréchet draws (`frechet_draws(u)`), computed once because the
 local search solves the network on the same draws at every evaluation.
 """
@@ -198,8 +198,8 @@ end
 """
     simulate_beta(params, G_target, sim) -> (beta, N_hat, n_fail)
 
-Block 4 at `params` on a world's simulator: one Ricardian solve, `N̂_s` calibrated on
-the world's empty-cell shares `G_target`, then the cell cloglog averaged over the
+Block 5 at `params` on a world's simulator: one Ricardian solve, `N̂_s` calibrated on
+the world's empty-cell shares `G_target`, then the cell regression averaged over the
 simulator's networks.
 """
 function simulate_beta(params::AbstractVector, G_target::AbstractVector, sim)
@@ -209,7 +209,7 @@ function simulate_beta(params::AbstractVector, G_target::AbstractVector, sim)
     n_draws = size(linkages, 1)
     N_hat, _ = concentrate_N_s(vec(sum(linkages; dims = 1)), n_draws; target = G_target,
                                q = french_variety_share(linkages))
-    beta, n_fail, _ = cell_cloglog_moment(linkages, N_hat; perms = sim.perms)
+    beta, n_fail, _ = cell_regression_moment(linkages, N_hat; perms = sim.perms)
     return beta, N_hat, n_fail
 end
 
@@ -224,6 +224,30 @@ function _count_failures(results)
 end
 
 ##################### Step 2: the weight matrix ###################
+
+"""
+    pmap_progress(f, tasks; label) -> Vector
+
+`pmap(f, tasks)` (one task per free worker, results in the order of `tasks`) that prints a
+line every 5% of the tasks: how many are done, the time elapsed and an estimate of the time
+left. One line at a time rather than a bar, because the output goes to a log file.
+"""
+function pmap_progress(f, tasks; label::AbstractString)
+    n_tasks, n_done, start_time = length(tasks), 0, time()
+    print_every = max(1, cld(n_tasks, 20))
+    pool = default_worker_pool()
+    return asyncmap(tasks; ntasks = nworkers()) do task
+        result = remotecall_fetch(f, pool, task)
+        n_done += 1
+        if n_done % print_every == 0 || n_done == n_tasks
+            elapsed = time() - start_time
+            @printf("  [%s] %d/%d (%d%%), %.1f min elapsed, about %.1f min left\n", label, n_done, n_tasks,
+                    round(Int, 100 * n_done / n_tasks), elapsed / 60, elapsed / 60 * (n_tasks - n_done) / n_done)
+            flush(stdout)
+        end
+        return result
+    end
+end
 
 # One world of Step 2: its own β, the β the model simulates at the estimate once T, the
 # aggregates and N are re-calibrated on the world, and their gap e_b.
@@ -247,7 +271,7 @@ end
 """
     world_weight_matrix(theta_hat; B = 1000, dest, seed_world, seed_sim) -> (W, Omega, info)
 
-Ω̃ = Cov(e_b) over B fake worlds at `theta_hat` and W = Ω̃⁻¹, on block 4 only (see the
+Ω̃ = Cov(e_b) over B fake worlds at `theta_hat` and W = Ω̃⁻¹, on block 5 only (see the
 header). Writes `Omega_world.npy`, `W_world.npy`, `world_residuals.npz` and
 `world_weight_report.txt` under `dest`. Failed worlds are excluded and counted by reason.
 """
@@ -257,18 +281,18 @@ function world_weight_matrix(theta_hat::Vector{Float64}; B::Int = 1000, dest::Ab
     N_hat = granular_report(theta_hat).N_hat
     ref   = world_reference(theta_hat)
     println("Fake worlds for the weight matrix: B = $B at θ̂ (N̂_s = $N_hat)")
-    results  = pmap(b -> _world_residual(theta_hat, N_hat, ref, seed_world + b, seed_sim + b), 1:B)
+    results  = pmap_progress(b -> _world_residual(theta_hat, N_hat, ref, seed_world + b, seed_sim + b), 1:B; label = "worlds, W")
     usable = [r for r in results if r.ok]
     failures = _count_failures(results)
-    n_block4 = length(BLOCK_RANGES[4])
-    length(usable) > n_block4 + 1 || error("world_weight_matrix: only $(length(usable)) of $B worlds usable ($failures)")
+    n_regression = length(BLOCK_RANGES[5])
+    length(usable) > n_regression + 1 || error("world_weight_matrix: only $(length(usable)) of $B worlds usable ($failures)")
 
-    residuals     = permutedims(reduce(hcat, (r.e for r in usable)))           # n_ok × n_block4
+    residuals     = permutedims(reduce(hcat, (r.e for r in usable)))           # n_ok × n_regression
     Omega = cov(residuals; dims = 1)
     W     = _sym_inv(Omega)
     e_bar = vec(mean(residuals; dims = 1))
     _, simulated = full_SMM(theta_hat)
-    e_data = vec(empirical_moments)[BLOCK_RANGES[4]] .- moments_to_vec(simulated)[BLOCK_RANGES[4]]
+    e_data = vec(empirical_moments)[BLOCK_RANGES[5]] .- moments_to_vec(simulated)[BLOCK_RANGES[5]]
 
     NPZ.npzwrite(joinpath(dest, "Omega_world.npy"), Omega)
     NPZ.npzwrite(joinpath(dest, "W_world.npy"), W)
@@ -279,30 +303,30 @@ function world_weight_matrix(theta_hat::Vector{Float64}; B::Int = 1000, dest::Ab
                       "G_world" => rows_of(r -> r.G),
                       "N_hat" => N_hat, "e_data" => e_data))
 
-    labels = MOMENT_LABELS[collect(BLOCK_RANGES[4])]
+    labels = MOMENT_LABELS[collect(BLOCK_RANGES[5])]
     open(joinpath(dest, "world_weight_report.txt"), "w") do io
         for out in (stdout, io)
-            println(out, "="^72, "\nWEIGHT MATRIX FROM FAKE WORLDS (block 4 only)  ", now(), "\n", "="^72)
+            println(out, "="^72, "\nWEIGHT MATRIX FROM FAKE WORLDS (block 5 only)  ", now(), "\n", "="^72)
             @printf(out, "  worlds: %d drawn, %d usable\n", B, length(usable))
             for (r, v) in failures
                 @printf(out, "    excluded (%s): %d\n", string(r), v)
             end
             @printf(out, "\n  %-24s %12s %12s %10s %12s\n", "moment", "mean e_b", "sd e_b", "t(mean)", "e_data")
-            for i in 1:n_block4
+            for i in 1:n_regression
                 sd = sqrt(Omega[i, i])
                 @printf(out, "  %-24s %12.5f %12.5f %10.2f %12.5f\n", labels[i], e_bar[i], sd,
                         e_bar[i] / (sd / sqrt(length(usable))), e_data[i])
             end
             println(out, "\n  Ω̃ = Cov(e_b):")
-            for i in 1:n_block4
-                println(out, "    ", join([@sprintf("%12.4e", Omega[i, j]) for j in 1:n_block4], " "))
+            for i in 1:n_regression
+                println(out, "    ", join([@sprintf("%12.4e", Omega[i, j]) for j in 1:n_regression], " "))
             end
             println(out, "  correlation:")
-            for i in 1:n_block4
+            for i in 1:n_regression
                 println(out, "    ", join([@sprintf("%8.3f", Omega[i, j] / sqrt(Omega[i, i] * Omega[j, j]))
-                                           for j in 1:n_block4], " "))
+                                           for j in 1:n_regression], " "))
             end
-            n_block4 == N_TAU + 1 && println(out, "\n  Block 4 has $n_block4 entries for $n_block4 parameters (α, κ): exactly " *
+            n_regression == N_TAU + 1 && println(out, "\n  Block 5 has $n_regression entries for $n_regression parameters (α, κ): exactly " *
                                            "identified, so W does not move the point estimate.")
             println(out, "\n  A mean residual far from zero (|t| ≫ 2) means the continuum simulator does not\n" *
                          "  reproduce, on average, the β of a finite world at the same parameters: the\n" *
@@ -314,18 +338,6 @@ end
 
 ##################### Step 4: the whole chain in each world ###################
 
-# Nelder–Mead start: one vertex per coordinate, displaced by `steps`.
-struct WorldSimplexer <: Optim.Simplexer
-    steps::Vector{Float64}
-end
-function Optim.simplexer(world_simplexer::WorldSimplexer, x0::AbstractArray)
-    vertices = [copy(x0) for _ in 1:(length(x0) + 1)]
-    for i in eachindex(x0)
-        vertices[i + 1][i] += world_simplexer.steps[i]
-    end
-    return vertices
-end
-
 """
     estimate_world(world, ref, W, sim; max_iter)
         -> (ok, alpha, kappa, T, A, chi_L, chi_s, N, loss, iterations, theta_vec)
@@ -333,7 +345,7 @@ end
 The estimator applied to one fake world. For each candidate (α, κ): T re-inverted on the
 world's γ and blocks 1–3 (T and the aggregates profiled), N calibrated on its G, β simulated on the world's
 simulator; criterion `e' W e`, `e = β_world − β_sim`. Nelder–Mead over (α, κ) from the
-estimate, inside the estimation's κ box and every α_k ∈ [1e-4, ALPHA_MAX]; the α block
+estimate, inside the estimation's box (κ in [KAPPA_LO, KAPPA_HI], every α_k in [ALPHA_MIN, ALPHA_MAX]); the α block
 is read sorted, as in the estimation (α_1 ≤ … ≤ α_K). T and the Newton start of (χ^L, χ^s) are warm-started from the last converged
 evaluation of the world; the fixed point is unique, so this changes cost, not values.
 """
@@ -341,7 +353,7 @@ function estimate_world(world, ref, W::AbstractMatrix, sim; max_iter::Int = 150)
     n_alpha = N_TAU
     T_warm = Ref(ref.T); coordinates_warm = Ref{Any}(nothing)
     alpha_kappa_of(x) = (sort(x[1:n_alpha]), x[n_alpha + 1])
-    in_box(alpha, kappa) = KAPPA_LO <= kappa <= KAPPA_HI && all(a -> 1e-4 <= a <= ALPHA_MAX, alpha)
+    in_box(alpha, kappa) = KAPPA_LO <= kappa <= KAPPA_HI && all(a -> ALPHA_MIN <= a <= ALPHA_MAX, alpha)
 
     function criterion(x)
         alpha, kappa = alpha_kappa_of(x)
@@ -362,7 +374,7 @@ function estimate_world(world, ref, W::AbstractMatrix, sim; max_iter::Int = 150)
 
     start_point    = vcat(ref.alpha, ref.kappa)
     steps = vcat(0.1 .* max.(abs.(ref.alpha), 0.05), 0.1)
-    optimum = Optim.optimize(criterion, start_point, NelderMead(initial_simplex = WorldSimplexer(steps)),
+    optimum = Optim.optimize(criterion, start_point, NelderMead(initial_simplex = StepSimplexer(steps)),
                          Optim.Options(iterations = max_iter))
     alpha, kappa = alpha_kappa_of(Optim.minimizer(optimum))
     min_loss = Optim.minimum(optimum)
@@ -382,7 +394,9 @@ Closed-form geography of the upstream response at `params` (analytical prices, t
 expected network): for every buyer the flows `X_lr` (R × R_d) to each upstream ZE, then the
 purchase-weighted mean sourcing distance (km) and the local shares within each radius,
 aggregated over buyers with their upstream purchases (`mean_*`) and at the median buyer
-(`med_*`), and by buyer (`mean_dist_by_buyer`, `local_share_by_buyer`, one vector per radius). `:equal_T` sets every non-empty cell's T to one (`Equal comparative
+(`med_*`), and by buyer (`mean_dist_by_buyer`, `local_share_by_buyer`, one vector per radius). `amplification_by_buyer` is
+D_r − 1, the domestic upstream sales per euro of final demand (`mean_amplification` weights buyers
+by their sales). `:equal_T` sets every non-empty cell's T to one (`Equal comparative
 advantage`), `:no_trade_cost` sets τ ≡ 1; prices are re-solved in both. The flows are
 DOMESTIC (the shares are of French purchases).
 
@@ -434,7 +448,9 @@ function incidence_stats(params::AbstractVector; regime::Symbol = :estimate,
     buyer_weight = purchases_r ./ sum(purchases_r)
     return (mean_dist = dot(buyer_weight, mean_distance_r), med_dist = median(mean_distance_r),
             mean_local = [dot(buyer_weight, shares) for shares in local_share_r], med_local = [median(shares) for shares in local_share_r],
-            import_share = PhiF ./ prices.Phi, mean_dist_by_buyer = mean_distance_r, local_share_by_buyer = local_share_r)
+            import_share = PhiF ./ prices.Phi, mean_dist_by_buyer = mean_distance_r, local_share_by_buyer = local_share_r,
+            amplification_by_buyer = purchases_r ./ (prices.mu .* prices.Y_r),
+            mean_amplification = sum(purchases_r) / sum(prices.mu .* prices.Y_r))
 end
 
 const CF_REGIMES = (:estimate, :equal_T, :no_trade_cost)
@@ -490,7 +506,8 @@ function world_inference(theta_hat::Vector{Float64}, W::AbstractMatrix; B::Int =
     ref   = world_reference(theta_hat)
     W     = Matrix{Float64}(W)
     println("Fake worlds for inference: B = $B at θ̂ (Nelder–Mead over (α, κ), ≤ $max_iter iterations)")
-    results  = pmap(b -> _world_estimate(theta_hat, N_hat, ref, W, seed_world + b, seed_sim + b, max_iter), 1:B)
+    results  = pmap_progress(b -> _world_estimate(theta_hat, N_hat, ref, W, seed_world + b, seed_sim + b, max_iter), 1:B;
+                             label = "worlds, inference")
     usable = [r for r in results if r.ok]
     failures = _count_failures(results)
     n_ok = length(usable)

@@ -33,6 +33,7 @@ using Distributed
 const REPO = normpath(joinpath(@__DIR__, ".."))
 @everywhere include(joinpath($REPO, "model_CP.jl"))
 @everywhere include(joinpath($REPO, "profiling.jl"))
+@everywhere include(joinpath($REPO, "optimizer.jl"))
 @everywhere include(joinpath($REPO, "inference.jl"))
 
 industry        = length(ARGS) >= 1 ? ARGS[1] : "syn"
@@ -40,6 +41,7 @@ n_coef          = length(ARGS) >= 2 ? parse(Int, ARGS[2]) : 4
 n_tau           = 1
 n_rho_inference = 1000
 relax_n_lo      = false
+regression      = get(ENV, "REGRESSION", "ppml")
 input_folder    = get(ENV, "INPUT_FOLDER", "./baseline_$industry")
 output_folder   = mktempdir()
 include(joinpath(REPO, "load_parameters.jl"))

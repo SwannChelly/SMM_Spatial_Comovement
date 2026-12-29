@@ -7,15 +7,15 @@ exact file layout `main.jl --granular=true --ca_level=aa` produces, then execute
 NOTEBOOK'S OWN code cells against it and checks the objects the reporting depends on —
 the attraction-area mapping and names, the AA-level gamma aggregation and its s-major
 flattening, MOMENT_MASK, the block split of `best_simulated_moments.npy`, the mu_1 /
-mu_2 folder routing, the beta -> gamma -> G standard-error split, the reference-area
-reconstruction in the gamma panel, and the LaTeX table's contents.
+mu_2 folder routing, the beta -> gamma -> G standard-error split, the search table
+and the over-identification test, and the LaTeX table's contents.
 
     python3 test/test_analysis_granular.py
 
 Runs every gate, prints PASS/FAIL per gate and exits non-zero if any failed.
 Print-only otherwise; nothing in the estimation pipeline is touched.
 """
-import contextlib, io, json, os, sys, tempfile, warnings
+import contextlib, io, json, os, shutil, sys, tempfile, warnings
 
 import matplotlib
 matplotlib.use("Agg")
@@ -30,7 +30,7 @@ RNG = np.random.default_rng(20260805)
 
 S, R, R_D = 4, 12, 3          # sectors, ZE, downstream regions (= n_AA)
 N_REG = 3          # distance coefficients: ]0,50], ]50,100], >100 against the downstream ZE
-COEF_SPEC = 4      # block-4 specification, the suffix of the input files
+COEF_SPEC = 4      # block-5 specification, the suffix of the input files
 N_STAGES = 3
 
 
@@ -52,7 +52,7 @@ def build_synthetic_tree(ROOT):
 def _build_industry(ROOT, industry, sectors):
     """Write one industry's baseline + reporting tree; return its expectations."""
     BASE = os.path.join(ROOT, f"baseline_{industry}")
-    RUN = os.path.join(ROOT, f"reporting_{industry}_profiled_aa_gran_kappa_pso")
+    RUN = os.path.join(ROOT, f"reporting_{industry}_profiled_aa_gran_kappa_nlo1_pso")
     for p in (BASE, RUN, f"{RUN}/step1", f"{RUN}/step2", f"{RUN}/step2/inference_world",
               f"{RUN}/step3", f"{RUN}/step3/inference_world"):
         os.makedirs(p, exist_ok=True)
@@ -137,11 +137,11 @@ def _build_industry(ROOT, industry, sectors):
         _j = down_idx[aa_of_ze[_l]]
         _D[_l, _j] = _D[_j, _l] = _near[_l]
     np.save(f"{BASE}/distances.npy", _D)
-    # block 4 = [beta_d (N_REG) ; beta_kappa (1)], two files as the data notebook writes
+    # block 5 = [beta_d (N_REG) ; beta_kappa (1)], two files as the data notebook writes
     reg_coef_emp = np.array([-0.35, -0.62, -0.81, 0.48])
     np.save(f"{BASE}/beta_d_{COEF_SPEC}.npy", reg_coef_emp[:N_REG])
     np.save(f"{BASE}/beta_kappa_{COEF_SPEC}.npy", reg_coef_emp[N_REG:])
-    # data covariance of block 4 (cluster-robust in the data notebook); first industry
+    # data covariance of block 5 (cluster-robust in the data notebook); first industry
     # only, so the second exercises the no-file path. Deterministic: RNG is not consumed.
     reg_coef_se = np.array([0.08, 0.10, 0.12, 0.05])
     reg_coef_cov = 0.3 * np.outer(reg_coef_se, reg_coef_se) + 0.7 * np.diag(reg_coef_se ** 2)
@@ -195,8 +195,9 @@ def _build_industry(ROOT, industry, sectors):
 
     # cells_ls.csv: n_ls (establishments) and has_sup on every simulated cell
     N_LS = RNG.integers(1, 40, (S, R))
+    N_SUPPLIERS = np.where(emp_gamma_ls > 0, 1 + np.random.default_rng(5).poisson(2, (S, R)), 0)   # own stream
     pd.DataFrame([{"A129": sectors[s], "ze2010": int(ze[r]), "n_ls": int(N_LS[s, r]),
-                   "has_sup": int(emp_gamma_ls[s, r] > 0)}
+                   "K_ls": int(N_SUPPLIERS[s, r]), "has_sup": int(emp_gamma_ls[s, r] > 0)}
                   for s in range(S) for r in range(R) if CELL_MASK[s, r]]
                  ).to_csv(f"{BASE}/cells_ls.csv", index=False)
 
@@ -245,15 +246,23 @@ def _build_industry(ROOT, industry, sectors):
     # and its target is G_K.csv at K = 0 as is.
     sim_G0 = sim_G0_france
 
-    final = np.concatenate([sim_labor, sim_industry, sim_pi, sim_reg,
-                            np.hstack([sim_gamma_aa, sim_foreign[:, None]]).ravel(), sim_G0])
+    final = np.concatenate([sim_labor, sim_industry, sim_pi,
+                            np.hstack([sim_gamma_aa, sim_foreign[:, None]]).ravel(), sim_reg, sim_G0])
     stages = np.column_stack([final * (0.7 + 0.15 * k) for k in range(N_STAGES - 1)] + [final])
     np.save(f"{RUN}/step1/best_simulated_moments.npy", stages * 0.95)
     np.save(f"{RUN}/step3/best_simulated_moments.npy", stages)
+    for st in ("step1", "step3"):
+        with open(f"{RUN}/{st}/moment_blocks.txt", "w") as f:
+            f.write("labor\nindustry\npi_r\ngamma_ls\nreg_coef\nG0\n")
     n_par = 1 + S + R_D + 1 + 1 + int(T_ACTIVE.sum())       # ... alpha | kappa | T (+ Phi^F)
     PAR = {st: RNG.random((n_par, N_STAGES)) + 0.1 for st in ("step1", "step3")}
+    search_rng = np.random.default_rng(17)                  # own stream: RNG's draws are unchanged
     for st in PAR:
         np.save(f"{RUN}/{st}/best_parameters_list.npy", PAR[st])
+        np.savez(f"{RUN}/{st}/search_history.npz", pretest_x=search_rng.random((50, 2)),
+                 pretest_loss=np.append(np.inf, 1 + search_rng.random(49)),
+                 local_x=search_rng.random((10, 2)), local_loss=0.5 + search_rng.random(10),
+                 evaluations=np.array([400.0]))
 
     np.save(f"{RUN}/n_reg_coef.npy", np.array(COEF_SPEC))
     np.save(f"{RUN}/n_tau.npy", np.array(1))
@@ -277,7 +286,7 @@ def _build_industry(ROOT, industry, sectors):
                  reg_coef_model=sim_reg, reg_coef_sd_reps=np.abs(sim_reg) * 0.1,
                  reg_coef_expected=sim_reg * 1.01, reg_fail=np.array([0.0]))
 
-    # ---- Step 2: the fake-world residuals and the weighting of block 4 -------
+    # ---- Step 2: the fake-world residuals and the weighting of block 5 -------
     B_W, k4 = 300, N_REG + 1
     L4 = RNG.normal(size=(k4, k4)) * 0.05
     e = RNG.normal(size=(B_W, k4)) @ L4.T + 0.01        # a planted non-zero mean
@@ -318,9 +327,9 @@ def _build_industry(ROOT, industry, sectors):
     SD = f"{RUN}/step3/sensitivity"
     os.makedirs(SD, exist_ok=True)
     s_lbl = (["chi_L"] + [f"chi_s[{x}]" for x in sectors[1:]]
-             + [f"A[{ze[down_idx[a]]}]" for a in range(1, R_D)] + ["alpha", "kappa"]
-             + [f"T[{x}]" for x in range(int(gam_free.sum()))] + [f"N_s[{x}]" for x in sectors])
-    s_kind = ([1.0] * (1 + (S - 1) + (R_D - 1)) + [2.0, 3.0] + [4.0] * int(gam_free.sum())
+             + [f"A[{ze[down_idx[a]]}]" for a in range(1, R_D)]
+             + [f"T[{x}]" for x in range(int(gam_free.sum()))] + ["alpha", "kappa"] + [f"N_s[{x}]" for x in sectors])
+    s_kind = ([1.0] * (1 + (S - 1) + (R_D - 1)) + [4.0] * int(gam_free.sum()) + [2.0, 3.0]
               + [5.0] * S)
     K_S = 4
     Jd = RNG.normal(size=(K_S, n_mom_kept, len(s_lbl)))
@@ -334,9 +343,16 @@ def _build_industry(ROOT, industry, sectors):
              K=np.array([float(K_S)]), kind=np.array(s_kind))
     with open(f"{SD}/jacobian_param_labels.txt", "w") as f:
         f.write("\n".join(s_lbl) + "\n")
-    off4 = 1 + (S - 1) + (R_D - 1)
+    with open(f"{SD}/jacobian_moment_labels.txt", "w") as f:      # MOMENT_LABELS of load_parameters.jl
+        f.write("\n".join(["labor"] + [f"chi_s[{x}]" for x in sectors[1:]]
+                          + [f"pi_r[{ze[i]}]" for i in down_idx[1:]]
+                          + [f"f_foreign[{sectors[s]}]" if a == R_D else f"gamma[{sectors[s]}-AA{ze[down_idx[a]]}]"
+                             for s in range(S) for a in range(R_D + 1) if gam_free[s, a]]
+                          + ["beta_d[]0,50]]", "beta_d[]50,100]]", "beta_d[>100]", "beta_kappa"]
+                          + [f"G0[{x}]" for x in sectors]) + "\n")
+    off_reg = 1 + (S - 1) + (R_D - 1) + int(gam_free.sum())
     grid_a = 0.3 * 2.0 ** np.linspace(-1, 1, 7)
-    tg_a = np.arange(off4, off4 + N_REG)
+    tg_a = np.arange(off_reg, off_reg + N_REG)
     ma = np.tile(m_base, (7, 1)); ma[:, tg_a] = -grid_a[:, None] * 2.0     # decreasing in alpha
     grid_n = np.arange(N_HAT[0] - 3, N_HAT[0] + 4, dtype=float)
     mn = np.tile(m_base, (7, 1)); mn[:, n_mom_kept - S] = 0.9 ** grid_n
@@ -402,8 +418,8 @@ def run_checks(ns, ROOT, exp):
         return np.allclose(np.asarray(a, float), np.asarray(b, float), rtol=0, atol=tol)
 
     print("\n=== 1. loader: structure ===")
-    d2 = ns["load_granular_data"]("test", mu=2, base=ROOT)
-    check("run folder resolved", d2["folder"].name == "reporting_test_profiled_aa_gran_kappa_pso")
+    d2 = ns["load_granular_data"]("test", mu=2, base=ROOT, regression="cloglog")
+    check("run folder resolved", d2["folder"].name == "reporting_test_profiled_aa_gran_kappa_nlo1_pso")
     check("S / R / n_AA", (d2["S"], d2["R"], d2["n_AA"]) == (exp["S"], exp["R"], exp["n_AA"]))
     check("attraction-area names from X_dr.query('downstream').ze2010_downstream",
           d2["aa_names"] == exp["aa_names"], f'{d2["aa_names"]} vs {exp["aa_names"]}')
@@ -435,7 +451,7 @@ def run_checks(ns, ROOT, exp):
     # synthetic tree supplies both cases: step3's moment vector carries exactly the
     # `G0_fit` planted in step3/granular_diagnostics.npz, while step1's is that same
     # vector scaled by 0.95 against an unscaled step2 npz.
-    d1 = ns["load_granular_data"]("test", mu=1, base=ROOT)
+    d1 = ns["load_granular_data"]("test", mu=1, base=ROOT, regression="cloglog")
     g2 = ns["g0_consistency"](d2, verbose=False)
     g1 = ns["g0_consistency"](d1, verbose=False)
     check("consistency table is indexed by sector, one row each",
@@ -468,7 +484,7 @@ def run_checks(ns, ROOT, exp):
         gk.to_csv(gk_path, index=False)
         raised = False
         try:
-            ns["load_granular_data"]("test", mu=2, base=ROOT)
+            ns["load_granular_data"]("test", mu=2, base=ROOT, regression="cloglog")
         except ValueError as e:
             raised = "do not enumerate the same sectors" in str(e)
         check("a G_K.csv covering different sectors is refused, not silently misaligned",
@@ -486,7 +502,7 @@ def run_checks(ns, ROOT, exp):
         raised = False
         try:
             with contextlib.redirect_stdout(io.StringIO()):
-                ns["load_granular_data"]("test", mu=2, base=ROOT)
+                ns["load_granular_data"]("test", mu=2, base=ROOT, regression="cloglog")
         except ValueError as e:
             raised = "not the cumulative sum" in str(e)
         check("a G_K.csv whose G_cs is not the cumsum of G is refused", raised)
@@ -587,7 +603,7 @@ def run_checks(ns, ROOT, exp):
     try:
         pd.DataFrame([{"A129": c, "K": k, "var": 0.01} for c in exp["sector_names"]
                       for k in range(4)]).to_csv(gkv_path, index=False)
-        d_v = ns["load_granular_data"]("test", mu=2, base=ROOT)
+        d_v = ns["load_granular_data"]("test", mu=2, base=ROOT, regression="cloglog")
         cc_v = ns["count_curve"](d_v, K_values=(0, 1, 2, 3))
         axs_v = ns["plot_count_curve"](d_v, K_values=(0, 1, 2, 3))
         emp_all = [c for ax_ in axs_v.values() for c in ax_.containers
@@ -603,7 +619,7 @@ def run_checks(ns, ROOT, exp):
 
     # k_max truncates every count-curve input at once, so raising the constant is the
     # single place that widens the reporting.
-    d_k1 = ns["load_granular_data"]("test", mu=2, base=ROOT, k_max=1)
+    d_k1 = ns["load_granular_data"]("test", mu=2, base=ROOT, regression="cloglog", k_max=1)
     check("k_max truncates the empirical curve",
           d_k1["G_curve_K"] == [0, 1] and d_k1["G_pmf"].shape[1] == 2)
     check("k_max leaves G_target (the K = 0 targeted moment) untouched",
@@ -620,7 +636,7 @@ def run_checks(ns, ROOT, exp):
         g.to_csv(gk_path2, index=False)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            cc_gap = ns["count_curve"](ns["load_granular_data"]("test", mu=2, base=ROOT),
+            cc_gap = ns["count_curve"](ns["load_granular_data"]("test", mu=2, base=ROOT, regression="cloglog"),
                                        K_values=(0, 1, 2, 3))
         emp_gap = cc_gap["empirical"].values.reshape(exp["S"], 4)
         ref = np.array(exp["G_curve_emp"])
@@ -651,7 +667,7 @@ def run_checks(ns, ROOT, exp):
 
     print("\n=== 3. moment mask (must reproduce load_parameters.jl) ===")
     mask, S, nAA = d2["moment_mask"], d2["S"], d2["n_AA"]
-    off_gam = 1 + S + len(exp["emp_pi_r"]) + exp["n_coef"] + 1      # + beta_kappa
+    off_gam = 1 + S + len(exp["emp_pi_r"])
     gam_mask = mask[off_gam:off_gam + S * (nAA + 1)].reshape(S, nAA + 1)
     free_T = np.array(exp["T_ACTIVE"])                 # areas + the foreign column
     for s in range(S):
@@ -663,7 +679,7 @@ def run_checks(ns, ROOT, exp):
     check("foreign target row = 1 - domestic_share",
           close(d2["emp_gamma_T"][:, nAA], np.array(exp["foreign_share"])))
     check("kept gamma count", int(gam_mask.sum()) == exp["n_gamma_kept"])
-    check("G0 block never masked", mask[-S:].all())
+    check("G0 and regression blocks never masked", mask[-(S + exp["n_coef"] + 1):].all())
     check("kept total = n_gb + labor + industry + pi_r pieces",
           int(mask.sum()) == 1 + (S - 1) + (len(exp["emp_pi_r"]) - 1) + exp["n_gb"])
 
@@ -677,7 +693,7 @@ def run_checks(ns, ROOT, exp):
     check("import share split off the gamma block", close(sim["foreign_share"], exp["sim_foreign"]))
     check("G0", close(sim["G0"], exp["sim_final"]["G0"]))
 
-    d1 = ns["load_granular_data"]("test", mu=1, base=ROOT)
+    d1 = ns["load_granular_data"]("test", mu=1, base=ROOT, regression="cloglog")
     check("mu = 1 reads step1 moments",
           close(d1["simulated_moments_dict"]["reg_coef"],
                 np.array(exp["sim_final"]["reg"]) * 0.95))
@@ -687,17 +703,30 @@ def run_checks(ns, ROOT, exp):
     check("mu = 1 / mu = 2 folder routing",
           (d1["step_dir"], d1["inference_step"], d2["step_dir"], d2["inference_step"])
           == ("step1", "step2", "step3", "step3"))
+    # A run written in another block order has the same number of moments: it must be refused.
+    blocks_file = os.path.join(d2["folder"], "step3", "moment_blocks.txt")
+    blocks_text = open(blocks_file).read()
+    for stale_text in ("labor\nindustry\npi_r\nreg_coef\ngamma_ls\nG0\n", None):
+        os.remove(blocks_file)
+        if stale_text is not None:
+            open(blocks_file, "w").write(stale_text)
+        try:
+            ns["load_granular_data"]("test", mu=2, base=ROOT, regression="cloglog")
+            check("another order of the moment blocks refused", False)
+        except ValueError as err:
+            check("another order of the moment blocks refused", "another order" in str(err))
+        open(blocks_file, "w").write(blocks_text)
     try:
-        ns["load_granular_data"]("test", mu=3, base=ROOT)
+        ns["load_granular_data"]("test", mu=3, base=ROOT, regression="cloglog")
         check("bad mu rejected", False)
     except ValueError:
         check("bad mu rejected", True)
 
-    print("\n=== 5. fake-world inference: block-4 band and parameter intervals ===")
+    print("\n=== 5. fake-world inference: block-5 band and parameter intervals ===")
     E = np.array(exp["world_e"])
     wt = ns["reg_coef_world_table"](d2)
     sim4 = d2["simulated_moments_dict"]["reg_coef"]
-    check("block-4 table: one row per [beta_d ; beta_kappa], kappa last",
+    check("block-5 table: one row per [beta_d ; beta_kappa], kappa last",
           len(wt) == exp["n_coef"] + 1 and wt.index[-1] == "beta_kappa")
     check("band = simulated + quantiles of e = beta_world - beta_sim",
           close(wt["band_lo"].values, sim4 + np.quantile(E, 0.025, axis=0))
@@ -706,7 +735,7 @@ def run_checks(ns, ROOT, exp):
           close(wt["z"].values, (np.array(exp["reg_coef"]) - sim4 - E.mean(0)) / E.std(0, ddof=1)))
     r4 = np.array(exp["reg_coef"]) - sim4
     check("J = e_data' W_world e_data", close(wt.attrs["J"], r4 @ d2["W_world"] @ r4, 1e-9))
-    check("Omega_world and W_world loaded, block-4 sized",
+    check("Omega_world and W_world loaded, block-5 sized",
           d2["Omega_world"].shape == (exp["n_coef"] + 1,) * 2
           and close(d2["W_world"] @ d2["Omega_world"], np.eye(exp["n_coef"] + 1), 1e-8))
     pt = ns["world_param_table"](d2)
@@ -727,33 +756,38 @@ def run_checks(ns, ROOT, exp):
           close(T_est["T_cell"], T_est["T"][:, d2["aa_of_ze"]]
                 * np.array(exp["N_LS"], float) ** T_est["kappa"] * d2["CELL_MASK"]))
 
-    print("\n=== 6. gamma scatter: reference reconstruction ===")
-    x_free, y_free, x_ref, y_ref = ns["gamma_aa_points"](d2)
-    emp_aa, sim_aa = np.array(exp["emp_gamma_aa"]), np.array(exp["sim_gamma_aa"])
-    check("free points = active & non-reference areas", x_free.size == exp["n_gamma_area_kept"])
-    check("free points carry the right values",
-          close(sorted(x_free), sorted(emp_aa[free])) and close(sorted(y_free), sorted(sim_aa[free])))
-    ref_x_expected = [emp_aa[s, exp["T_REF_AA"][s]] for s in range(S) if free[s].any()]
-    ref_y_expected = [sim_aa[s, exp["T_REF_AA"][s]] for s in range(S) if free[s].any()]
-    check("reference x = observed reference share", close(sorted(x_ref), sorted(ref_x_expected)))
-    check("reference y = 1 - f_s - sum of the free simulated gammas == sim at the reference",
-          close(sorted(y_ref), sorted(ref_y_expected), 1e-12))
+    print("\n=== 6. the search over (alpha, kappa) and the over-identification test ===")
+    history = d2["search_history"]
+    search = ns["search_table"](d2)
+    check("local searches sorted by loss, gap to the best",
+          close(search["loss"], np.sort(history["local_loss"]))
+          and close(search["gap (%)"], 100 * (np.sort(history["local_loss"]) / history["local_loss"].min() - 1)))
+    check("failed pre-test points are counted", search.attrs["n_failed"] == 1)
+    test = ns["overidentification_test"](d2)
+    world_loss = d2["world_inference"]["loss"]
+    check("p-value: (1 + worlds with a larger loss) / (1 + worlds)",
+          close(test["p_value"], (1 + (world_loss >= history["local_loss"].min()).sum()) / (1 + world_loss.size)))
+    check("restrictions = distance coefficients - alphas", test["restrictions"] == exp["n_coef"] - 1)
+    draws_path = f"{d1['folder']}/step2/inference_world/world_inference_draws.npz"
+    saved = open(draws_path, "rb").read()
+    planted = dict(np.load(draws_path)); planted["estimate"] = planted["estimate"] * 1.01
+    np.savez(draws_path, **planted)
+    stale = ns["load_granular_data"]("test", mu=1, base=ROOT, regression="cloglog")["world_inference"]
+    open(draws_path, "wb").write(saved)
+    check("worlds drawn at another estimate are ignored", stale is None and d1["world_inference"] is not None)
+    check("no test when block 5 is just identified",
+          ns["overidentification_test"]({**d2, "n_tau": d2["n_coef"]}) is None)
+    draws = np.random.default_rng(0).multivariate_normal([1.0, 2.0], [[1.0, 0.6], [0.6, 2.0]], 100_000)
+    contour = ns["_covariance_ellipse"](draws)
+    center, precision = draws.mean(0), np.linalg.inv(np.cov(draws, rowvar=False))
+    distance_to = lambda x: np.einsum("bi,ij,bj->b", x - center, precision, x - center)
+    check("the 95% region holds 95% of normal draws",
+          abs((distance_to(draws) <= distance_to(contour).mean()).mean() - 0.95) < 0.005)
 
-    print("\n=== 7. WLS through the origin matches the Julia dashboard formula ===")
-    b, t = ns["wls_through_origin"](x_free, y_free, x_free)
-    w = x_free
-    b_ref = np.sum(w * x_free * y_free) / np.sum(w * x_free ** 2)
-    resid = y_free - b_ref * x_free
-    s2 = np.sum(w * resid ** 2) / max(len(x_free) - 1, 1)
-    t_ref = b_ref / np.sqrt(s2 / np.sum(w * x_free ** 2))
-    check("coefficient", close(b, b_ref))
-    check("t-stat", close(t, t_ref))
-    check("perfect fit gives b = 1", close(ns["wls_through_origin"](x_free, x_free, x_free)[0], 1.0, 1e-12))
-
-    print("\n=== 8. figures render ===")
+    print("\n=== 7. figures render ===")
     outdir = os.path.join(ROOT, "out")
     os.makedirs(outdir, exist_ok=True)
-    for fn, kw in (("plot_gamma_aa", {}), ("plot_pi_r", {}), ("plot_reg_coef", {}),
+    for fn, kw in (("plot_search", {}), ("plot_overidentification", {}), ("plot_reg_coef", {}),
                    ("plot_G0", {}), ("plot_count_curve", {"K_values": (0, 1, 2, 3)}),
                    ("plot_parameter_ci", {}), ("plot_world_covariance", {})):
         try:
@@ -783,9 +817,9 @@ def run_checks(ns, ROOT, exp):
     cov4 = np.load(os.path.join(ROOT, "baseline_test", f"beta_cov_{COEF_SPEC}.npy"))
     se4 = np.sqrt(np.diag(cov4))
     emp4 = np.array(exp["reg_coef"])
-    check("beta_cov loaded as reg_coef_cov, block-4 sized",
+    check("beta_cov loaded as reg_coef_cov, block-5 sized",
           d2["reg_coef_cov"] is not None and close(d2["reg_coef_cov"], cov4))
-    check("block-4 table: data interval = beta_hat -/+ 1.96 se",
+    check("block-5 table: data interval = beta_hat -/+ 1.96 se",
           close(wt["data_se"].values, se4)
           and close(wt["data_lo"].values, emp4 - 1.959963984540054 * se4, 1e-12)
           and close(wt["data_hi"].values, emp4 + 1.959963984540054 * se4, 1e-12))
@@ -795,12 +829,41 @@ def run_checks(ns, ROOT, exp):
           len(seg_e) == nd and close(sorted([seg_e[-1][0][1], seg_e[-1][1][1]]),
                                      [wt["data_lo"].iloc[nd - 1], wt["data_hi"].iloc[nd - 1]], 1e-9)
           and "CI" in emps[0].get_label())
-    d_second = ns["load_granular_data"]("test2", mu=2, base=ROOT)
+    d_second = ns["load_granular_data"]("test2", mu=2, base=ROOT, regression="cloglog")
     check("no beta_cov file: no data interval, empirical point without bar",
           d_second["reg_coef_cov"] is None and ns["data_reg_coef_interval"](d_second) is None
           and "data_lo" not in ns["reg_coef_world_table"](d_second))
 
-    # block 4 as average marginal effects in pp (Fig. 4, Panel A's reading)
+    # block 5 as a Poisson regression of the number of suppliers (the main specification):
+    # the same tree under its `_ppml` name
+    ppml_run = os.path.join(ROOT, "reporting_test_profiled_aa_gran_kappa_nlo1_ppml_pso")
+    shutil.copytree(os.path.join(ROOT, "reporting_test_profiled_aa_gran_kappa_nlo1_pso"), ppml_run)
+    d_ppml = ns["load_granular_data"]("test", mu=2, base=ROOT)
+    check("default loader: the _ppml tree", d_ppml["folder"].name == os.path.basename(ppml_run))
+    cells = ns["reg_cell_sample"](d_ppml)
+    check("PPML sample: groups with a supplier and at least two cells, a superset of the cloglog's",
+          bool((cells.groupby("group")["n_suppliers"].sum() > 0).all() and (cells.groupby("group").size() > 1).all())
+          and len(cells) >= len(ns["reg_cell_sample"](d2)))
+    design = pd.get_dummies(cells["group"]).astype(float)
+    for c in range(1, exp["n_coef"] + 1):
+        design.insert(c - 1, f"category_{c}", (cells["bin"] == c).astype(float) if exp["n_coef"] > 1 else cells["log_d"])
+    design.insert(exp["n_coef"], "log_n", cells["log_n"])
+    glm = sm.GLM(cells["n_suppliers"], design, family=sm.families.Poisson()).fit(tol=1e-13, maxiter=200)
+    check("PPML target = Poisson with group dummies (statsmodels)",
+          close(d_ppml["reg_coef"], glm.params.iloc[:exp["n_coef"] + 1], 1e-6),
+          f'{d_ppml["reg_coef"]} vs {glm.params.iloc[:exp["n_coef"] + 1].to_numpy()}')
+    check("PPML covariance: symmetric, positive standard errors",
+          close(d_ppml["reg_coef_cov"], d_ppml["reg_coef_cov"].T) and bool((np.diag(d_ppml["reg_coef_cov"]) > 0).all()))
+    effects = ns["extensive_ame_table"](d_ppml)
+    check("PPML effects: 100 (exp(beta) - 1) percent by category, then the elasticity",
+          close(effects["data"], 100 * np.r_[0.0, np.expm1(d_ppml["reg_coef"][:-1]), d_ppml["reg_coef"][-1]], 1e-10))
+    ns["plot_extensive_ame"](d_ppml, table=effects, save_to=os.path.join(outdir, "plot_effects_ppml.pdf"))
+    ns["plot_reg_coef"](d_ppml, save_to=os.path.join(outdir, "plot_reg_coef_ppml.pdf"))
+    ppml_table = ns["generate_combined_table"]([{"industry": "test", "display_name": "Test"}], mu=2, base=ROOT,
+                                               output_file=None)
+    check("Panel C names the Poisson regression", "Number of Suppliers (Poisson)" in ppml_table)
+
+    # block 5 as average marginal effects in pp (Fig. 4, Panel A's reading)
     smp = ns["reg_cell_sample"](d2)
     nd = exp["n_coef"]
     xb = ns["_index_no_fe"](smp, d2["empirical_moments_dict"]["reg_coef"], nd)
@@ -865,7 +928,7 @@ def run_checks(ns, ROOT, exp):
     tex = ns["generate_combined_table"](
         [{"industry": "test", "display_name": "Synthetic A"},
          {"industry": "test2", "display_name": "Synthetic B"}],
-        output_file=os.path.join(outdir, "moments.tex"), mu=2, base=ROOT,
+        output_file=os.path.join(outdir, "moments.tex"), mu=2, base=ROOT, regression="cloglog",
         name_A129_path=os.path.join(ROOT, "does_not_exist.csv"))
     check("both industries have their own column pair",
           "Synthetic A" in tex and "Synthetic B" in tex
@@ -910,7 +973,7 @@ def run_checks(ns, ROOT, exp):
     ptex = ns["generate_parameter_table"](
         [{"industry": "test", "display_name": "Synthetic A"},
          {"industry": "test2", "display_name": "Synthetic B"}],
-        output_file=os.path.join(outdir, "params.tex"), mu=2, base=ROOT)
+        output_file=os.path.join(outdir, "params.tex"), mu=2, base=ROOT, regression="cloglog")
     check("parameter table: alpha, kappa and N_s with their world interval",
           r"$\kappa$" in ptex and r"$\alpha$" in ptex and r"$\hat N_s$" in ptex
           and f"[{pt.loc['kappa', 'q_lo']:.3f}, {pt.loc['kappa', 'q_hi']:.3f}]" in ptex)
@@ -922,7 +985,7 @@ def run_checks(ns, ROOT, exp):
 
     print("\n=== 10. mismatched-flags guard ===")
     try:
-        ns["load_granular_data"]("test", mu=2, base=ROOT, granular=False)
+        ns["load_granular_data"]("test", mu=2, base=ROOT, regression="cloglog", granular=False)
         check("wrong --granular flag is caught", False)
     except (ValueError, FileNotFoundError) as e:
         check("wrong --granular flag is caught", True)
@@ -954,19 +1017,19 @@ def run_checks(ns, ROOT, exp):
 
     print("\n=== 12. labels: the Julia layout with kappa ===")
     check("no Jacobian when the sensitivity part is not asked for",
-          ns["load_granular_data"]("test", mu=2, base=ROOT,
+          ns["load_granular_data"]("test", mu=2, base=ROOT, regression="cloglog",
                                    parts=("core", "moments", "inference"))["J"] is None)
-    check("moment blocks: labor, industry-1, pi_r-1, [beta_d ; beta_kappa], gamma free, G0",
+    check("moment blocks: labor, industry-1, pi_r-1, gamma free, [beta_d ; beta_kappa], G0",
           list(d2["moment_block_sizes"]) ==
-          [1, S - 1, exp["n_AA"] - 1, exp["n_coef"] + 1, exp["n_gamma_kept"], S]
+          [1, S - 1, exp["n_AA"] - 1, exp["n_gamma_kept"], exp["n_coef"] + 1, S]
           and sum(d2["moment_block_sizes"]) == exp["n_mom_kept"])
-    check("block-4 labels as MOMENT_LABELS writes them",
+    check("block-5 labels as MOMENT_LABELS writes them",
           [l for l in d2["moment_labels"] if l.startswith("beta")] ==
           ["beta_d[]0,50]]", "beta_d[]50,100]]", "beta_d[>100]", "beta_kappa"])
-    d0 = ns["load_granular_data"]("test", mu=2, base=ROOT, parts=("core", "moments"))
-    check("parameter blocks: chi_L, chi_s-1, A-1, [alpha ; kappa], T free (no psi block)",
+    d0 = ns["load_granular_data"]("test", mu=2, base=ROOT, regression="cloglog", parts=("core", "moments"))
+    check("parameter blocks: chi_L, chi_s-1, A-1, T free, [alpha ; kappa] (no psi block)",
           list(d0["param_block_sizes"]) ==
-          [1, S - 1, exp["n_AA"] - 1, 2, exp["n_gamma_kept"]]
+          [1, S - 1, exp["n_AA"] - 1, exp["n_gamma_kept"], 2]
           and "kappa" in d0["param_labels"]
           and not any(l.startswith("psi[") for l in d0["param_labels"]))
     check("gamma moment labels and T parameter labels enumerate the same (s, AA) pairs",
@@ -983,7 +1046,7 @@ def run_checks(ns, ROOT, exp):
           and all(abs(T_est["T"][s, exp["T_REF_AA"][s]] - 1) < 1e-12 for s in range(S))
           and ((T_est["PhiF"] > 0) == np.array(exp["T_ACTIVE"])[:, -1]).all())
     ws = ns["world_weight_summary"](d2)
-    check("world_weight_summary returns the block-4 table", ws is not None and len(ws) == exp["n_coef"] + 1)
+    check("world_weight_summary returns the block-5 table", ws is not None and len(ws) == exp["n_coef"] + 1)
 
     print("\n=== 13. moment sensitivity: CRN Jacobian and profiles (sensitivity.jl) ===")
     Jd, K_S = np.array(exp["sens_Jd"]), exp["sens_K"]
@@ -992,10 +1055,10 @@ def run_checks(ns, ROOT, exp):
           and d2["param_labels"] == exp["sens_labels"])
     check("parameter blocks in column order, kappa its own block",
           d2["param_block_names"] == ["chi_L", "Industry shares", "Productivity",
-                                      "Trade cost", "Density", "Comparative advantage",
+                                      "Comparative advantage", "Trade cost", "Density",
                                       "Variety count"]
-          and list(d2["param_block_sizes"]) == [1, S - 1, exp["n_AA"] - 1, 1, 1,
-                                               exp["n_gamma_kept"], S]
+          and list(d2["param_block_sizes"]) == [1, S - 1, exp["n_AA"] - 1,
+                                               exp["n_gamma_kept"], 1, 1, S]
           and d2["n_N_cols"] == S)
     check("J is the mean over the K draw sets, its SE = sd / sqrt(K)",
           close(d2["J"], Jd.mean(0)) and close(d2["J_sd"], Jd.std(0, ddof=1) / np.sqrt(K_S)))
@@ -1011,7 +1074,7 @@ def run_checks(ns, ROOT, exp):
           bool((pt.loc["alpha", "slope"] < 0).all() and (pt.loc["alpha", "monotone"] == 1).all()))
     i_g0 = exp["n_mom_kept"] - S
     band = ns["world_data_band"](d2, i_g0)
-    Gw = np.load(os.path.join(ROOT, "reporting_test_profiled_aa_gran_kappa_pso", "step2",
+    Gw = np.load(os.path.join(ROOT, "reporting_test_profiled_aa_gran_kappa_nlo1_pso", "step2",
                               "world_residuals.npz"))["G_world"][:, 0]
     check("the G0 data band is the 5/95% of the worlds' empty-cell share",
           band is not None and close(band, np.quantile(Gw, [0.05, 0.95])))

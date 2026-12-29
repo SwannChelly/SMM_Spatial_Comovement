@@ -166,10 +166,10 @@ Estimation matches five blocks of moments (empirical vs. model):
 | 1 | aggregate labor share | economy-wide labor share |
 | 2 | industry shares `π_s` | share of each upstream sector |
 | 3 | regional shares `π_r` | share of activity by region |
-| 4 | `reg_coef` | coefficients of a regression of supplier probability on distance (the **extensive margin** of sourcing) |
-| 5 | `γ_ls` | the sourcing shares of Section 4 — who buys from whom |
+| 4 | `γ_ls` | the sourcing shares of Section 4 — who buys from whom |
+| 5 | `reg_coef` | coefficients of a regression of supplier probability on distance (the **extensive margin** of sourcing) |
 
-Block 4 deserves a word. Empirically it is the regression of "does region `r`
+Block 5 deserves a word. Empirically it is the regression of "does region `r`
 source anything from region `r'`" on distance. In the analytical model the
 regressand is the whole-industry extensive margin
 `ρ̃_{r's}(z) = 1 − ∏_dr (1 − ρ_{r'drs}(z))` (probability of winning *somewhere*),
@@ -190,7 +190,7 @@ elasticity `α`.
 | `α` | `alpha` | trade-cost elasticity (`N_TAU` of them: one power-law coefficient, or one per distance bin) |
 | `T_{sr}` | `T` | Fréchet scale / comparative advantage by sector-region |
 
-The only trade-cost parameter is `α`. The distance regression coefficients of block 4
+The only trade-cost parameter is `α`. The distance regression coefficients of block 5
 (`reg_coef`) — sometimes written `β` in the extensive-margin regression of Section 6 —
 are **moments the model matches, not parameters.** The moment count `N_REG` and the
 parameter count `N_TAU` are independent.

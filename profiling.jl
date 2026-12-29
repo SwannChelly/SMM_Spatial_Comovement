@@ -2,7 +2,7 @@
 #
 # The search runs over (α, κ) only. At each (α, κ), `profile_ge` returns the area-level
 # comparative advantage T and the aggregates (χ^L, χ^s, A) that reproduce, exactly and
-# jointly, the sourcing shares γ_{s,a} (block 5) and blocks 1–3 (labour share, sector
+# jointly, the sourcing shares γ_{s,a} (block 4) and blocks 1–3 (labour share, sector
 # shares, downstream sales shares), with the expected Eaton–Kortum prices in closed form.
 # These blocks are therefore just-identified; [β_d ; β_κ] and Ḡ_s(0) are left to (α, κ)
 # and N_s. Only the closed-form PRICES are used here — the extensive-margin moments
@@ -514,7 +514,7 @@ const PROFILE_WARM_CACHE = Ref{Union{Nothing, Tuple{Matrix{Float64}, Vector{Floa
 """
 function profile_ge_warm(alpha; kwargs...)
     # Warm start. Successive objective evaluations on one worker (`profile_theta`, e.g. the
-    # PSO particles a worker scores) sit at nearby (α, κ), and the Sinkhorn fixed point converges linearly
+    # points a local search visits) sit at nearby (α, κ), and the Sinkhorn fixed point converges linearly
     # (≈ 0.98 per pass near α ≈ 1, hundreds of passes from T_rs_init). Starting from the last
     # converged (T*, x*) cuts that count; it is a SPEED device only, since a converged result
     # is the unique fixed point (up to the stopping tolerance, ≈ 1e-9 in logs, which is why

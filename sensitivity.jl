@@ -5,7 +5,7 @@
 #
 #   1. JACOBIAN `sensitivity_jacobian`. Central finite differences of the masked moment
 #      vector with COMMON RANDOM NUMBERS: the + and − evaluations of a column share the
-#      productivity draws, the block-4 network permutations and the variety counts
+#      productivity draws, the block-5 network permutations and the variety counts
 #      (N̂_s pinned at the base value of that draw set). It is computed on the
 #      estimation draws (`J_est`, the derivative of the surface the optimiser actually
 #      minimised) and on K independent draw sets (randomised Sobol nets + their own
@@ -27,8 +27,9 @@
 #        T[s,a]    partial derivative, T free (every identified, non-reference area).
 #        aggregate partial derivative of χ^L, χ^s[2:S], A[2:R_d] (the normalised-out
 #                  χ^s[1] and A[1] are gauge directions and are skipped).
-#        N_s       unit difference in varieties, (m(N+1) − m(N−1))/2 (forward at N = 1),
-#                  other sectors pinned. Only blocks 4 and 6 move: the value blocks
+#        N_s       unit difference in varieties, (m(N+1) − m(N−1))/2 (forward at N = 1,
+#                  backward when N is the draw count, beyond which the model is not simulated),
+#                  other sectors pinned. Only blocks 5 and 6 move: the value blocks
 #                  are computed on the full draw set and carry no N_s.
 #      Log steps (θ·e^{±h}) for the positive parameters, an additive step for κ; the
 #      stored derivative is in LEVELS (∂m/∂θ), N_s in varieties.
@@ -54,7 +55,7 @@ const SENS_SEED = 41_000_000
     sens_drawset(k; seed) -> (u, w, perms)
 
 k = 0: the estimation draws (`U_DRAWS`, flat weights, the cached `cell_perms`).
-k ≥ 1: an independent randomised Sobol set with its own block-4 permutations.
+k ≥ 1: an independent randomised Sobol set with its own block-5 permutations.
 """
 sens_drawset(k::Int; seed::Int = SENS_SEED) =
     k == 0 ? (u = U_DRAWS, w = SAMPLE_WEIGHTS, perms = nothing) : world_simulator(seed + k)
@@ -77,6 +78,7 @@ end
 The Jacobian's parameter axis: (label, kind, index) with `kind ∈ (:aggregate, :alpha,
 :kappa, :T, :N)`; `index` is the position in θ, or the sector for `:N`. The T columns include
 the foreign scales (Φ^F_s and the countries' T_ps), every non-reference column of `T_MASK`.
+The order is that of the moment blocks each group matches: (χ, A), T, (α, κ), N_s.
 """
 function sens_columns(theta::AbstractVector; include_T::Bool = true, include_aggregates::Bool = true)
     columns = NamedTuple{(:label, :kind, :index), Tuple{String, Symbol, Int}}[]
@@ -89,16 +91,16 @@ function sens_columns(theta::AbstractVector; include_T::Bool = true, include_agg
             push!(columns, (label = PARAM_LABELS[i], kind = :aggregate, index = i))
         end
     end
-    for i in alpha_range()
-        push!(columns, (label = PARAM_LABELS[i], kind = :alpha, index = i))
-    end
-    push!(columns, (label = "kappa", kind = :kappa, index = kappa_index()))
     if include_T
         for reduced_position in T_ID_REDUCED
             i = t_param_start() - 1 + reduced_position
             push!(columns, (label = PARAM_LABELS[i], kind = :T, index = i))
         end
     end
+    for i in alpha_range()
+        push!(columns, (label = PARAM_LABELS[i], kind = :alpha, index = i))
+    end
+    push!(columns, (label = "kappa", kind = :kappa, index = kappa_index()))
     for s in 1:S
         push!(columns, (label = "N_s[$(SECTOR_NAMES[s])]", kind = :N, index = s))
     end
@@ -139,7 +141,7 @@ function _sens_column_task(theta, column, k::Int, N_base::Vector{Int}, h::Float6
     try
         if column.kind === :N
             s = column.index
-            N_up = copy(N_base); N_up[s] += 1
+            N_up = copy(N_base); N_up[s] = min(N_base[s] + 1, size(draw_set.u, 1))   # never above the draw count
             N_down = copy(N_base); N_down[s] = max(N_base[s] - 1, 1)
             m_up, _ = sens_moments(theta, draw_set; N_fixed = N_up)
             m_down, _ = sens_moments(theta, draw_set; N_fixed = N_down)
@@ -181,7 +183,7 @@ function sensitivity_jacobian(theta::AbstractVector; K::Int = 10, h::Float64 = 0
     base_moments = pmap(k -> sens_moments(theta_vec, sens_drawset(k; seed = seed)), 0:K)
     N_base = [draw_result[2] for draw_result in base_moments]
     tasks = [(j, k) for k in 0:K for j in 1:n_params]
-    column_derivatives = pmap(t -> _sens_column_task(theta_vec, columns[t[1]], t[2], N_base[t[2] + 1], h, seed), tasks)
+    column_derivatives = pmap_progress(t -> _sens_column_task(theta_vec, columns[t[1]], t[2], N_base[t[2] + 1], h, seed), tasks; label = "Jacobian")
 
     J_all = fill(NaN, K + 1, n_moments, n_params)
     for ((j, k), derivative) in zip(tasks, column_derivatives)
@@ -210,7 +212,7 @@ end
 """
     profile_grid(theta, c; G=15, span=2.0, kappa_span=0.5) -> Vector
 
-α_k: `α̂ · span^{range(−1, 1)}`, inside `[1e-4, ALPHA_MAX]`. κ: `κ̂ ± kappa_span`, inside
+α_k: `α̂ · span^{range(−1, 1)}`, inside `[ALPHA_MIN, ALPHA_MAX]`. κ: `κ̂ ± kappa_span`, inside
 the κ box. N_s: the integers `round(N̂ · span^{range(−1, 1)})` in `[1, N_HI_CAP[s]]`. The
 estimate itself is always on the grid.
 """
@@ -219,7 +221,7 @@ function profile_grid(theta::AbstractVector, column, N_hat::Vector{Int}; G::Int 
     grid_steps = range(-1, 1; length = G)
     if column.kind === :alpha
         alpha_hat = theta[column.index]
-        return sort(unique(vcat(alpha_hat, clamp.(alpha_hat .* span .^ grid_steps, 1e-4, ALPHA_MAX))))
+        return sort(unique(vcat(alpha_hat, clamp.(alpha_hat .* span .^ grid_steps, ALPHA_MIN, ALPHA_MAX))))
     elseif column.kind === :kappa
         kappa = theta[column.index]
         return sort(unique(vcat(kappa, clamp.(kappa .+ kappa_span .* grid_steps, KAPPA_LO, KAPPA_HI))))
@@ -262,9 +264,9 @@ end
 # The moments a parameter is meant to move (Figure D.1 pairs one moment with one
 # parameter): α → the distance coefficients, κ → β_κ, N_s → Ḡ_s(0).
 function profile_targets(column)
-    block4 = collect(BLOCK_RANGES[4])
-    column.kind === :alpha && return block4[1:(end - 1)]
-    column.kind === :kappa && return [block4[end]]
+    regression_rows = collect(BLOCK_RANGES[5])
+    column.kind === :alpha && return regression_rows[1:(end - 1)]
+    column.kind === :kappa && return [regression_rows[end]]
     return [collect(BLOCK_RANGES[6])[column.index]]
 end
 
@@ -288,7 +290,7 @@ function sensitivity_profiles(theta::AbstractVector; K::Int = 10, G::Int = 15,
     grids = [profile_grid(theta_vec, column, N_base[1]; G = G, span = span, kappa_span = kappa_span) for column in columns]
     println("Sensitivity profiles: $(length(columns)) parameters × ≤ $(maximum(length.(grids))) points × $(K + 1) draw sets")
     tasks = [(j, k) for j in eachindex(columns) for k in 0:K]
-    profile_results = pmap(t -> _profile_task(theta_vec, columns[t[1]], grids[t[1]], t[2], N_base[t[2] + 1], seed), tasks)
+    profile_results = pmap_progress(t -> _profile_task(theta_vec, columns[t[1]], grids[t[1]], t[2], N_base[t[2] + 1], seed), tasks; label = "profiles")
 
     data_moments = vec(empirical_moments)
     profile_file(l) = "profile_" * replace(l, r"[^A-Za-z0-9_]+" => "_") * ".npz"

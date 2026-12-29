@@ -121,6 +121,12 @@ assert max(D_fixed.values()) - min(D_fixed.values()) < 1e-9, \
      D_fixed)
 # the continuum benchmark is simulated here instead of read from a second parquet
 cont = utils.continuum_data(data, theta_plus, n_var=40, n_rep=2)
+# the count asked for replaces theta+'s, in every sector; by default it is the run's N_MAX
+continuum_counts = np.asarray(cont["post_hoc_N_hat"])
+assert (continuum_counts == 40).all(), continuum_counts
+default_counts = utils.continuum_economy(data, theta_plus, n_rep=1).meta["N"]
+expected_count = utils._draw_count_from_diagnostics(data) or utils.N_MAX_BASELINE
+assert (np.asarray(default_counts) == expected_count).all(), (default_counts, expected_count)
 rep = diffusion_lib.granularity_report(data=regs["Both forces"][1], radii=(200,),
                                        continuum=cont["suppliers"], verbose=False)
 assert "granularity" in rep.columns and np.isfinite(rep["granularity"]).any()
@@ -336,6 +342,17 @@ for kw in ({}, {"equalise_T": True}):
         f = geom6d["by_sector"][s]["f"]
         worst6d = max(worst6d, float((np.abs(imp.mean(axis=0) - f) / np.sqrt(f * (1 - f) / imp.shape[0])).max()))
 assert worst6d < 5.0, worst6d
+# the untargeted distribution of purchases by distance: the closed form is the mean of the
+# simulated economies (imports by country included), and the data shares add up to one
+import report_lib                                                     # noqa: E402
+purchases6d = report_lib.purchases_by_distance(data6d, n_rep=2000)
+draws6d = purchases6d.attrs["draws"]
+present = draws6d.std(axis=0) > 0
+z6d = ((draws6d.mean(axis=0) - purchases6d["simulated"].to_numpy())[present]
+       / (draws6d.std(axis=0)[present] / np.sqrt(len(draws6d))))
+assert present.sum() >= 2 and np.abs(z6d).max() < 4.0, z6d
+assert np.allclose(purchases6d[["data", "simulated"]].sum(), 1.0)
+print(f"6e ok  purchases by distance: closed form = mean of 2000 economies (max |z| {np.abs(z6d).max():.2f})")
 shutil.rmtree(TMP6d, ignore_errors=True)
 print(f"6d ok  foreign geography: countries laid out as Julia's T columns (TF/gamma_F), the "
       f"suppliers' scales add up to Phi^F_rs, f_rs of the spatial sector spans "

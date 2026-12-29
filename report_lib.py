@@ -1,8 +1,9 @@
 """
 The fit of the structural model to its targets -- the library behind `model_report.ipynb`.
 
-Moment tables, the sourcing-share and downstream-sales fit, the extensive margin and the
-zero-supplier share with their standard errors, the count curve, the Jacobian and what it
+Moment tables, the extensive margin and the zero-supplier share with their bands, the count
+curve, the search over (alpha, kappa) and the over-identification test, the untargeted
+distribution of purchases by distance, the Jacobian and what it
 says about identification, the moment covariance matrices, and the untargeted distance
 elasticity of spatial comovement.
 """
@@ -21,11 +22,11 @@ import statsmodels.api as sm
 import pyfixest as pf          # PPML with absorbed fixed effects (ppmlhdfe)
 
 from utils import (
-    EMPIRICAL_MEAN_LOG_D, NU_S_DEFAULT, THETA_DEFAULT,
+    CF_COLORS, EMPIRICAL_MEAN_LOG_D, NU_S_DEFAULT, THETA_DEFAULT,
     _despine, _downstream_ze_index, _read_named_value, _ze_key, fs, get_figsize,
     load_granular_data, pct, reference_color, set_name_axis_fontsize, sim_color,
     toulouse_color, unpack_estimated_T, log_tau, tau_elasticity, tau_log_knots, reg_cell_sample,
-    sourcing_geometry,
+    reporting_folder, sourcing_geometry, simulate_economy, extended_parameters, distance_category,
 )
 
 
@@ -43,13 +44,14 @@ def generate_combined_table(industries_config, output_file="moments_comparison_c
     LaTeX table with one {Emp., Sim.} column pair per industry.
 
     Panel A: aggregate labor share.  Panel B: aggregate industry shares.
-    Panel C: the extensive margin, block 4 = [beta_d ; beta_kappa] -- the cell cloglog
-    of has_sup on the distance regressor(s) and on ln n_ls. Under each simulated
+    Panel C: block 5 = [beta_d ; beta_kappa] -- the cell-level Poisson regression of the
+    number of suppliers (or the cloglog of their presence, `regression="cloglog"`) on the
+    distance regressor(s) and on ln n_ls. Under each simulated
     coefficient, in parentheses, its fake-world standard deviation (sd of
     e = beta_world - beta_sim across the Step-2 worlds, `reg_coef_world_table`) when
     Step 2 has run. Under each EMPIRICAL coefficient, in brackets, its 95% sampling
-    interval (cluster-robust by ZE, `data_reg_coef_interval`) when `beta_cov_<n>.npy`
-    is in the input folder. beta_kappa is reported here only (`plot_reg_coef` draws beta_d).
+    interval (cluster-robust by ZE, `data_reg_coef_interval`; for the cloglog, when
+    `beta_cov_<n>.npy` is in the input folder). beta_kappa is reported here only (`plot_reg_coef` draws beta_d).
     Panel D: the import share of each upstream sector, f_s = 1 - domestic_share, the
     foreign row of the sourcing-share block. It is a PROFILED moment: Phi^F_s is set so
     the closed-form share equals the target exactly, so the simulated share differs from
@@ -129,7 +131,7 @@ def generate_combined_table(industries_config, output_file="moments_comparison_c
                     if len(m) else ["---", "---"])
         panel_B_rows.append(row)
 
-    # --- Panel C: block 4 -----------------------------------------------------
+    # --- Panel C: block 5 -----------------------------------------------------
     # Rows are keyed on the coefficient LABEL (bins or ln d, then ln n), so two industries
     # estimated with the same n_coef line up; a label absent from one industry is `---`.
     all_coef_labels, coef_values, coef_sds, coef_cis = [], {}, {}, {}
@@ -139,6 +141,7 @@ def generate_combined_table(industries_config, output_file="moments_comparison_c
         for l in coef_labels:
             if l not in all_coef_labels:
                 all_coef_labels.append(l)
+        is_ppml = industry_data["regression"] == "ppml"
         emp_coef = industry_data["empirical_moments_dict"]["reg_coef"]
         sim_coef = industry_data["simulated_moments_dict"]["reg_coef"]
         world_table = reg_coef_world_table(industry_data)
@@ -176,8 +179,8 @@ def generate_combined_table(industries_config, output_file="moments_comparison_c
         latex += str(row[0]) + " & " + " & ".join(fmt(value) for value in row[1:]) + " \\\\\n"
 
     latex += "\\midrule\n"
-    latex += (f"\\multicolumn{{{1 + 2 * n_ind}}}{{l}}{{\\textbf{{Panel C: Extensive Margin "
-            f"(cell cloglog)}}}} \\\\\n")
+    latex += (f"\\multicolumn{{{1 + 2 * n_ind}}}{{l}}{{\\textbf{{Panel C: "
+              f"{'Number of Suppliers (Poisson)' if is_ppml else 'Extensive Margin (cell cloglog)'}}}}} \\\\\n")
     latex += "\\midrule\n"
     any_sd = any_ci = False
     for l in all_coef_labels:
@@ -213,8 +216,9 @@ def generate_combined_table(industries_config, output_file="moments_comparison_c
             r"from the model calibrated on each industry, evaluated at " + mu_label + r". "
             r"``Emp.'' = Empirical, ``Sim.'' = Simulated. Panel~A reports the aggregate labor "
             r"share, Panel~B the sectoral industry shares. ``---'' indicates the sector is not "
-            r"present in that industry's sample. Panel~C reports the cell-level cloglog of the "
-            r"supplier indicator on distance and on the log number of establishments $n_{ls}$, "
+            r"present in that industry's sample. Panel~C reports the cell-level "
+            + ("Poisson regression of the number of suppliers" if is_ppml else "cloglog of the supplier indicator")
+            + r" on distance and on the log number of establishments $n_{ls}$, "
             r"with a sector $\times$ attraction-area fixed effect; the model counterpart is "
             r"averaged over 100 networks of $\hat N_s$ varieties."
             + (r" In brackets under Emp.: the 95\% confidence interval of the empirical "
@@ -326,137 +330,6 @@ def generate_parameter_table(industries_config, output_file="parameters_combined
 # Fit: sourcing shares and downstream sales
 # ============================================================================
 
-def bubble_scatter(ax, x, y, xlabel, ylabel, title, size_scale=300,
-                   regression_line=False, weights=None, color=None, label=None):
-    """Bubble scatter of simulated against empirical, with a WLS-through-origin fit."""
-    x, y = np.asarray(x, float), np.asarray(y, float)
-    keep = x > 0
-    x, y = x[keep], y[keep]
-    weights_used = np.ones_like(x) if weights is None else np.asarray(weights, float)[keep]
-
-    lims = [min(x.min(), y.min()) * 0.9, max(x.max(), y.max()) * 1.1]
-    ax.scatter(x, y, s=size_scale * x / x.max(), alpha=1, edgecolor="black",
-               linewidths=0.5, color=color or toulouse_color, label=label)
-
-    slope, t_stat = wls_through_origin(x, y, weights_used)
-    ax.text(0.98, 0.09, rf"Coefficient: ${np.round(slope, 3)}$", ha="right", va="bottom",
-            fontsize=fs(10), transform=ax.transAxes)
-    ax.text(0.98, 0.01, rf"t-stat: ${np.round(t_stat, 1)}$", ha="right", va="bottom",
-            fontsize=fs(10), transform=ax.transAxes)
-
-    if regression_line:
-        x_line = np.linspace(0, lims[1], 100)
-        ax.plot(x_line, slope * x_line, linestyle="--", color="green")
-    else:
-        ax.plot(lims, lims, color="black")
-
-    ax.set_xlim(lims)
-    ax.set_ylim(lims)
-    ax.set_xlabel(xlabel)
-    ax.set_ylabel(ylabel)
-    ax.set_title(title)
-    ax.grid(linestyle="dashed", alpha=0.5)
-    _despine(ax)
-    return slope, t_stat
-
-
-def wls_through_origin(x, y, weights=None):
-    """b and its t-stat for y = b*x (no intercept); weights default to x."""
-    x, y = np.asarray(x, float), np.asarray(y, float)
-    weights_used = x if weights is None else np.asarray(weights, float)
-    denom = np.sum(weights_used * x ** 2)
-    slope = np.sum(weights_used * x * y) / denom
-    resid = y - slope * x
-    residual_variance = np.sum(weights_used * resid ** 2) / max(len(x) - 1, 1)
-    slope_se = np.sqrt(residual_variance / denom)
-    return slope, (slope / slope_se if slope_se > 0 else np.inf)
-
-
-def gamma_aa_points(data):
-    """
-    Split the AA-level gamma moments into the two series the dashboard panel plots.
-
-    Returns (x_free, y_free, x_ref, y_ref):
-      * free      — active, non-reference (sector, AA) pairs, i.e. the moments that
-                    actually enter the criterion;
-      * reference — each sector's dropped reference area, RECONSTRUCTED from the
-                    within-sector adding-up constraint on TOTAL purchases (as Julia's
-                    GAMMA_REF_MAP, c_s = 1)
-                        gamma_ref,s = 1 - f_s - sum_{a != ref} gamma_{s,a},
-                    applied to the SIMULATED gammas and import share f_s; its x is the
-                    observed share.
-    """
-    emp_gamma, sim_gamma = data["empirical_moments_dict"]["gamma_aa"], data["simulated_moments_dict"]["gamma_aa"]
-    S, reference_area, active = data["S"], data["T_REF_AA"], data["AA_ACTIVE"]
-    f_sim = data["simulated_moments_dict"].get("foreign_share")
-    domestic_total = 1.0 - (np.zeros(S) if f_sim is None else np.asarray(f_sim, float))
-
-    free = active.copy()
-    for s in range(S):
-        if reference_area[s] >= 0:
-            free[s, reference_area[s]] = False
-
-    x_free, y_free = emp_gamma[free], sim_gamma[free]
-    x_ref, y_ref = [], []
-    for s in range(S):
-        if reference_area[s] < 0 or not free[s].any() or emp_gamma[s, reference_area[s]] <= 0:
-            continue
-        x_ref.append(emp_gamma[s, reference_area[s]])
-        y_ref.append(domestic_total[s] - sim_gamma[s, free[s]].sum())
-    keep = x_free > 0
-    return x_free[keep], y_free[keep], np.array(x_ref), np.array(y_ref)
-
-
-def plot_gamma_aa(data, ax=None, save_to=None):
-    """Empirical vs simulated gamma at the attraction-area level (dashboard panel 1)."""
-    x_free, y_free, x_ref, y_ref = gamma_aa_points(data)
-    fig, ax = (plt.subplots(figsize=get_figsize()) if ax is None else (ax.figure, ax))
-
-    all_x = np.concatenate([x_free, x_ref]) if len(x_ref) else x_free
-    all_y = np.concatenate([y_free, y_ref]) if len(y_ref) else y_free
-    lims = [min(all_x.min(), all_y.min()) * 0.9, max(all_x.max(), all_y.max()) * 1.1]
-
-    ax.scatter(x_free, y_free, s=300 * x_free / x_free.max(), alpha=0.6, edgecolor="black",
-               linewidths=0.5, color=sim_color, label="Non-reference")
-    if len(x_ref):
-        ax.scatter(x_ref, y_ref, s=60, marker="D", alpha=0.8, edgecolor="black",
-                   linewidths=0.5, color=reference_color, label="Reference")
-
-    # WLS through the origin on the NON-REFERENCE points only.
-    slope, t_stat = wls_through_origin(x_free, y_free, weights=x_free)
-    ax.plot(lims, lims, color="black", linewidth=1)
-    ax.text(0.98, 0.09, rf"Coefficient: ${np.round(slope, 3)}$", ha="right", va="bottom",
-            fontsize=fs(10), transform=ax.transAxes)
-    ax.text(0.98, 0.01, rf"t-stat: ${np.round(t_stat, 1)}$", ha="right", va="bottom",
-            fontsize=fs(10), transform=ax.transAxes)
-
-    ax.set_xlim(lims)
-    ax.set_ylim(lims)
-    ax.set_xlabel(r"Empirical ")
-    ax.set_ylabel(r"Simulated ")
-    ax.grid(linestyle="dashed", alpha=0.5)
-    ax.legend(loc="upper left", frameon=False)   # bottom-right is taken by the fit annotation
-    _despine(ax)
-
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        ax.figure.savefig(save_to, format="pdf", bbox_inches="tight")
-    return ax
-
-
-def plot_pi_r(data, ax=None, save_to=None):
-    """Empirical vs simulated downstream sales shares pi_r."""
-    fig, ax = (plt.subplots(figsize=get_figsize()) if ax is None else (ax.figure, ax))
-    bubble_scatter(ax,
-                   data["empirical_moments_dict"]["emp_pi_r"],
-                   data["simulated_moments_dict"]["emp_pi_r"],
-                   r"Empirical", r"Simulated", None, size_scale=400)
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        ax.figure.savefig(save_to, format="pdf", bbox_inches="tight")
-    return ax
-
-
 # ============================================================================
 # Fit with standard errors: extensive margin, zero-supplier share, count curve
 # ============================================================================
@@ -541,7 +414,7 @@ def _legend_below_xaxis(ax, pad=0.02, ncol=2, size_at_ref=11):
 
 
 def reg_bin_labels(n_coef, with_kappa=False):
-    """Tick labels of block 4: the distance coefficients (`n_coef` of them: ln d, or the
+    """Tick labels of block 5: the distance coefficients (`n_coef` of them: ln d, or the
     three categories against the downstream ZE of the area), then (optionally) ln n."""
     labels_by_n_coef = {1: [r"$\ln d$"], 3: [r"$]0,50]$", r"$]50,100]$", r"$>100$"]}
     labels = labels_by_n_coef.get(n_coef, [rf"$\beta_{{{i + 1}}}$" for i in range(n_coef)])
@@ -552,7 +425,7 @@ def reg_bin_labels(n_coef, with_kappa=False):
 # Fake-world confidence bands (inference.jl). Nothing is re-estimated here.
 # ---------------------------------------------------------------------------
 
-def _sim_block4(data):
+def _sim_regression(data):
     return np.asarray(data["simulated_moments_dict"]["reg_coef"], float)
 
 
@@ -565,10 +438,10 @@ def _ci_label(base, has_interval, what):
 
 def data_reg_coef_interval(data, quantiles=WORLD_Q):
     """
-    Sampling interval of the DATA block 4, [beta_d ; beta_kappa]: beta_hat -/+ z se, se
-    from `beta_cov_<n_coef>.npy` (the data notebook's cluster-robust covariance, clustered
-    by ZE). `z` is the normal quantile at `quantiles[1]` (1.96 for the 95% interval).
-    Returns (se, lo, hi), each of length n_coef + 1, or None when the file is absent.
+    Sampling interval of the DATA block 5, [beta_d ; beta_kappa]: beta_hat -/+ z se, se
+    from the cluster-robust covariance (by ZE): estimated by the loader for the Poisson
+    regression, read from `beta_cov_<n_coef>.npy` for the cloglog. `z` is the normal quantile at `quantiles[1]` (1.96 for the 95% interval).
+    Returns (se, lo, hi), each of length n_coef + 1, or None when that file is absent.
 
     It measures the precision of the reduced-form estimator on the observed cells (cells
     as draws, correlated within a ZE). The fake-world band of the simulated point
@@ -587,12 +460,12 @@ def data_reg_coef_interval(data, quantiles=WORLD_Q):
 
 def reg_coef_world_table(data, quantiles=WORLD_Q):
     """
-    Block 4 = [beta_d ; beta_kappa]: data, simulated, and the fake-world 95% band.
+    Block 5 = [beta_d ; beta_kappa]: data, simulated, and the fake-world 95% band.
 
     `step2/world_residuals.npz` holds, for B worlds drawn at theta_hat_1, the residual
-    `e_b = beta_world - beta_sim` (a world's own cell cloglog on ONE network of N_hat_s
+    `e_b = beta_world - beta_sim` (a world's own cell regression on ONE network of N_hat_s
     varieties, minus the continuum simulator at the world's recalibrated T, A, N). Its
-    covariance IS the Omega_world the estimator weights block 4 with. Under the model,
+    covariance IS the Omega_world the estimator weights block 5 with. Under the model,
     the data residual `e_data = data - simulated` is one more draw of `e`, so
 
         band = simulated + [q_2.5(e), q_97.5(e)]
@@ -611,7 +484,7 @@ def reg_coef_world_table(data, quantiles=WORLD_Q):
         return None
     residual_draws = np.asarray(world_residuals["e"], float)
     emp_coef = np.asarray(data["empirical_moments_dict"]["reg_coef"], float)
-    sim_coef = _sim_block4(data)
+    sim_coef = _sim_regression(data)
     lo_e, hi_e = np.nanquantile(residual_draws, quantiles[0], axis=0), np.nanquantile(residual_draws, quantiles[1], axis=0)
     mu_e, sd_e = np.nanmean(residual_draws, axis=0), np.nanstd(residual_draws, axis=0, ddof=1)
     labels = [f"beta_d[{l}]" for l in data["reg_coef_labels"][:-1]] + ["beta_kappa"]
@@ -689,18 +562,17 @@ def _n_hat_world(data):
 
 def plot_reg_coef(data, ax=None, save_to=None, quantiles=WORLD_Q):
     """
-    The distance coefficients beta_d of block 4, empirical against simulated, with the
+    The distance coefficients beta_d of block 5, empirical against simulated, with the
     95% fake-world band on the simulated point (`reg_coef_world_table`).
 
     beta_kappa (ln n_ls) is not drawn: it is on another scale and identifies another
     parameter, and is reported with its fake-world sd in Panel C of
-    `generate_combined_table`. When `beta_cov_<n_coef>.npy` is in the input folder, the
-    data point carries its 95% sampling interval (`data_reg_coef_interval`); otherwise
-    no bar. The Julia estimator does not use that covariance (W comes from the worlds).
+    `generate_combined_table`. The data point carries its 95% sampling interval when
+    `data_reg_coef_interval` has one. The Julia estimator does not use that covariance (W comes from the worlds).
     """
     n_distance = data["n_coef"]
     emp_coef = np.asarray(data["empirical_moments_dict"]["reg_coef"], float)[:n_distance]
-    sim_coef = _sim_block4(data)[:n_distance]
+    sim_coef = _sim_regression(data)[:n_distance]
     world_table = reg_coef_world_table(data, quantiles=quantiles)
     band = None if world_table is None else (world_table["band_lo"].values[:n_distance], world_table["band_hi"].values[:n_distance])
     data_interval = data_reg_coef_interval(data, quantiles=quantiles)
@@ -710,7 +582,7 @@ def plot_reg_coef(data, ax=None, save_to=None, quantiles=WORLD_Q):
     else:
         fig = ax.figure
     _paired_errorbar(ax, reg_bin_labels(n_distance), emp_coef, sim_coef, band_emp=band_emp, band_sim=band,
-                     ylabel="Cell cloglog coefficient on distance",
+                     ylabel=("Poisson" if data["regression"] == "ppml" else "Cloglog") + " coefficient on distance",
                      xlabel="Distance bin (km)" if n_distance > 1 else "",
                      sim_label=_ci_label("Simulated", band is not None, "band"),
                      emp_label=_ci_label("Empirical", band_emp is not None, "CI"), legend=False)
@@ -730,10 +602,14 @@ def plot_reg_coef(data, ax=None, save_to=None, quantiles=WORLD_Q):
 
 
 # ---------------------------------------------------------------------------
-# Block 4 in probability points: average marginal effects of the cell cloglog
+# Block 5 as effects relative to the reference category
 # ---------------------------------------------------------------------------
 #
-# The cloglog coefficients are index effects, P(y=1) = F(a_g + x'beta) with
+# Poisson (`regression = "ppml"`): the expected number of suppliers is exp(a_g + x'beta), so the
+# effect of a distance category is 100 (exp(beta_b) - 1) percent of the number of suppliers
+# of an otherwise identical cell in the reference, and beta_kappa is an elasticity.
+#
+# Cloglog: average marginal effects (AME) in probability points. The coefficients are index effects, P(y=1) = F(a_g + x'beta) with
 # F(eta) = 1 - exp(-e^eta), so they are not comparable with the LPM coefficients of the
 # reduced-form figure (Fig. 4, Panel A). The AME relative to the reference bin is:
 #
@@ -789,13 +665,18 @@ def calibrate_cloglog_fe(sample, linear_index, n_iter=100):
     return 0.5 * (lo + hi)
 
 
-def extensive_ame(sample, beta, n_coef):
+def extensive_ame(sample, beta, n_coef, regression="cloglog"):
     """
-    AMEs (probability, not pp) of block 4 at `beta` = [beta_d (n_coef) ; beta_kappa]:
+    With `regression="ppml"`, the relative change of the number of suppliers (a fraction), the
+    `sample` being unused: exp(beta) - 1 by category (beta itself, an elasticity, for a log
+    regressor). With the cloglog, the AMEs (probability, not pp) of block 5 at `beta` = [beta_d (n_coef) ; beta_kappa]:
     `(ame_d, ame_kappa)`, `ame_d` of length n_coef + 1 with the reference bin first (0)
     when n_coef > 1, of length 1 (per unit of ln d) when n_coef = 1.
     """
     beta = np.asarray(beta, float)
+    if regression == "ppml":
+        ame_distance = beta[:1] if n_coef == 1 else np.append(0.0, np.expm1(beta[:n_coef]))
+        return ame_distance, float(beta[-1])
     linear_index = _index_no_fe(sample, beta, n_coef)
     group_effect = calibrate_cloglog_fe(sample, linear_index)[sample["group"].to_numpy()]
     eta = group_effect + linear_index
@@ -810,7 +691,9 @@ def extensive_ame(sample, beta, n_coef):
 
 def extensive_ame_table(data, quantiles=WORLD_Q, sample=None, n_data_draws=1000, seed=0):
     """
-    Block 4 as average marginal effects in PERCENTAGE POINTS, data against simulated,
+    Block 5 as effects relative to the reference category, data against simulated: percent
+    of the number of suppliers (Poisson) or percentage points of the supply probability
+    (cloglog, average marginal effects), see `extensive_ame`. They come
     with the fake-world band: the AME of each world's `beta_sim + e_b` (a_g re-solved
     world by world), then its quantiles -- the band of `reg_coef_world_table` pushed
     through the non-linear map draw by draw, not its end points.
@@ -828,21 +711,22 @@ def extensive_ame_table(data, quantiles=WORLD_Q, sample=None, n_data_draws=1000,
     sample_cells = reg_cell_sample(data) if sample is None else sample
     n_distance = int(data["n_coef"])
     emp_beta = np.asarray(data["empirical_moments_dict"]["reg_coef"], float)
-    sim_beta = _sim_block4(data)
-    emp_ame_d, emp_ame_kappa = extensive_ame(sample_cells, emp_beta, n_distance)
-    sim_ame_d, sim_ame_kappa = extensive_ame(sample_cells, sim_beta, n_distance)
+    sim_beta = _sim_regression(data)
+    regression = data["regression"]
+    emp_ame_d, emp_ame_kappa = extensive_ame(sample_cells, emp_beta, n_distance, regression)
+    sim_ame_d, sim_ame_kappa = extensive_ame(sample_cells, sim_beta, n_distance, regression)
     emp_ame = 100 * np.append(emp_ame_d, emp_ame_kappa)
     sim_ame = 100 * np.append(sim_ame_d, sim_ame_kappa)
     labels = _ame_labels(n_distance)
     df = pd.DataFrame({"data": emp_ame, "simulated": sim_ame},
-                      index=pd.Index(labels, name="AME (pp)"))
+                      index=pd.Index(labels, name="effect (%)" if regression == "ppml" else "AME (pp)"))
     world_residuals = data.get("world_residuals")
     n_worlds = 0
     if world_residuals is not None:
         residual_draws = np.asarray(world_residuals["e"], float)
         residual_draws = residual_draws[np.isfinite(residual_draws).all(axis=1)]
         n_worlds = residual_draws.shape[0]
-        draws = np.array([100 * np.append(*extensive_ame(sample_cells, sim_beta + residual_draw, n_distance)) for residual_draw in residual_draws])
+        draws = np.array([100 * np.append(*extensive_ame(sample_cells, sim_beta + residual_draw, n_distance, regression)) for residual_draw in residual_draws])
         df["band_lo"] = np.quantile(draws, quantiles[0], axis=0)
         df["band_hi"] = np.quantile(draws, quantiles[1], axis=0)
         df["inside_band"] = (df["data"] >= df["band_lo"]) & (df["data"] <= df["band_hi"])
@@ -852,7 +736,7 @@ def extensive_ame_table(data, quantiles=WORLD_Q, sample=None, n_data_draws=1000,
     n_data_used = 0
     if reg_coef_cov is not None and n_data_draws > 0:
         beta_draws = np.random.default_rng(seed).multivariate_normal(emp_beta, reg_coef_cov, size=n_data_draws)
-        data_draws = np.array([100 * np.append(*extensive_ame(sample_cells, beta_draw, n_distance)) for beta_draw in beta_draws])
+        data_draws = np.array([100 * np.append(*extensive_ame(sample_cells, beta_draw, n_distance, regression)) for beta_draw in beta_draws])
         df["data_lo"] = np.quantile(data_draws, quantiles[0], axis=0)
         df["data_hi"] = np.quantile(data_draws, quantiles[1], axis=0)
         n_data_used = n_data_draws
@@ -871,9 +755,9 @@ def _ame_labels(n_coef):
 
 def plot_extensive_ame(data, table=None, density=False, save_to=None, quantiles=WORLD_Q):
     """
-    Block 4 as Fig. 4, Panel A reads it: the effect of each distance bin on the
-    probability that a cell hosts a supplier, in percentage points RELATIVE TO the
-    reference bin, which stays on the axis at zero (dashed line). Empirical (red) against
+    Block 5 as Fig. 4, Panel A reads it: the effect of each distance bin RELATIVE TO the
+    reference bin, on the number of suppliers of a cell in percent (Poisson) or on the
+    probability that it hosts one in percentage points (cloglog), which stays on the axis at zero (dashed line). Empirical (red) against
     simulated (blue) with the 95% fake-world band; the empirical point carries its 95%
     sampling interval when the data covariance is loaded. The default is the distance panel
     alone, as in the paper's Fig. 5; `density=True` adds a narrow panel with the AME of
@@ -896,6 +780,11 @@ def plot_extensive_ame(data, table=None, density=False, save_to=None, quantiles=
     else:
         fig, single_ax = plt.subplots(figsize=get_figsize(height_fraction=0.62))
         panel_axes = [single_ax]
+    percent = r"\%" if mpl.rcParams.get("text.usetex") else "%"
+    if data["regression"] == "ppml":
+        effect_label, density_label = f"Number of suppliers\ndifference (in {percent})", f"{percent} per unit of ln n"
+    else:
+        effect_label, density_label = "Supply probability\ndifference (in pp)", "pp per unit of ln n"
     panel_slices = [slice(0, n_distance_ticks), slice(n_distance_ticks, n_distance_ticks + 1)]
     for k, panel_ax in enumerate(panel_axes):
         panel_slice = panel_slices[k]
@@ -904,8 +793,7 @@ def plot_extensive_ame(data, table=None, density=False, save_to=None, quantiles=
                          band_sim=None if band is None else (band[0][panel_slice], band[1][panel_slice]),
                          band_emp=None if band_emp is None else (band_emp[0][panel_slice], band_emp[1][panel_slice]),
                          emp_label=emp_label,
-                         ylabel=("Supply probability\ndifference (in pp)" if k == 0
-                                 else "pp per unit of ln n"),
+                         ylabel=effect_label if k == 0 else density_label,
                          xlabel=("Distance" if n_distance > 1 else "") if k == 0 else "Density",
                          sim_label=sim_label, legend=False)
         panel_ax.axhline(0, color="black", ls="dashed", lw=0.8, zorder=0)
@@ -1427,6 +1315,208 @@ def plot_count_curve(data, K_values=None, save_to=None, z_critical=1.96, df=None
 
 
 # ============================================================================
+# The search over (alpha, kappa), and what is left of the criterion at its minimum
+# ----------------------------------------------------------------------------
+# gamma, pi_r, the sector shares and the labour share are matched exactly by the profile
+# at every (alpha, kappa), so a figure of their fit would show Monte-Carlo noise only.
+# ============================================================================
+
+def search_table(data):
+    """
+    The local searches of the step, best first: where each one ended (alpha, kappa), its
+    loss, and its gap to the best one in percent. Several searches at the same point and
+    loss support a global minimum; ends far apart at almost the same loss say that
+    (alpha, kappa) is weakly identified. `attrs`: the number of evaluations and of
+    pre-test points, and the number of these where the profile failed (infinite loss).
+    None when `search_history.npz` is absent.
+    """
+    history = data.get("search_history")
+    if history is None:
+        return None
+    alpha_names = ["alpha"] if data["n_tau"] == 1 else [f"alpha_{k + 1}" for k in range(data["n_tau"])]
+    table = pd.DataFrame(history["local_x"], columns=alpha_names + ["kappa"])
+    table["loss"] = history["local_loss"]
+    table = table.sort_values("loss", ignore_index=True)
+    best_loss = table["loss"].iloc[0]
+    table["gap (%)"] = 100 * (table["loss"] / best_loss - 1) if best_loss > 0 else np.nan
+    table.attrs.update(evaluations=int(history["evaluations"][0]), n_pretest=len(history["pretest_loss"]),
+                       n_failed=int((~np.isfinite(history["pretest_loss"])).sum()))
+    return table
+
+
+def _covariance_ellipse(draws, coverage=0.95, n_points=200):
+    """Contour (n_points, 2) of the normal `coverage` region of (B, 2) draws."""
+    angle = np.linspace(0, 2 * np.pi, n_points)
+    radius = np.sqrt(-2 * np.log(1 - coverage))            # chi2(2) quantile, in closed form
+    cholesky = np.linalg.cholesky(np.cov(draws, rowvar=False))
+    return draws.mean(axis=0) + radius * np.column_stack([np.cos(angle), np.sin(angle)]) @ cholesky.T
+
+
+def plot_search(data, save_to=None):
+    """
+    The two searched parameters. Left: the criterion over the whole box, one dot per
+    pre-test point coloured by its loss (log scale; a cross where the profile failed), the
+    ends of the local searches (squares) and the estimate (star). Right: the re-estimates
+    of (alpha, kappa) in the fake worlds, with their 95% normal region and the estimate:
+    a tilted region means that the two elasticities are not pinned down separately. The
+    right panel is dropped when the inference has not run. Only for one alpha.
+    """
+    history = data.get("search_history")
+    if history is None or data["n_tau"] != 1:
+        print(f"[plot_search] {data['industry']}: no figure "
+              + ("(search_history.npz is absent)." if history is None else "(more than one alpha: see search_table)."))
+        return None
+    pretest, loss = history["pretest_x"], history["pretest_loss"]
+    estimate = history["local_x"][np.argmin(history["local_loss"])]
+    world_inference = data.get("world_inference")
+    fig, axes = plt.subplots(1, 1 if world_inference is None else 2, squeeze=False,
+                             figsize=get_figsize(height_fraction=0.5), layout="constrained")
+
+    def _mark_estimate(ax):
+        ax.plot(*estimate, "*", color=toulouse_color, markersize=16, markeredgecolor="black",
+                markeredgewidth=0.6, linestyle="none", label="Estimate", zorder=4)
+        ax.set_xlabel(r"$\alpha$")
+        ax.set_ylabel(r"$\kappa$")
+        ax.grid(linestyle="dashed", alpha=0.5)
+        _despine(ax)
+
+    box_ax = axes[0, 0]
+    solved = np.isfinite(loss)
+    dots = box_ax.scatter(*pretest[solved].T, c=loss[solved], norm=mpl.colors.LogNorm(), cmap="viridis", s=18)
+    box_ax.plot(*pretest[~solved].T, "x", color="0.6", markersize=4, linestyle="none")
+    box_ax.plot(*history["local_x"].T, "s", mfc="none", mec="black", markersize=5, linestyle="none",
+                label="Local searches", zorder=5)
+    _mark_estimate(box_ax)
+    fig.colorbar(dots, ax=box_ax, label="Loss")
+    if world_inference is not None:
+        world_ax = axes[0, 1]
+        columns = [world_inference["labels"].index(label) for label in ("alpha[1]", "kappa")]
+        draws = world_inference["params"][:, columns]
+        world_ax.plot(*draws.T, "o", color=sim_color, alpha=0.35, markersize=4, linestyle="none", label="Fake worlds")
+        world_ax.plot(*_covariance_ellipse(draws).T, color=sim_color)
+        _mark_estimate(world_ax)
+    for ax in axes[0]:
+        ax.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.25), ncol=2,
+                  fontsize=fs(11), handletextpad=0.2, columnspacing=1.0)
+    if save_to:
+        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
+        fig.savefig(save_to, format="pdf", bbox_inches="tight")
+    return axes[0]
+
+
+def overidentification_test(data):
+    """
+    The over-identification test, by parametric bootstrap: the minimised loss on the data
+    against the minimised losses of the fake worlds, where the model is true and
+    (alpha, kappa) are re-estimated with the same weighting. The p-value is the share of
+    worlds with a larger loss, (1 + #)/(1 + B). Unlike the J of `world_weight_summary`,
+    the parameters are re-estimated, so the lost degrees of freedom are accounted for.
+    One asymmetry: a world runs one local search from the estimate, the data a global one, so
+    a world's loss can be slightly too high, hence the p-value slightly too large.
+    None without the inputs, or when block 5 is just identified (as many alphas as
+    distance coefficients).
+    """
+    history, world_inference = data.get("search_history"), data.get("world_inference")
+    degrees = int(data["n_coef"]) - int(data["n_tau"])
+    if history is None or world_inference is None or degrees == 0:
+        return None
+    world_loss = np.asarray(world_inference["loss"], float)
+    loss = float(np.min(history["local_loss"]))
+    return pd.Series({"loss": loss, "world_median": np.median(world_loss),
+                      "world_q95": np.quantile(world_loss, 0.95),
+                      "p_value": (1 + np.sum(world_loss >= loss)) / (1 + world_loss.size),
+                      "restrictions": degrees, "n_worlds": world_loss.size}, name=data["industry"])
+
+
+def plot_overidentification(data, save_to=None):
+    """Histogram of the worlds' minimised losses, with the data's (vertical line) and the p-value."""
+    test = overidentification_test(data)
+    if test is None:
+        print(f"[plot_overidentification] {data['industry']}: no test (just identified, or files absent).")
+        return None
+    fig, ax = plt.subplots(figsize=get_figsize(height_fraction=0.5))
+    ax.hist(data["world_inference"]["loss"], bins=30, color=sim_color, alpha=0.6, label="Fake worlds")
+    ax.axvline(test["loss"], color=toulouse_color, linewidth=2, label=rf"Data ($p = {test['p_value']:.2f}$)")
+    ax.set_xlabel("Minimised loss")
+    ax.set_ylabel("Number of worlds")
+    ax.legend(frameon=False)
+    _despine(ax)
+    if save_to:
+        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
+        fig.savefig(save_to, format="pdf", bbox_inches="tight")
+    return ax
+
+
+# ============================================================================
+# Untargeted: where the VALUE of domestic purchases comes from, by distance
+# ============================================================================
+
+def purchases_by_distance(data, n_rep=50, seed=20261227, quantiles=WORLD_Q):
+    """
+    Share of domestic input purchases (all sectors) coming from each distance category of
+    block 5: the downstream ZE of the attraction area, then ]0,50], ]50,100] and >100 km.
+
+    Block 5 targets the NUMBER of suppliers by distance and block 4 the purchases from each
+    AREA; how an area's purchases are split across its ZE is not targeted. The purchases
+    from cell (l, s) are X_ls = sum_r pi_r e_rs (1 - f_rs) rho_lrs, e_rs the share of sector
+    s in the buyer's cost: `simulated` is this closed form (the expectation), and the band is
+    given by `n_rep` economies of N_hat_s varieties. Data: agg_industry_share_s gamma_ls.
+    """
+    geometry = sourcing_geometry(data)
+    theta_plus = extended_parameters(data, verbose=False)
+    downstream = geometry["downstream"] - 1                                          # 0-based ZE
+    distance = np.load(data["input_folder"] / "distances.npy")[:data["R"], downstream].min(axis=1)
+    category = distance_category(distance, downstream[data["aa_of_ze"]] == np.arange(data["R"]))
+    labels = ["Downstream ZE"] + reg_bin_labels(3)
+
+    def _shares(purchases_by_ze):
+        purchases = np.bincount(category, weights=purchases_by_ze, minlength=len(labels))
+        return purchases / purchases.sum()
+
+    # Data: purchases from every simulated cell, imports excluded
+    data_purchases = (data["agg_industry_share"][:, None] * np.where(data["CELL_MASK"], data["emp_gamma_ls"], 0.0)).sum(axis=0)
+
+    # Model: the band, one finite economy at a time (memory), then the expectation
+    draws = []
+    for b in range(n_rep):
+        economy = simulate_economy(data, theta_plus, n_rep=1, seed=seed + b, geometry=geometry)
+        sales = economy.value["Y_r"][0] * economy.value["c_tilde_r"][0]               # proportional to pi_r
+        purchases = np.zeros(data["R"] + 1)                                          # position 0: imported
+        for s in range(data["S"]):
+            np.add.at(purchases, economy[s]["winner"].astype(int), economy[s]["exp_val"] * sales)
+        draws.append(_shares(purchases[1:]))
+    intermediate_share = economy.value["D_total_r"][0] - 1.0
+    sector_cost_share = economy.value["theta_total_rs"][0] * intermediate_share       # (S, R_d)
+    expected_purchases = np.zeros(data["R"])
+    for s, sector in geometry["by_sector"].items():
+        expected_purchases[sector["cells"]] += sector["rho"] @ (sales * sector_cost_share[s] * (1.0 - sector["f"]))
+
+    band_lo, band_hi = np.quantile(draws, quantiles, axis=0)
+    table = pd.DataFrame({"data": _shares(data_purchases), "simulated": _shares(expected_purchases),
+                          "band_lo": band_lo, "band_hi": band_hi}, index=pd.Index(labels, name="distance"))
+    table["inside_band"] = table["data"].between(table["band_lo"], table["band_hi"])
+    table.attrs.update(n_rep=n_rep, draws=np.array(draws))
+    return table
+
+
+def plot_purchases_by_distance(data, table=None, save_to=None):
+    """`purchases_by_distance`: data against the model with its 95% band, in percent."""
+    table = purchases_by_distance(data) if table is None else table
+    fig, ax = plt.subplots(figsize=get_figsize(height_fraction=0.62))
+    percent = r"\%" if mpl.rcParams.get("text.usetex") else "%"
+    _paired_errorbar(ax, list(table.index), 100 * table["data"], 100 * table["simulated"],
+                     band_sim=(100 * table["band_lo"], 100 * table["band_hi"]),
+                     ylabel=f"Domestic purchases (in {percent})", xlabel="Distance",
+                     sim_label=_ci_label("Simulated", True, "band"), legend=False)
+    ax.set_ylim(bottom=0)
+    _legend_below_xaxis(ax)
+    if save_to:
+        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
+        fig.savefig(save_to, format="pdf", bbox_inches="tight")
+    return ax
+
+
+# ============================================================================
 # Moment sensitivity -- one-parameter profiles (Catherine et al., Figure D.1)
 # ============================================================================
 
@@ -1451,13 +1541,13 @@ def world_data_band(data, i, quantiles=(0.05, 0.95)):
     """
     The 5/95% band of a DATA moment across the Step-2 fake worlds -- the counterpart of
     Figure D.1's bootstrap band: where one finite economy drawn at theta_hat_1 puts that
-    moment. Available for block 4 (`beta_world`) and block 6 (`G_world`); None otherwise.
+    moment. Available for block 5 (`beta_world`) and block 6 (`G_world`); None otherwise.
     """
     world_residuals = data.get("world_residuals")
     if world_residuals is None:
         return None
     block, position = _moment_block_of(data, i)
-    key = {3: "beta_world", 5: "G_world"}.get(block)
+    key = {4: "beta_world", 5: "G_world"}.get(block)
     if key is None or key not in world_residuals:
         return None
     draws = np.asarray(world_residuals[key], float)[:, position]
@@ -1950,7 +2040,7 @@ def _gb_edges(data):
     disk. That order is the "beta, gamma, G" ordering invariant of CLAUDE.md.
     """
     n_beta = data["n_coef"]
-    n_gam = int(np.asarray(data["moment_block_sizes"])[4])
+    n_gam = int(np.asarray(data["moment_block_sizes"])[3])
     sizes = [n_beta, n_gam] + ([data["S"]] if data["granular"] else [])
     names = ["reg_coef", "gamma", "G0"][:len(sizes)]
     return np.cumsum([0] + sizes), names
@@ -2083,14 +2173,14 @@ IDENT_THRESHOLD = 0.01
 
 
 # ---------------------------------------------------------------------------
-# The fake-world weighting of block 4 (Step 2)
+# The fake-world weighting of block 5 (Step 2)
 # ---------------------------------------------------------------------------
 
 def plot_world_covariance(data, figsize=None, save_to=None):
     """
     Omega_world = Cov(beta_world - beta_sim) over the Step-2 fake worlds, as a covariance
     (left, annotated) and a correlation (right). This is the whole weighting of the
-    estimator: W_world = inv(Omega_world) on block 4, gamma and G being matched exactly.
+    estimator: W_world = inv(Omega_world) on block 5, gamma and G being matched exactly.
     """
     from matplotlib.colors import TwoSlopeNorm
     Omega_world = data.get("Omega_world")
@@ -2125,14 +2215,14 @@ def world_weight_summary(data):
     simulated moments, against the distribution of e_b' W e_b over the world residuals.
     The worlds are drawn at theta_hat_1 and NOT re-estimated, so this is a reading of
     the fit at fixed parameters, not Hansen's J (which would re-estimate (alpha, kappa)
-    in each world and lose N_TAU + 1 degrees of freedom). With as many block-4 entries as (alpha, kappa) the system
+    in each world and lose N_TAU + 1 degrees of freedom). With as many block-5 entries as (alpha, kappa) the system
     is exactly identified, so J is ~0 at theta_hat_2 by construction and carries no test.
     """
     world_table = reg_coef_world_table(data)
     if world_table is None:
         return None
-    n_block4 = len(world_table)
-    exact = n_block4 == data["n_tau"] + 1
+    n_regression = len(world_table)
+    exact = n_regression == data["n_tau"] + 1
     print(f"{data['industry']} (mu = {data['mu']}): {world_table.attrs['n_worlds']} usable worlds; "
           f"J = {world_table.attrs['J']:.3g}, share of worlds with a larger quadratic form "
           f"{world_table.attrs['J_pvalue']:.3f}"
@@ -3423,3 +3513,200 @@ def plot_untargeted_ladder(ladder, industry, figsize=None, save_to=None):
         os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
         fig.savefig(save_to, bbox_inches="tight")
     return ax
+
+
+# ---------------------------------------------------------------------------
+# How far can the true elasticities be from the estimate? (truth_test.jl)
+# ---------------------------------------------------------------------------
+def load_truth_test(industry, base="..", relax_n_lo=True, regression="ppml"):
+    """
+    The output of `main_truth_test.jl`: `points` (one row per imposed value, with its p-value),
+    `intervals` (one row per elasticity) and `outcomes` (the counterfactual outcomes that every
+    imposed value implies, by regime and downstream zone). None when the test is not computed yet.
+    """
+    folder = reporting_folder(industry, base=base, relax_n_lo=relax_n_lo, regression=regression) / "step3" / "truth_test"
+    if not (folder / "truth_test_points.csv").exists():
+        return None
+    return {name: pd.read_csv(folder / f"truth_test_{name}.csv") for name in ("points", "intervals", "outcomes")}
+
+
+def truth_test_curve(truth_test, parameter):
+    """The p-values along one elasticity, the estimate included (p = 1 by construction)."""
+    estimate = truth_test["intervals"].set_index("parameter").loc[parameter, "estimate"]
+    curve = truth_test["points"].query("parameter in [@parameter, 'estimate']")
+    return curve.assign(value=curve["value"].fillna(estimate)).dropna(subset=["p_value"]).sort_values("value")
+
+
+def truth_interval_table(truth_test, data=None):
+    """
+    The confidence interval of each elasticity (`lower`, `upper`), next to the 2.5--97.5% range of
+    its re-estimates in the Step-4 worlds when `data` (`load_granular_data(..., mu=2)`) is given.
+    `lower_beyond_grid`, `upper_beyond_grid`: no imposed value is rejected on that side, the bound
+    is farther.
+    """
+    table = truth_test["intervals"].set_index("parameter")
+    table = table.assign(lower_beyond_grid=table["lower_status"].eq("beyond_grid"),
+                         upper_beyond_grid=table["upper_status"].eq("beyond_grid"))
+    table = table[["estimate", "lower", "upper", "lower_beyond_grid", "upper_beyond_grid"]]
+    worlds = world_param_table(data, select=_is_trade_param) if data is not None else None
+    if worlds is None:
+        return table
+    # Step 4 labels the elasticities alpha[1], ..., alpha[K], kappa; the test alpha (or alpha_1, ...), kappa: same order.
+    worlds = worlds.set_axis(table.index)
+    return table.join(worlds[["q_lo", "q_hi"]].rename(columns={"q_lo": "worlds_lower", "q_hi": "worlds_upper"}))
+
+
+def plot_truth_test(truth_test, data=None, save_to=None, ncols=2):
+    """
+    One panel per elasticity: the p-value of every imposed value. The values under the dashed line
+    are rejected and the shaded range is the confidence interval. With `data`, the bar at the top is
+    the 2.5--97.5% range of the re-estimates in the Step-4 worlds.
+    """
+    intervals = truth_interval_table(truth_test, data)
+    level = truth_test["intervals"]["level"].iloc[0]
+    n_rows = int(np.ceil(len(intervals) / ncols))
+    fig_width, fig_height = get_figsize(height_fraction=0.42)
+    fig, panel_axes = plt.subplots(n_rows, ncols, figsize=(fig_width, fig_height * n_rows),
+                                   squeeze=False, sharey=True)
+    for panel_ax, interval in zip(panel_axes.ravel(), intervals.itertuples()):
+        curve = truth_test_curve(truth_test, interval.Index)
+        panel_ax.axvspan(interval.lower, interval.upper, color=sim_color, alpha=0.15, linewidth=0,
+                         label=f"Not rejected at {100 * level:.0f}{pct()}")
+        panel_ax.plot(curve["value"], curve["p_value"], color=sim_color, marker="o", markersize=3, linewidth=1.4)
+        if "worlds_lower" in intervals:
+            panel_ax.hlines(1.06, interval.worlds_lower, interval.worlds_upper, color="black", linewidth=2.5,
+                            label="Re-estimates (Step 4)")
+        panel_ax.axhline(level, color="red", linewidth=1.0, linestyle="dashed")
+        panel_ax.axvline(interval.estimate, color="black", linewidth=0.8)
+        panel_ax.set_ylim(0, 1.12)
+        panel_ax.set_xlabel(_param_tex(interval.Index))
+        panel_ax.grid(linestyle="dashed", alpha=0.4)
+        _despine(panel_ax)
+    for row_axes in panel_axes:
+        row_axes[0].set_ylabel("p-value")
+    for panel_ax in panel_axes.ravel()[len(intervals):]:
+        panel_ax.set_visible(False)
+    fig.tight_layout()
+    handles, labels = panel_axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.0), ncol=2, frameon=False)
+    _save_truth_figure(fig, save_to)
+    return panel_axes
+
+
+TRUTH_REGIME_NAMES = {"estimate": "Both forces", "equal_T": "Equal comparative advantage",
+                      "no_trade_cost": "No trade cost"}
+TRUTH_OUTCOME_NAMES = {"amplification": r"Amplification $D_r - 1$", "distance_km": "Sourcing distance (km)",
+                       "local_share_100km": "Local share, 100 km (%)",
+                       "local_share_200km": "Local share, 200 km (%)"}
+TRUTH_OUTCOME_SCALE = {"amplification": 1, "distance_km": 1, "local_share_100km": 100, "local_share_200km": 100}
+TRUTH_REGIME_COLORS = {"estimate": sim_color, "equal_T": CF_COLORS["Equal comparative advantage"],
+                       "no_trade_cost": CF_COLORS["No trade cost"]}
+
+
+def outcome_range_over_truths(truth_test):
+    """
+    What the error on the elasticities does to the counterfactuals: for every regime, outcome
+    and downstream zone, the value at the estimate and its range over the imposed values
+    that are not rejected. `change` is the difference with the estimated regime computed
+    candidate by candidate, since both regimes then share the same elasticities. The range
+    covers candidates that move one elasticity at a time.
+    """
+    level = truth_test["intervals"]["level"].iloc[0]
+    outcomes = truth_test["outcomes"]
+    kept = outcomes[(outcomes["p_value"] >= level) | (outcomes["parameter"] == "estimate")]
+    candidate = ["parameter", "deviation_pct", "outcome", "buyer"]
+    both_forces = kept.loc[kept["regime"] == "estimate", candidate + ["value"]]
+    kept = kept.merge(both_forces.rename(columns={"value": "both_forces"}), on=candidate)
+    kept["change"] = kept["value"] - kept["both_forces"]
+    keys = ["outcome", "regime", "buyer"]
+    ranges = kept.groupby(keys, sort=False)[["value", "change"]].agg(["min", "max"])
+    ranges.columns = [f"{column}_{bound}" for column, bound in ranges.columns]
+    at_estimate = kept[kept["parameter"] == "estimate"].set_index(keys)[["value", "change"]]
+    return at_estimate.join(ranges)[["value", "value_min", "value_max", "change", "change_min", "change_max"]]
+
+
+def _save_truth_figure(fig, save_to):
+    if save_to:
+        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
+        fig.savefig(save_to, bbox_inches="tight")
+
+
+def plot_outcome_curves(truth_test, outcomes=("amplification", "distance_km", "local_share_200km"),
+                        regime="estimate", buyer="average", save_to=None):
+    """
+    What each imposed value implies for the counterfactuals: one row per outcome, one column
+    per elasticity, against the deviation from the estimate. Filled dots are the candidates
+    that are not rejected, hollow red ones those that are. A flat curve means that the error
+    on this elasticity does not matter for this outcome.
+    """
+    level = truth_test["intervals"]["level"].iloc[0]
+    parameters = truth_test["intervals"]["parameter"].tolist()
+    table = truth_test["outcomes"].query("regime == @regime and buyer == @buyer")
+    fig_width, _ = get_figsize()
+    fig, panel_axes = plt.subplots(len(outcomes), len(parameters), squeeze=False, sharex="col", sharey="row",
+                                   figsize=(1.5 * fig_width, 0.4 + 1.9 * len(outcomes)))
+    for row_axes, outcome in zip(panel_axes, outcomes):
+        values = table[table["outcome"] == outcome].assign(value=lambda t: t["value"] * TRUTH_OUTCOME_SCALE[outcome])
+        at_estimate = values.loc[values["parameter"] == "estimate", "value"].item()
+        for panel_ax, parameter in zip(row_axes, parameters):
+            curve = values[values["parameter"].isin([parameter, "estimate"])].sort_values("deviation_pct")
+            rejected = curve[(curve["p_value"] < level) & (curve["parameter"] != "estimate")]
+            kept = curve.drop(index=rejected.index)
+            panel_ax.axhline(at_estimate, color="0.6", linewidth=0.8)
+            panel_ax.plot(curve["deviation_pct"], curve["value"], color=sim_color, linewidth=1.2, alpha=0.6)
+            panel_ax.plot(kept["deviation_pct"], kept["value"], "o", color=sim_color, markersize=4)
+            panel_ax.plot(rejected["deviation_pct"], rejected["value"], "o", markerfacecolor="white",
+                          markeredgecolor="red", markersize=4)
+            panel_ax.plot(0, at_estimate, "o", color="black", markersize=5, zorder=3)
+            panel_ax.grid(linestyle="dashed", alpha=0.4)
+            _despine(panel_ax)
+        # The axis spans at least 10% of the estimate on each side, so that a flat curve looks flat.
+        lowest, highest = values["value"].min(), values["value"].max()
+        margin = 0.05 * (highest - lowest)
+        row_axes[0].set_ylim(min(lowest - margin, 0.9 * at_estimate), max(highest + margin, 1.1 * at_estimate))
+        row_axes[0].set_ylabel(TRUTH_OUTCOME_NAMES[outcome].replace(", ", ",\n").replace("%", pct()), fontsize=fs(10))
+    for panel_ax, parameter in zip(panel_axes[0], parameters):
+        panel_ax.set_title(_param_tex(parameter))
+    for panel_ax in panel_axes[-1]:
+        panel_ax.set_xlabel(f"Deviation ({pct()})")
+    fig.tight_layout()
+    _save_truth_figure(fig, save_to)
+    return panel_axes
+
+
+def plot_outcome_by_zone(truth_test, outcome="local_share_200km", save_to=None):
+    """
+    One row per downstream zone, and their average at the top. Left panel: the outcome in the
+    estimated regime. Other panels: its change when comparative advantage is equalised or trade
+    costs removed. Dot: at the estimate. Bar: range over the imposed values not rejected. In
+    the right panels, a bar on one side of zero means that the sign of the effect is robust.
+    """
+    ranges = outcome_range_over_truths(truth_test).xs(outcome, level="outcome") * TRUTH_OUTCOME_SCALE[outcome]
+    order = ranges.xs("estimate", level="regime")["value"].drop("average").sort_values().index
+    order = [*order, "average"]
+    rows = np.arange(len(order), dtype=float)
+    rows[-1] += 0.5
+    regimes = [regime for regime in TRUTH_REGIME_NAMES if regime in ranges.index.get_level_values("regime")]
+    fig_width, _ = get_figsize()
+    fig, panel_axes = plt.subplots(1, len(regimes), sharey=True, squeeze=False,
+                                   figsize=(1.5 * fig_width, 1.4 + 0.26 * len(order)))
+    for panel_ax, regime in zip(panel_axes[0], regimes):
+        column = "value" if regime == "estimate" else "change"
+        zones = ranges.xs(regime, level="regime").loc[order]
+        panel_ax.hlines(rows, zones[f"{column}_min"], zones[f"{column}_max"], color=TRUTH_REGIME_COLORS[regime],
+                        alpha=0.5, linewidth=5)
+        panel_ax.plot(zones[column], rows, "o", color="black", markersize=4)
+        if regime != "estimate":
+            panel_ax.axvline(0, color="black", linewidth=0.8)
+        panel_ax.axhline(rows[-1] - 0.75, color="0.6", linewidth=0.8)
+        panel_ax.set_title(TRUTH_REGIME_NAMES[regime], fontsize=fs(11))
+        panel_ax.set_xlabel("Level" if regime == "estimate" else "Change")
+        panel_ax.grid(axis="x", linestyle="dashed", alpha=0.4)
+        _despine(panel_ax)
+    escape = "\\&" if mpl.rcParams["text.usetex"] else "&"
+    panel_axes[0, 0].set_yticks(rows)
+    panel_axes[0, 0].set_yticklabels([str(zone).replace("&", escape) for zone in order[:-1]] + ["Average"])
+    fig.suptitle(TRUTH_OUTCOME_NAMES[outcome].replace("%", pct()), fontsize=fs(12))
+    fig.tight_layout()
+    _save_truth_figure(fig, save_to)
+    return panel_axes[0]
