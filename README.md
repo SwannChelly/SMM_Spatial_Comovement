@@ -214,6 +214,14 @@ one-parameter profiles of α, κ and N_s (T and the aggregates re-profiled at ea
 Jacobian over the aggregates, α, κ, T and N_s by central differences with common random numbers, on the
 estimation draws and `SENS_K` (10) independent draw sets. `SENS=0` skips it.
 
+**After the run**, `main_truth_test.jl` gives a confidence interval for each elasticity. A value is
+imposed and the other elasticity is re-estimated on the data; `LR` is the loss of fit this costs. `TRUTH_B`
+(199) networks are drawn from the model there, and the same loss of fit is computed on each. The value is
+rejected when fewer than 5% of the networks lose as much as the data (`step3/truth_test/`, plotted by
+`model_report.ipynb`). From the parent directory:
+`nohup julia SMM_Spatial_Comovement/main_truth_test.jl auto > truth_test_auto.log 2>&1 &`
+(ENV `N_WORKERS`, `TRUTH_B`, `TRUTH_GRID`). `run.sh` stops every Julia process, this one included.
+
 Post-hoc: the firm-level economy at θ̂₁ and θ̂₂ (`suppliers.parquet` etc.), the input of
 the Python `check_against_julia`.
 

@@ -22,11 +22,11 @@ import statsmodels.api as sm
 import pyfixest as pf          # PPML with absorbed fixed effects (ppmlhdfe)
 
 from utils import (
-    EMPIRICAL_MEAN_LOG_D, NU_S_DEFAULT, THETA_DEFAULT,
+    CF_COLORS, EMPIRICAL_MEAN_LOG_D, NU_S_DEFAULT, THETA_DEFAULT,
     _despine, _downstream_ze_index, _read_named_value, _ze_key, fs, get_figsize,
     load_granular_data, pct, reference_color, set_name_axis_fontsize, sim_color,
     toulouse_color, unpack_estimated_T, log_tau, tau_elasticity, tau_log_knots, reg_cell_sample,
-    sourcing_geometry, simulate_economy, extended_parameters, distance_category,
+    reporting_folder, sourcing_geometry, simulate_economy, extended_parameters, distance_category,
 )
 
 
@@ -3513,3 +3513,200 @@ def plot_untargeted_ladder(ladder, industry, figsize=None, save_to=None):
         os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
         fig.savefig(save_to, bbox_inches="tight")
     return ax
+
+
+# ---------------------------------------------------------------------------
+# How far can the true elasticities be from the estimate? (truth_test.jl)
+# ---------------------------------------------------------------------------
+def load_truth_test(industry, base="..", relax_n_lo=True, regression="ppml"):
+    """
+    The output of `main_truth_test.jl`: `points` (one row per imposed value, with its p-value),
+    `intervals` (one row per elasticity) and `outcomes` (the counterfactual outcomes that every
+    imposed value implies, by regime and downstream zone). None when the test is not computed yet.
+    """
+    folder = reporting_folder(industry, base=base, relax_n_lo=relax_n_lo, regression=regression) / "step3" / "truth_test"
+    if not (folder / "truth_test_points.csv").exists():
+        return None
+    return {name: pd.read_csv(folder / f"truth_test_{name}.csv") for name in ("points", "intervals", "outcomes")}
+
+
+def truth_test_curve(truth_test, parameter):
+    """The p-values along one elasticity, the estimate included (p = 1 by construction)."""
+    estimate = truth_test["intervals"].set_index("parameter").loc[parameter, "estimate"]
+    curve = truth_test["points"].query("parameter in [@parameter, 'estimate']")
+    return curve.assign(value=curve["value"].fillna(estimate)).dropna(subset=["p_value"]).sort_values("value")
+
+
+def truth_interval_table(truth_test, data=None):
+    """
+    The confidence interval of each elasticity (`lower`, `upper`), next to the 2.5--97.5% range of
+    its re-estimates in the Step-4 worlds when `data` (`load_granular_data(..., mu=2)`) is given.
+    `lower_beyond_grid`, `upper_beyond_grid`: no imposed value is rejected on that side, the bound
+    is farther.
+    """
+    table = truth_test["intervals"].set_index("parameter")
+    table = table.assign(lower_beyond_grid=table["lower_status"].eq("beyond_grid"),
+                         upper_beyond_grid=table["upper_status"].eq("beyond_grid"))
+    table = table[["estimate", "lower", "upper", "lower_beyond_grid", "upper_beyond_grid"]]
+    worlds = world_param_table(data, select=_is_trade_param) if data is not None else None
+    if worlds is None:
+        return table
+    # Step 4 labels the elasticities alpha[1], ..., alpha[K], kappa; the test alpha (or alpha_1, ...), kappa: same order.
+    worlds = worlds.set_axis(table.index)
+    return table.join(worlds[["q_lo", "q_hi"]].rename(columns={"q_lo": "worlds_lower", "q_hi": "worlds_upper"}))
+
+
+def plot_truth_test(truth_test, data=None, save_to=None, ncols=2):
+    """
+    One panel per elasticity: the p-value of every imposed value. The values under the dashed line
+    are rejected and the shaded range is the confidence interval. With `data`, the bar at the top is
+    the 2.5--97.5% range of the re-estimates in the Step-4 worlds.
+    """
+    intervals = truth_interval_table(truth_test, data)
+    level = truth_test["intervals"]["level"].iloc[0]
+    n_rows = int(np.ceil(len(intervals) / ncols))
+    fig_width, fig_height = get_figsize(height_fraction=0.42)
+    fig, panel_axes = plt.subplots(n_rows, ncols, figsize=(fig_width, fig_height * n_rows),
+                                   squeeze=False, sharey=True)
+    for panel_ax, interval in zip(panel_axes.ravel(), intervals.itertuples()):
+        curve = truth_test_curve(truth_test, interval.Index)
+        panel_ax.axvspan(interval.lower, interval.upper, color=sim_color, alpha=0.15, linewidth=0,
+                         label=f"Not rejected at {100 * level:.0f}{pct()}")
+        panel_ax.plot(curve["value"], curve["p_value"], color=sim_color, marker="o", markersize=3, linewidth=1.4)
+        if "worlds_lower" in intervals:
+            panel_ax.hlines(1.06, interval.worlds_lower, interval.worlds_upper, color="black", linewidth=2.5,
+                            label="Re-estimates (Step 4)")
+        panel_ax.axhline(level, color="red", linewidth=1.0, linestyle="dashed")
+        panel_ax.axvline(interval.estimate, color="black", linewidth=0.8)
+        panel_ax.set_ylim(0, 1.12)
+        panel_ax.set_xlabel(_param_tex(interval.Index))
+        panel_ax.grid(linestyle="dashed", alpha=0.4)
+        _despine(panel_ax)
+    for row_axes in panel_axes:
+        row_axes[0].set_ylabel("p-value")
+    for panel_ax in panel_axes.ravel()[len(intervals):]:
+        panel_ax.set_visible(False)
+    fig.tight_layout()
+    handles, labels = panel_axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.0), ncol=2, frameon=False)
+    _save_truth_figure(fig, save_to)
+    return panel_axes
+
+
+TRUTH_REGIME_NAMES = {"estimate": "Both forces", "equal_T": "Equal comparative advantage",
+                      "no_trade_cost": "No trade cost"}
+TRUTH_OUTCOME_NAMES = {"amplification": r"Amplification $D_r - 1$", "distance_km": "Sourcing distance (km)",
+                       "local_share_100km": "Local share, 100 km (%)",
+                       "local_share_200km": "Local share, 200 km (%)"}
+TRUTH_OUTCOME_SCALE = {"amplification": 1, "distance_km": 1, "local_share_100km": 100, "local_share_200km": 100}
+TRUTH_REGIME_COLORS = {"estimate": sim_color, "equal_T": CF_COLORS["Equal comparative advantage"],
+                       "no_trade_cost": CF_COLORS["No trade cost"]}
+
+
+def outcome_range_over_truths(truth_test):
+    """
+    What the error on the elasticities does to the counterfactuals: for every regime, outcome
+    and downstream zone, the value at the estimate and its range over the imposed values
+    that are not rejected. `change` is the difference with the estimated regime computed
+    candidate by candidate, since both regimes then share the same elasticities. The range
+    covers candidates that move one elasticity at a time.
+    """
+    level = truth_test["intervals"]["level"].iloc[0]
+    outcomes = truth_test["outcomes"]
+    kept = outcomes[(outcomes["p_value"] >= level) | (outcomes["parameter"] == "estimate")]
+    candidate = ["parameter", "deviation_pct", "outcome", "buyer"]
+    both_forces = kept.loc[kept["regime"] == "estimate", candidate + ["value"]]
+    kept = kept.merge(both_forces.rename(columns={"value": "both_forces"}), on=candidate)
+    kept["change"] = kept["value"] - kept["both_forces"]
+    keys = ["outcome", "regime", "buyer"]
+    ranges = kept.groupby(keys, sort=False)[["value", "change"]].agg(["min", "max"])
+    ranges.columns = [f"{column}_{bound}" for column, bound in ranges.columns]
+    at_estimate = kept[kept["parameter"] == "estimate"].set_index(keys)[["value", "change"]]
+    return at_estimate.join(ranges)[["value", "value_min", "value_max", "change", "change_min", "change_max"]]
+
+
+def _save_truth_figure(fig, save_to):
+    if save_to:
+        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
+        fig.savefig(save_to, bbox_inches="tight")
+
+
+def plot_outcome_curves(truth_test, outcomes=("amplification", "distance_km", "local_share_200km"),
+                        regime="estimate", buyer="average", save_to=None):
+    """
+    What each imposed value implies for the counterfactuals: one row per outcome, one column
+    per elasticity, against the deviation from the estimate. Filled dots are the candidates
+    that are not rejected, hollow red ones those that are. A flat curve means that the error
+    on this elasticity does not matter for this outcome.
+    """
+    level = truth_test["intervals"]["level"].iloc[0]
+    parameters = truth_test["intervals"]["parameter"].tolist()
+    table = truth_test["outcomes"].query("regime == @regime and buyer == @buyer")
+    fig_width, _ = get_figsize()
+    fig, panel_axes = plt.subplots(len(outcomes), len(parameters), squeeze=False, sharex="col", sharey="row",
+                                   figsize=(1.5 * fig_width, 0.4 + 1.9 * len(outcomes)))
+    for row_axes, outcome in zip(panel_axes, outcomes):
+        values = table[table["outcome"] == outcome].assign(value=lambda t: t["value"] * TRUTH_OUTCOME_SCALE[outcome])
+        at_estimate = values.loc[values["parameter"] == "estimate", "value"].item()
+        for panel_ax, parameter in zip(row_axes, parameters):
+            curve = values[values["parameter"].isin([parameter, "estimate"])].sort_values("deviation_pct")
+            rejected = curve[(curve["p_value"] < level) & (curve["parameter"] != "estimate")]
+            kept = curve.drop(index=rejected.index)
+            panel_ax.axhline(at_estimate, color="0.6", linewidth=0.8)
+            panel_ax.plot(curve["deviation_pct"], curve["value"], color=sim_color, linewidth=1.2, alpha=0.6)
+            panel_ax.plot(kept["deviation_pct"], kept["value"], "o", color=sim_color, markersize=4)
+            panel_ax.plot(rejected["deviation_pct"], rejected["value"], "o", markerfacecolor="white",
+                          markeredgecolor="red", markersize=4)
+            panel_ax.plot(0, at_estimate, "o", color="black", markersize=5, zorder=3)
+            panel_ax.grid(linestyle="dashed", alpha=0.4)
+            _despine(panel_ax)
+        # The axis spans at least 10% of the estimate on each side, so that a flat curve looks flat.
+        lowest, highest = values["value"].min(), values["value"].max()
+        margin = 0.05 * (highest - lowest)
+        row_axes[0].set_ylim(min(lowest - margin, 0.9 * at_estimate), max(highest + margin, 1.1 * at_estimate))
+        row_axes[0].set_ylabel(TRUTH_OUTCOME_NAMES[outcome].replace(", ", ",\n").replace("%", pct()), fontsize=fs(10))
+    for panel_ax, parameter in zip(panel_axes[0], parameters):
+        panel_ax.set_title(_param_tex(parameter))
+    for panel_ax in panel_axes[-1]:
+        panel_ax.set_xlabel(f"Deviation ({pct()})")
+    fig.tight_layout()
+    _save_truth_figure(fig, save_to)
+    return panel_axes
+
+
+def plot_outcome_by_zone(truth_test, outcome="local_share_200km", save_to=None):
+    """
+    One row per downstream zone, and their average at the top. Left panel: the outcome in the
+    estimated regime. Other panels: its change when comparative advantage is equalised or trade
+    costs removed. Dot: at the estimate. Bar: range over the imposed values not rejected. In
+    the right panels, a bar on one side of zero means that the sign of the effect is robust.
+    """
+    ranges = outcome_range_over_truths(truth_test).xs(outcome, level="outcome") * TRUTH_OUTCOME_SCALE[outcome]
+    order = ranges.xs("estimate", level="regime")["value"].drop("average").sort_values().index
+    order = [*order, "average"]
+    rows = np.arange(len(order), dtype=float)
+    rows[-1] += 0.5
+    regimes = [regime for regime in TRUTH_REGIME_NAMES if regime in ranges.index.get_level_values("regime")]
+    fig_width, _ = get_figsize()
+    fig, panel_axes = plt.subplots(1, len(regimes), sharey=True, squeeze=False,
+                                   figsize=(1.5 * fig_width, 1.4 + 0.26 * len(order)))
+    for panel_ax, regime in zip(panel_axes[0], regimes):
+        column = "value" if regime == "estimate" else "change"
+        zones = ranges.xs(regime, level="regime").loc[order]
+        panel_ax.hlines(rows, zones[f"{column}_min"], zones[f"{column}_max"], color=TRUTH_REGIME_COLORS[regime],
+                        alpha=0.5, linewidth=5)
+        panel_ax.plot(zones[column], rows, "o", color="black", markersize=4)
+        if regime != "estimate":
+            panel_ax.axvline(0, color="black", linewidth=0.8)
+        panel_ax.axhline(rows[-1] - 0.75, color="0.6", linewidth=0.8)
+        panel_ax.set_title(TRUTH_REGIME_NAMES[regime], fontsize=fs(11))
+        panel_ax.set_xlabel("Level" if regime == "estimate" else "Change")
+        panel_ax.grid(axis="x", linestyle="dashed", alpha=0.4)
+        _despine(panel_ax)
+    escape = "\\&" if mpl.rcParams["text.usetex"] else "&"
+    panel_axes[0, 0].set_yticks(rows)
+    panel_axes[0, 0].set_yticklabels([str(zone).replace("&", escape) for zone in order[:-1]] + ["Average"])
+    fig.suptitle(TRUTH_OUTCOME_NAMES[outcome].replace("%", pct()), fontsize=fs(12))
+    fig.tight_layout()
+    _save_truth_figure(fig, save_to)
+    return panel_axes[0]
