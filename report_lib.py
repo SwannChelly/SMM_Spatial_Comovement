@@ -3556,41 +3556,42 @@ def truth_interval_table(truth_test, data=None):
     return table.join(worlds[["q_lo", "q_hi"]].rename(columns={"q_lo": "worlds_lower", "q_hi": "worlds_upper"}))
 
 
-def plot_truth_test(truth_test, data=None, save_to=None, ncols=2):
+def plot_truth_test(truth_test, data=None, save_to=None):
     """
-    One panel per elasticity: the p-value of every imposed value. The values under the dashed line
+    One figure per elasticity: the p-value of every imposed value. The values under the dashed line
     are rejected and the shaded range is the confidence interval. With `data`, the bar at the top is
     the 2.5--97.5% range of the re-estimates in the Step-4 worlds.
+
+    Separate figures, in the form of the other paper figures (`plot_G0`, `plot_count_curve`): full
+    document width, dashed horizontal grid, legend below the x-axis, no title; the paper sets them in
+    a tabular, elasticities in rows and industries in columns. `save_to` is a path with a
+    `{parameter}` field, filled with the elasticity's label (`alpha`, `kappa`, ...). Returns the axes,
+    by elasticity.
     """
     intervals = truth_interval_table(truth_test, data)
     level = truth_test["intervals"]["level"].iloc[0]
-    n_rows = int(np.ceil(len(intervals) / ncols))
-    fig_width, fig_height = get_figsize(height_fraction=0.42)
-    fig, panel_axes = plt.subplots(n_rows, ncols, figsize=(fig_width, fig_height * n_rows),
-                                   squeeze=False, sharey=True)
-    for panel_ax, interval in zip(panel_axes.ravel(), intervals.itertuples()):
+    axes_by_parameter = {}
+    for interval in intervals.itertuples():
         curve = truth_test_curve(truth_test, interval.Index)
-        panel_ax.axvspan(interval.lower, interval.upper, color=sim_color, alpha=0.15, linewidth=0,
-                         label=f"Not rejected at {100 * level:.0f}{pct()}")
-        panel_ax.plot(curve["value"], curve["p_value"], color=sim_color, marker="o", markersize=3, linewidth=1.4)
+        fig, ax = plt.subplots(figsize=get_figsize(height_fraction=0.62))
+        ax.axvspan(interval.lower, interval.upper, color=sim_color, alpha=0.15, linewidth=0,
+                   label=f"Not rejected at {100 * level:.0f}{pct()}")
+        ax.plot(curve["value"], curve["p_value"], color=sim_color, marker="o", markersize=5, linewidth=1.4)
         if "worlds_lower" in intervals:
-            panel_ax.hlines(1.06, interval.worlds_lower, interval.worlds_upper, color="black", linewidth=2.5,
-                            label="Re-estimates (Step 4)")
-        panel_ax.axhline(level, color="red", linewidth=1.0, linestyle="dashed")
-        panel_ax.axvline(interval.estimate, color="black", linewidth=0.8)
-        panel_ax.set_ylim(0, 1.12)
-        panel_ax.set_xlabel(_param_tex(interval.Index))
-        panel_ax.grid(linestyle="dashed", alpha=0.4)
-        _despine(panel_ax)
-    for row_axes in panel_axes:
-        row_axes[0].set_ylabel("p-value")
-    for panel_ax in panel_axes.ravel()[len(intervals):]:
-        panel_ax.set_visible(False)
-    fig.tight_layout()
-    handles, labels = panel_axes[0, 0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.0), ncol=2, frameon=False)
-    _save_truth_figure(fig, save_to)
-    return panel_axes
+            ax.hlines(1.06, interval.worlds_lower, interval.worlds_upper, color="black", linewidth=2.5,
+                      label="Re-estimates (Step 4)")
+        ax.axhline(level, color="red", linewidth=1.0, linestyle="dashed")
+        ax.axvline(interval.estimate, color="black", linewidth=0.8)
+        ax.set_ylim(0, 1.12)
+        ax.set_xlabel(_param_tex(interval.Index))
+        ax.set_ylabel(r"$p$-value")
+        ax.grid(axis="y", linestyle="dashed", alpha=0.5)
+        _despine(ax)
+        _legend_below_xaxis(ax)
+        if save_to:
+            _save_truth_figure(fig, save_to.format(parameter=interval.Index))
+        axes_by_parameter[interval.Index] = ax
+    return axes_by_parameter
 
 
 TRUTH_REGIME_NAMES = {"estimate": "Both forces", "equal_T": "Equal comparative advantage",

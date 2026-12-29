@@ -765,14 +765,17 @@ def plot_amplification(data, value_col="share", summary=None, figsize=None,
     """Top panel of Figure 6: the amplification coefficient D_r - 1, by commuting zone."""
     s = (amplification_summary(data, value_col=value_col) if summary is None
          else summary).sort_values("amplification")
-    fig, ax = plt.subplots(figsize=figsize or (8, max(3.0, 0.28 * len(s))))
+    # Form of the other paper figures: document width, dashed grid on the value axis, no title (the
+    # paper's tabular names the industry); the mean, which the title carried, is printed.
+    fig_width, _ = get_figsize()
+    fig, ax = plt.subplots(figsize=figsize or (fig_width, max(3.0, 0.28 * len(s))))
     ax.barh(s["region"].astype(str), s["amplification"], color=toulouse_color)
     set_name_axis_fontsize(ax, len(s))
     ax.set_xlabel(r"Amplification coefficient $D_r - 1$")
     ax.set_xlim(left=0.0)
-    ax.grid(alpha=0.2, axis="x")
-    ax.set_title(f"{data['industry']}, " rf"$\hat\mu_{data['mu']}$"
-                 f"   mean $D_r - 1$ = {s['amplification'].mean():.3f}", fontsize=fs(11))
+    ax.grid(axis="x", linestyle="dashed", alpha=0.5)
+    ax.set_axisbelow(True)
+    print(f"{data['industry']}, mu_{data['mu']}: mean D_r - 1 = {s['amplification'].mean():.3f}")
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
     fig.tight_layout()

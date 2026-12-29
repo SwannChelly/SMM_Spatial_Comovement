@@ -67,7 +67,7 @@ with tempfile.TemporaryDirectory() as base:
     cells = json.load(open(os.path.join(ROOT, "model_report.ipynb"), encoding="utf-8"))["cells"]
     launch_cell, figure_cell = ["".join(cell["source"]) for cell in cells if cell["cell_type"] == "code"
                                 and ("RUN_JULIA" in "".join(cell["source"]) or "load_truth_test" in "".join(cell["source"]))]
-    figures = ("p_values", "outcome_curves", "amplification", "distance_km", "local_share_200km")
+    figures = ("p_values_alpha", "p_values_kappa", "outcome_curves", "amplification", "distance_km", "local_share_200km")
 
     def run_cell(source):
         namespace = {**vars(report_lib), "display": print, "out_folder": base,
