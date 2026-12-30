@@ -3779,10 +3779,10 @@ def plot_truth_test_networks(truth_test, industry, base="..", relax_n_lo=True, r
     Top: for every value v, the distribution of the estimates over the networks simulated at v,
     around the diagonal (its width is the granular noise at v). Dashed line: the observed network.
     Dark part: the networks at least as far from v as the observed one. Bottom: their share p(v).
-    Orange: rejected values. Shaded range: the interval. `save_to` has a `{parameter}` field.
+    Simulated networks in blue, observed network in brown; filled: values not rejected, outlined:
+    rejected values. Shaded range: the interval. `save_to` has a `{parameter}` field.
     Returns the two axes, by elasticity.
     """
-    rejected_color = "#D9822B"
     axes_by_parameter = {}
     for interval in truth_test["intervals"].itertuples():
         networks = truth_test_networks(truth_test, industry, interval.parameter, base, relax_n_lo, regression)
@@ -3799,25 +3799,28 @@ def plot_truth_test_networks(truth_test, industry, base="..", relax_n_lo=True, r
         values = np.sort(networks["value"].unique())
         width = 0.85 * np.diff(values).min()
         for value, group in networks.groupby("value"):
-            color = sim_color if group["p_value"].iloc[0] >= interval.level else rejected_color
+            not_rejected = group["p_value"].iloc[0] >= interval.level
             grid = np.linspace(group["estimate"].min(), group["estimate"].max(), 200)
             density = gaussian_kde(group["estimate"])(grid)
             right_edge = value + width * density / density.max()
-            ax.fill_betweenx(grid, value, right_edge, color=color, alpha=0.35, linewidth=0)
+            if not_rejected:
+                ax.fill_betweenx(grid, value, right_edge, color=sim_color, alpha=0.35, linewidth=0)
+            else:
+                ax.fill_betweenx(grid, value, right_edge, facecolor="none", edgecolor=sim_color, linewidth=0.8)
             if group["far"].any():
                 observed_distance = group.loc[group["far"], "estimate"].sub(value).abs().min()
                 ax.fill_betweenx(grid, value, right_edge, where=np.abs(grid - value) >= observed_distance,
-                                 color=color, linewidth=0)
+                                 color=sim_color, linewidth=0)
         ax.plot(values, values, color="black", linewidth=1.0)
-        ax.axhline(interval.estimate, color="red", linewidth=1.3, linestyle="dashed")
+        ax.axhline(interval.estimate, color=reference_color, linewidth=1.3, linestyle="dashed")
         ax.annotate("Observed network", (1, interval.estimate), xycoords=("axes fraction", "data"), xytext=(0, -4),
-                    textcoords="offset points", color="red", ha="right", va="top", fontsize=14)
+                    textcoords="offset points", color=reference_color, ha="right", va="top", fontsize=14)
         ax.set_ylabel(f"Estimate of {symbol} by network")
 
         # The share of networks at least as far as the observed one.
-        colors = [sim_color if p_value >= interval.level else rejected_color for p_value in curve["p_value"]]
+        fill_colors = [sim_color if p_value >= interval.level else "white" for p_value in curve["p_value"]]
         ax_p.plot(curve["value"], curve["p_value"], color="black", linewidth=1.0, zorder=1)
-        ax_p.scatter(curve["value"], curve["p_value"], color=colors, s=18, zorder=2)
+        ax_p.scatter(curve["value"], curve["p_value"], facecolor=fill_colors, edgecolor=sim_color, s=18, zorder=2)
         ax_p.axhline(interval.level, color="grey", linewidth=0.9, linestyle="dashed")
         ax_p.set(xlabel=f"True value $v$ of {symbol}", ylabel="$p(v)$", ylim=(0, 1.08))
         fig.align_ylabels()
