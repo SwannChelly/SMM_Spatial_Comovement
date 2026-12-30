@@ -900,7 +900,11 @@ def plot_G0(data, ax=None, save_to=None, z_critical=1.96, annotate_N=True, quant
             if N_worlds is not None:
                 N_world_lo, N_world_hi = np.quantile(N_worlds[:, i], quantiles)
                 annotation += rf" $[{int(N_world_lo)},{int(N_world_hi)}]$"
-            ax.text(i, y_top, annotation, ha="center", va="bottom", fontsize=fs(12), rotation=45)
+            # The START of the rotated text sits above the sector's tick (centred text, once
+            # rotated, starts to the left of it by half its own length).
+            ax.annotate(annotation, xy=(i, y_top), xytext=(0, 5), textcoords="offset points",
+                        ha="left", va="center", rotation=45, rotation_mode="anchor",
+                        fontsize=fs(12), annotation_clip=False)
     if save_to:
         os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
         ax.figure.savefig(save_to, format="pdf", bbox_inches="tight")
