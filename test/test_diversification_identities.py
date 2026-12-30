@@ -14,7 +14,7 @@ matched across origins, iceberg trade cost tau = d^alpha.
 """
 import numpy as np
 
-THETA = 1.768
+THETA = 1.789
 FAILURES = []
 
 

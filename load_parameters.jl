@@ -68,7 +68,15 @@ R_down_    = count(!=(0), N_downstream_per_region_local)
 @everywhere const nu                  = $(0.2)
 @everywhere const nu_s                = $(ones(S_) .* 1.5)
 # Read by the Python reporting (utils._theta_from_julia): keep the `const theta = $(…)` form.
-@everywhere const theta               = $(1.768)
+@everywhere const theta               = $(1.789)
+# Stops if the run in `output_folder` was estimated at another θ (runs without theta.npy: 1.768).
+function check_run_theta(output_folder)
+    theta_file = joinpath(output_folder, "theta.npy")
+    theta_run  = isfile(theta_file) ? Float64(first(NPZ.npzread(theta_file))) : 1.768
+    isapprox(theta_run, theta; atol = 1e-12) ||
+        error("the run in $output_folder was estimated at θ = $theta_run and load_parameters.jl has θ = $theta: " *
+              "re-run Step 1, or set θ = $theta_run to work on this run")
+end
 @everywhere const delta_r             = $(ones(R_full))
 
 # Γ((θ+1−ν_s)/θ)^{1/(1−ν_s)}: constant of the closed-form sector price index used by the
