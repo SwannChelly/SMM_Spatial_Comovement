@@ -16,6 +16,7 @@ and `amplification_total` is the whole intermediate bill `D_total_r - 1`.
 import os
 import re
 import math
+import unicodedata
 from pathlib import Path
 
 import numpy as np
@@ -31,11 +32,11 @@ except Exception:            # maps are optional
     gpd = None
 
 from utils import (
-    AMPLIFICATION_RADII, CF_COLORS, CF_REGIMES, UNIFORM_REGIME,
-    _as_ze_string, _despine, _n_hat_from_diagnostics, _parquet_sector_index,
-    _region_labels, fs, get_figsize, name_axis_fontsize, pct, reference_color,
+    AMPLIFICATION_RADII, CF_COLORS, CF_REGIMES, NU_ACROSS_DEFAULT, UNIFORM_REGIME,
+    _as_ze_string, _despine, _downstream_ze_index, _n_hat_from_diagnostics, _parquet_sector_index,
+    _region_labels, fs, get_figsize, log_tau, name_axis_fontsize, pct, reference_color,
     set_name_axis_fontsize,
-    sim_color, sourcing_geometry, toulouse_color,
+    sim_color, sourcing_geometry, tau_log_knots, toulouse_color, unpack_estimated_T,
 )
 
 
@@ -762,7 +763,7 @@ def granularity_report(data, radii=None, value_col="share", verbose=True,
 
 def plot_amplification(data, value_col="share", summary=None, figsize=None,
                        save_to=None):
-    """Top panel of Figure 6: the amplification coefficient D_r - 1, by commuting zone."""
+    """The amplification coefficient D_r - 1 of one industry, one bar per commuting zone (detail of Figure 6)."""
     s = (amplification_summary(data, value_col=value_col) if summary is None
          else summary).sort_values("amplification")
     # Form of the other paper figures: document width, dashed grid on the value axis, no title (the
@@ -777,6 +778,53 @@ def plot_amplification(data, value_col="share", summary=None, figsize=None,
     ax.set_axisbelow(True)
     print(f"{data['industry']}, mu_{data['mu']}: mean D_r - 1 = {s['amplification'].mean():.3f}")
     for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    fig.tight_layout()
+    if save_to:
+        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
+        fig.savefig(save_to, bbox_inches="tight")
+    return ax
+
+
+def plot_amplification_by_industry(summaries, named_zones=("Île-de-France", "Toulouse"), figsize=None,
+                                   save_to=None):
+    """
+    Figure 6 of the paper: D_r - 1 of every downstream zone, both industries on one axis.
+
+    `summaries` is `{industry name: table of amplification_summary}`, drawn from top to bottom. One dot
+    per zone, a vertical tick at the industry's unweighted mean. Named: the lowest and the highest zone
+    of each industry (above the dots) and `named_zones` when they are downstream zones (below).
+    """
+    fig_width, _ = get_figsize()
+    fig, ax = plt.subplots(figsize=figsize or (fig_width, 0.6 + 1.0 * len(summaries)))
+    rows = range(len(summaries) - 1, -1, -1)
+    for row, (industry_name, summary) in zip(rows, summaries.items()):
+        zones = summary.assign(region=summary["region"].astype(str).map(
+            lambda name: unicodedata.normalize("NFC", name))).sort_values("amplification")
+        mean = zones["amplification"].mean()
+        ax.hlines(row, zones["amplification"].iloc[0], zones["amplification"].iloc[-1],
+                  color="lightgray", linewidth=1.0, zorder=1)
+        ax.scatter(zones["amplification"], np.full(len(zones), row), s=45, color=toulouse_color,
+                   alpha=0.45, edgecolor="white", linewidth=0.6, zorder=2)
+        ax.vlines(mean, row - 0.17, row + 0.17, color="black", linewidth=1.6, zorder=3)
+        extremes = zones.iloc[[0, -1]]
+        others = zones[zones["region"].isin(named_zones) & ~zones.index.isin(extremes.index)]
+        for named, side in ((extremes, 1), (others, -1)):
+            for zone in named.itertuples():
+                ax.annotate(zone.region, (zone.amplification, row + 0.09 * side),
+                            (zone.amplification, row + 0.25 * side), ha="center",
+                            va="bottom" if side > 0 else "top", fontsize=fs(8),
+                            arrowprops=dict(arrowstyle="-", linewidth=0.5, color="gray"))
+        print(f"{industry_name}: mean D_r - 1 = {mean:.3f}, from {zones['amplification'].iloc[0]:.3f} "
+              f"to {zones['amplification'].iloc[-1]:.3f}, {len(zones)} zones")
+    ax.set_yticks(list(rows), list(summaries))
+    ax.set_ylim(-0.6, len(summaries) - 0.4)
+    ax.margins(x=0.1)
+    ax.tick_params(axis="y", length=0)
+    ax.set_xlabel(r"Amplification coefficient $D_r - 1$")
+    ax.grid(axis="x", linestyle="dashed", alpha=0.5)
+    ax.set_axisbelow(True)
+    for side in ("top", "right", "left"):
         ax.spines[side].set_visible(False)
     fig.tight_layout()
     if save_to:
@@ -3326,3 +3374,182 @@ def plot_io_benchmark(data, benchmark=None, figsize=None, save_to=None, **kw):
         os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
         fig.savefig(save_to, bbox_inches="tight")
     return ax
+
+
+# ----------------------------------------------------------------------------
+# The local share region by region: three levers, with their confidence intervals
+# ----------------------------------------------------------------------------
+# psi_lrs = T_a n_ls^kappa d_lr^(-theta alpha). Each lever removes one term; "No clusters" removes the two
+# terms that depend on the supplier's location only, so that distance alone is left.
+LOCAL_SHARE_TERMS_REMOVED = {"Equal area advantage": ("area advantage",),
+                             "No density gradient": ("number of firms",),
+                             "No clusters": ("area advantage", "number of firms"),
+                             "No trade cost": ("distance",)}
+LOCAL_SHARE_LEVERS = tuple(LOCAL_SHARE_TERMS_REMOVED)
+LEVER_TITLES = {"Equal area advantage": "Equal area\nadvantage", "No density gradient": "Equal number\nof firms",
+                "No clusters": "No clusters\n(both)", "No trade cost": "No trade\ncost"}
+CF_COLORS["No clusters"] = (0.40, 0.20, 0.45)
+AVERAGE_ZONE = "Average"
+EMPTY_T_CUT = 1e-20          # an area that won nothing in a simulated network has T below it (inference.jl)
+
+
+def expected_local_shares(data, theta_vec=None, radius_km=AMPLIFICATION_RADIUS_KM,
+                          levers=LOCAL_SHARE_LEVERS, hold_sector_mix=True):
+    """
+    Closed form of L_r = the share of buyer r's purchases from French suppliers landing within
+    `radius_km`, at the parameter vector `theta_vec` (default: the estimate) and with the terms of
+    psi_lrs = T_a n_ls^kappa tau_lr^(-theta) listed in `LOCAL_SHARE_TERMS_REMOVED` removed, lever by lever.
+    (1 + n_levers, R_d), estimate first.
+
+    Within a sector the share is the share of psi_lrs within the radius. Across sectors it is averaged
+    with the domestic bill of the buyer, chi_s P_rs^(1-nu) (1 - f_rs), f_rs held at the estimate.
+    `hold_sector_mix=True` keeps that bill at the estimate in every scenario: removing a term rescales
+    all the psi of a sector by a factor that depends on units (the reference area's T, the number of
+    firms, the km), which the model cannot tell from chi_s, so the induced change of the sector mix has no
+    interpretation. `False` re-solves it, as Julia's `incidence_stats` does.
+
+    An area without T (inactive, or empty in a simulated network) stays without supplier, as in Julia.
+    """
+    if theta_vec is not None:
+        data = {**data, "best_params": np.asarray(theta_vec, dtype=float)}
+    estimate = unpack_estimated_T(data)
+    theta = estimate["theta"]
+    knots = tau_log_knots(data) if estimate["alpha"].size > 1 else None              # unused under tau = d^alpha
+    distances = np.load(data["input_folder"] / "distances.npy")[:data["R"], :data["R"]]
+    downstream = _downstream_ze_index(data) - 1
+    chi_s = np.asarray(data["best_params"], dtype=float).ravel()[1:1 + data["S"]]
+
+    numerator = np.zeros((1 + len(levers), downstream.size))
+    denominator = np.zeros_like(numerator)
+    for s in range(data["S"]):
+        cells = np.flatnonzero(data["CELL_MASK"][s])
+        T_area = estimate["T"][s, data["aa_of_ze"][cells]]
+        cells, T_area = cells[T_area > EMPTY_T_CUT], T_area[T_area > EMPTY_T_CUT]
+        if cells.size == 0:
+            continue
+        distance = np.maximum(distances[np.ix_(cells, downstream)], 1.0)                 # (cell, buyer)
+        terms = {"area advantage": np.log(T_area)[:, None],
+                 "number of firms": estimate["kappa"] * estimate["log_n"][s, cells][:, None],
+                 "distance": -theta * log_tau(estimate["alpha"], np.log(distance), knots)}
+        PhiF_r = estimate["PhiF_sr"][s]
+        for k, removed in enumerate(((), *(LOCAL_SHARE_TERMS_REMOVED[lever] for lever in levers))):
+            psi = np.exp(sum(term for name, term in terms.items() if name not in removed)
+                         + np.zeros(distance.shape))
+            Phi_domestic = psi.sum(axis=0)
+            if k == 0:
+                domestic_share = Phi_domestic / (Phi_domestic + PhiF_r)                 # 1 - f_rs
+            if k == 0 or not hold_sector_mix:
+                # P_rs is Gamma_s (Phi^dom/(1 - f_rs))^(-1/theta); Gamma_s is common to all sectors
+                price = np.where(domestic_share > 0, Phi_domestic / np.maximum(domestic_share, 1e-300), 1.0) ** (-1.0 / theta)
+                domestic_bill = chi_s[s] * price ** (1.0 - NU_ACROSS_DEFAULT) * domestic_share
+            local_share = (psi * (distance <= radius_km)).sum(axis=0) / Phi_domestic
+            numerator[k] += domestic_bill * local_share
+            denominator[k] += domestic_bill
+    return numerator / denominator
+
+
+def local_share_lever_table(data, radius_km=AMPLIFICATION_RADIUS_KM, levers=LOCAL_SHARE_LEVERS,
+                            quantiles=(0.025, 0.975), hold_sector_mix=True):
+    """
+    The effect of each lever on the expected local share, by downstream zone and on average (unweighted).
+
+    One row per (lever, zone) and one per (lever, "Average"): `local` the estimated share with its interval
+    `local_lower`/`local_upper`, `change` the effect of removing the term, `lower`/`upper` the quantiles of
+    the SAME difference computed on every re-estimated simulated network of the inference step (`thetas` of world_inference_draws.npz),
+    `worlds_mean` its mean (against `change`: the bias), `excludes_zero`. Shares in [0, 1]. Without the
+    draws the interval columns are NaN. alpha > 0 in every re-estimate, so the interval of "No trade cost"
+    measures the size of the effect and does not test its existence.
+    """
+    def with_average(shares):                                   # (1 + n_levers, R_d + 1), average last
+        return np.column_stack([shares, shares.mean(axis=1)])
+
+    settings = dict(radius_km=radius_km, levers=levers, hold_sector_mix=hold_sector_mix)
+    shares = with_average(expected_local_shares(data, **settings))
+    world_inference = data.get("world_inference") or {}
+    thetas = np.atleast_2d(world_inference["thetas"]) if "thetas" in world_inference else np.zeros((0, 0))
+    if thetas.shape[0]:
+        world_shares = np.stack([with_average(expected_local_shares(data, theta_vec, **settings)) for theta_vec in thetas])
+        world_changes = world_shares[:, 1:] - world_shares[:, :1]                       # (B, lever, zone)
+        local_lower, local_upper = np.quantile(world_shares[:, 0], quantiles, axis=0)
+        lower, upper = np.quantile(world_changes, quantiles, axis=0)
+        worlds_mean = world_changes.mean(axis=0)
+    else:
+        local_lower = local_upper = np.full(shares.shape[1], np.nan)
+        lower = upper = worlds_mean = np.full((len(levers), shares.shape[1]), np.nan)
+
+    names = _region_labels(data).set_index("index").loc[_downstream_ze_index(data), "ze2010_name"].astype(str)
+    zones = [*names, AVERAGE_ZONE]
+    table = pd.concat([pd.DataFrame({"lever": lever, "zone": zones, "local": shares[0],
+                                     "local_lower": local_lower, "local_upper": local_upper,
+                                     "change": shares[k + 1] - shares[0], "lower": lower[k], "upper": upper[k],
+                                     "worlds_mean": worlds_mean[k]}) for k, lever in enumerate(levers)])
+    table["excludes_zero"] = (table["lower"] > 0) | (table["upper"] < 0)
+    table.attrs.update(radius_km=radius_km, n_worlds=thetas.shape[0], hold_sector_mix=hold_sector_mix)
+    return table.set_index(["lever", "zone"])
+
+
+def plot_local_share_levers(tables, figsize=None, save_to=None):
+    """
+    One row per downstream zone, sorted by estimated local share, and one column per lever.
+
+    `tables` is `{industry name: local_share_lever_table}`, stacked with the same row height. First column:
+    the estimated local share, with its 95% interval. Others: its change when the term is removed, in percentage points, with the
+    95% interval; hollow when the interval contains zero. The grey zone is the interval of the estimated
+    share, centred on its point estimate: it tells whether the counterfactual share leaves the range of the
+    baseline, whereas the interval of the change (paired) tells whether the effect differs from zero. The last row of an industry is its average.
+    """
+    levers = list(next(iter(tables.values())).index.get_level_values("lever").unique())
+    n_rows = [table.loc[levers[0]].shape[0] for table in tables.values()]
+    fig_width, _ = get_figsize()
+    fig, axes = plt.subplots(len(tables), 1 + len(levers), sharex="col", squeeze=False,
+                             figsize=figsize or (fig_width, 1.0 + 0.17 * sum(n_rows)),
+                             gridspec_kw={"height_ratios": n_rows, "width_ratios": [1.0] + [1.15] * len(levers)})
+    for row_axes, (industry_name, table) in zip(axes, tables.items()):
+        zones = table.loc[levers[0]].drop(index=AVERAGE_ZONE).sort_values("local").index
+        order, rows = [AVERAGE_ZONE, *zones], np.arange(len(zones) + 1)
+        is_average = rows == 0
+        for ax in row_axes:
+            ax.hlines(rows, 0, 1, transform=ax.get_yaxis_transform(), color="0.88", linewidth=0.5, zorder=0)   # row guides
+            ax.axhline(0.5, color="gray", linewidth=0.6)
+            ax.set_ylim(-0.6, rows[-1] + 0.5)
+            ax.set_yticks([])
+            ax.grid(axis="x", linestyle="dashed", alpha=0.4)
+            for side in ("top", "right", "left"):
+                ax.spines[side].set_visible(False)
+
+        def draw(ax, values, filled, color):
+            for selected, marker, size in ((~is_average, "o", 14), (is_average, "D", 24)):
+                for full in (True, False):
+                    shown = selected & (filled == full)
+                    ax.scatter(values[shown], rows[shown], s=size, marker=marker, zorder=3,
+                               facecolor=color if full else "white", edgecolor=color, linewidth=1.0)
+
+        baseline = table.loc[levers[0]].loc[order]
+        row_axes[0].hlines(rows, 100 * baseline["local_lower"], 100 * baseline["local_upper"], color="black", linewidth=1.4, alpha=0.6)
+        draw(row_axes[0], 100 * baseline["local"].to_numpy(), np.full(rows.size, True), "black")
+        row_axes[0].set_yticks(rows, order, fontsize=fs(7.5))
+        row_axes[0].get_yticklabels()[0].set_fontweight("bold")
+        row_axes[0].tick_params(axis="y", length=0)
+        row_axes[0].set_ylabel(industry_name, fontsize=fs(10))
+        for ax, lever in zip(row_axes[1:], levers):
+            effect = table.loc[lever].loc[order]
+            # the interval of the estimated share, as a deviation from its point: a change outside it puts the
+            # counterfactual share outside the interval of the baseline
+            ax.barh(rows, 100 * (effect["local_upper"] - effect["local_lower"]), left=100 * (effect["local_lower"] - effect["local"]),
+                    height=1.0, color="0.85", linewidth=0, zorder=0.5)
+            ax.axvline(0.0, color="black", linewidth=0.8)
+            ax.hlines(rows, 100 * effect["lower"], 100 * effect["upper"], color=CF_COLORS[lever], linewidth=1.4, alpha=0.7)
+            draw(ax, 100 * effect["change"].to_numpy(), effect["excludes_zero"].to_numpy(), CF_COLORS[lever])
+    axes[0, 0].set_title(f"Estimated\nlocal share ({pct()})", fontsize=fs(9))
+    axes[-1, 0].set_xlabel(pct(), fontsize=fs(9))
+    axes[-1, 0].set_xlim(left=0.0)
+    for j, lever in enumerate(levers, start=1):
+        axes[0, j].set_title(LEVER_TITLES[lever], fontsize=fs(9), color=CF_COLORS[lever])
+        axes[-1, j].set_xlabel("Change (pp)", fontsize=fs(9))
+    for ax in axes[-1]:
+        ax.tick_params(axis="x", labelsize=fs(8))
+    fig.tight_layout(h_pad=1.0, w_pad=0.5)
+    if save_to:
+        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
+        fig.savefig(save_to, bbox_inches="tight")
+    return axes
