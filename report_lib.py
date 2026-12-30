@@ -20,6 +20,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 import matplotlib as mpl
 import statsmodels.api as sm
+from scipy.stats import gaussian_kde
 import pyfixest as pf          # PPML with absorbed fixed effects (ppmlhdfe)
 
 from utils import (
@@ -3741,6 +3742,88 @@ def plot_truth_test(truth_test, data=None, save_to=None):
         if save_to:
             _save_truth_figure(fig, save_to.format(parameter=interval.Index))
         axes_by_parameter[interval.Index] = ax
+    return axes_by_parameter
+
+
+def truth_test_networks(truth_test, industry, parameter, base="..", relax_n_lo=True, regression="ppml"):
+    """
+    The networks simulated at every value v imposed on one elasticity, summarised by the estimate
+    that each of them would give: v + delta_b. delta_b is the weighted least squares response of the
+    elasticity to the network's gap e_b on block 5, the other elasticities adjusting (the linear
+    approximation of `truth_test.jl`; (delta_b / s.e.)^2 = LR_b away from the bounds of the search).
+
+    One row per network: `value` (v), `p_value`, `estimate` (v + delta_b) and `far` (the network
+    loses at least as much fit as the observed one, LR_b(v) >= LR(v)). Excluded networks are dropped.
+    """
+    run_folder = reporting_folder(industry, base=base, relax_n_lo=relax_n_lo, regression=regression)
+    draws = np.load(run_folder / "step3" / "truth_test" / "truth_test_draws.npz")
+    W = np.load(run_folder / "step2" / "W_world.npy")
+    position = truth_test["intervals"]["parameter"].tolist().index(parameter)
+
+    networks = []
+    points = truth_test["points"].query("parameter == @parameter").dropna(subset=["p_value", "LR"])
+    for point in points.itertuples():
+        G, LR_networks = draws["derivatives"][point.Index], draws["LR_networks"][point.Index]
+        usable = np.isfinite(LR_networks)
+        gaps = draws["e_networks"][point.Index][usable]
+        delta = np.linalg.solve(G.T @ W @ G, G.T @ W @ gaps.T)[position]
+        networks.append(pd.DataFrame({"value": point.value, "p_value": point.p_value,
+                                      "estimate": point.value + delta, "far": LR_networks[usable] >= point.LR}))
+    return pd.concat(networks, ignore_index=True)
+
+
+def plot_truth_test_networks(truth_test, industry, base="..", relax_n_lo=True, regression="ppml", save_to=None):
+    """
+    One figure per elasticity: how the confidence interval is built, on the data.
+
+    Top: for every value v, the distribution of the estimates over the networks simulated at v,
+    around the diagonal (its width is the granular noise at v). Dashed line: the observed network.
+    Dark part: the networks at least as far from v as the observed one. Bottom: their share p(v).
+    Orange: rejected values. Shaded range: the interval. `save_to` has a `{parameter}` field.
+    Returns the two axes, by elasticity.
+    """
+    rejected_color = "#D9822B"
+    axes_by_parameter = {}
+    for interval in truth_test["intervals"].itertuples():
+        networks = truth_test_networks(truth_test, industry, interval.parameter, base, relax_n_lo, regression)
+        curve = truth_test_curve(truth_test, interval.parameter)
+        symbol = _param_tex(interval.parameter)
+        fig, (ax, ax_p) = plt.subplots(2, 1, sharex=True, figsize=get_figsize(height_fraction=0.85),
+                                       gridspec_kw={"height_ratios": [3, 1], "hspace": 0.08})
+        for axis in (ax, ax_p):
+            axis.axvspan(interval.lower, interval.upper, color=sim_color, alpha=0.10, linewidth=0)
+            axis.axvline(interval.estimate, color="black", linewidth=0.6, linestyle="dotted")
+            _despine(axis)
+
+        # The networks simulated at each value.
+        values = np.sort(networks["value"].unique())
+        width = 0.85 * np.diff(values).min()
+        for value, group in networks.groupby("value"):
+            color = sim_color if group["p_value"].iloc[0] >= interval.level else rejected_color
+            grid = np.linspace(group["estimate"].min(), group["estimate"].max(), 200)
+            density = gaussian_kde(group["estimate"])(grid)
+            right_edge = value + width * density / density.max()
+            ax.fill_betweenx(grid, value, right_edge, color=color, alpha=0.35, linewidth=0)
+            if group["far"].any():
+                observed_distance = group.loc[group["far"], "estimate"].sub(value).abs().min()
+                ax.fill_betweenx(grid, value, right_edge, where=np.abs(grid - value) >= observed_distance,
+                                 color=color, linewidth=0)
+        ax.plot(values, values, color="black", linewidth=1.0)
+        ax.axhline(interval.estimate, color="red", linewidth=1.3, linestyle="dashed")
+        ax.annotate("Observed network", (1, interval.estimate), xycoords=("axes fraction", "data"), xytext=(0, -4),
+                    textcoords="offset points", color="red", ha="right", va="top", fontsize=14)
+        ax.set_ylabel(f"Estimate of {symbol} by network")
+
+        # The share of networks at least as far as the observed one.
+        colors = [sim_color if p_value >= interval.level else rejected_color for p_value in curve["p_value"]]
+        ax_p.plot(curve["value"], curve["p_value"], color="black", linewidth=1.0, zorder=1)
+        ax_p.scatter(curve["value"], curve["p_value"], color=colors, s=18, zorder=2)
+        ax_p.axhline(interval.level, color="grey", linewidth=0.9, linestyle="dashed")
+        ax_p.set(xlabel=f"True value $v$ of {symbol}", ylabel="$p(v)$", ylim=(0, 1.08))
+        fig.align_ylabels()
+        if save_to:
+            _save_truth_figure(fig, save_to.format(parameter=interval.parameter))
+        axes_by_parameter[interval.parameter] = (ax, ax_p)
     return axes_by_parameter
 
 
