@@ -383,4 +383,24 @@ print(f"7 ok  comparative advantage split in two: kappa = kappa_hat is the estim
       f"'area' at kappa = 0 is the full equalisation, both regimes hold f_rs and move rho "
       f"(min max|drho| {min(moved):.3f})")
 
+# --- 8. the three levers on the local share: closed form and paired intervals ---------------
+levers = diffusion_lib.expected_local_shares(data6, radius_km=100)
+theta_hat6 = np.asarray(data6["best_params"], float).ravel()
+chi_s6 = theta_hat6[1:1 + data6["S"]]
+for k, regime in enumerate(({}, dict(equalise_T="area"), dict(kappa=0.0), dict(alpha=0.0))):
+    geometry = utils.sourcing_geometry(data6, **regime)
+    near = total = 0.0
+    for s, b in geom["by_sector"].items():                       # the domestic bill at the estimate
+        bill = chi_s6[s] * (b["phi_dom"] + b["PhiF"]) ** (-(1 - utils.NU_ACROSS_DEFAULT) / geom["theta"]) * (1 - b["f"])
+        near = near + bill * (geometry["by_sector"][s]["rho"] * (b["distance"] <= 100)).sum(axis=0)
+        total = total + bill
+    assert np.allclose(levers[k], near / total, rtol=0, atol=1e-12), k
+# re-estimates equal to the estimate give intervals of width zero at the point
+same = dict(data6, world_inference={"thetas": np.tile(theta_hat6, (3, 1))})
+lever_table = diffusion_lib.local_share_lever_table(same, radius_km=100)
+assert np.allclose(lever_table[["lower", "upper", "worlds_mean"]], lever_table[["change"]].to_numpy(), atol=1e-14)
+assert np.allclose(lever_table[["local_lower", "local_upper"]], lever_table[["local"]].to_numpy(), atol=1e-14)
+diffusion_lib.plot_local_share_levers({"A": lever_table, "B": lever_table})
+print("8 ok  local share by lever = sourcing_geometry's regimes at the estimated sector mix; intervals paired")
+
 print("\nall gates pass")
