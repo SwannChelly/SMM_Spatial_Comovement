@@ -31,6 +31,7 @@ elseif !haskey(ENV, "N_MAX") && n_draw_run > 2000
     println("n_max.npy not found: N_MAX = $n_draw_run, the number of varieties the run simulated")
 end
 include("load_parameters.jl")
+check_run_theta(output_folder)
 N_rho == n_draw_run || error("this session simulates $N_rho varieties and the run used $n_draw_run: " *
                              "set the environment variable N_MAX to the --n_max of the run")
 isapprox(vec(run_diagnostics["G0_target"]), collect(G_TARGET); atol = 1e-8) ||

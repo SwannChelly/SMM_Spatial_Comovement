@@ -83,6 +83,13 @@ include("load_parameters.jl")
 NPZ.npzwrite(joinpath(output_folder, "n_reg_coef.npy"), n_coef)
 NPZ.npzwrite(joinpath(output_folder, "n_tau.npy"), N_TAU)   # the number of α's (3 with bins)
 NPZ.npzwrite(joinpath(output_folder, "n_max.npy"), N_MAX)   # the --n_max of the run, read by main_truth_test.jl
+# θ of the run, read by Python. Without Step 1, the steps on disk must have been run at this θ.
+theta_file = joinpath(output_folder, "theta.npy")
+if run_step1
+    NPZ.npzwrite(theta_file, theta)
+else
+    check_run_theta(output_folder)
+end
 
 step1_dir = joinpath(output_folder, "step1")
 step3_dir = joinpath(output_folder, "step3")

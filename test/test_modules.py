@@ -22,6 +22,7 @@ Three things are checked here that no section gate can check on its own.
 No run tree and no Julia are needed; the fixture is written here.
 """
 import ast, os, shutil, sys, warnings
+from pathlib import Path
 import numpy as np
 import pandas as pd
 warnings.filterwarnings("ignore")
@@ -353,6 +354,26 @@ z6d = ((draws6d.mean(axis=0) - purchases6d["simulated"].to_numpy())[present]
 assert present.sum() >= 2 and np.abs(z6d).max() < 4.0, z6d
 assert np.allclose(purchases6d[["data", "simulated"]].sum(), 1.0)
 print(f"6e ok  purchases by distance: closed form = mean of 2000 economies (max |z| {np.abs(z6d).max():.2f})")
+# purchases per supplier: with purchases proportional to the number of suppliers inside each
+# group, the two regressions coincide, whatever the scale of the group
+import pandas as pd                                                    # noqa: E402
+_rng = np.random.default_rng(3)
+_cells = pd.DataFrame({"group": np.repeat(np.arange(30), 12), "ze": np.tile(np.arange(12), 30),
+                       "bin": np.tile(np.arange(12) % 4, 30), "log_n": _rng.normal(size=360)})
+_cells["n_suppliers"] = _rng.poisson(np.exp(1.0 - 0.3 * _cells["bin"] + 0.5 * _cells["log_n"]))
+_scale = np.exp(_rng.normal(size=30))[_cells["group"]]
+_, _size, _ = report_lib._size_regression(_cells.assign(purchases=_cells["n_suppliers"] * _scale), 3)
+assert np.abs(_size).max() < 1e-6, _size
+# a supplier of category 3 that sells twice as much as the others: +ln 2 on that category
+_, _size, _ = report_lib._size_regression(
+    _cells.assign(purchases=_cells["n_suppliers"] * _scale * np.where(_cells["bin"] == 3, 2.0, 1.0)), 3)
+assert abs(_size[2] - np.log(2)) < 0.15 and np.abs(np.delete(_size, 2)).max() < 0.15, _size
+print("6f ok  purchases per supplier: no gradient when purchases follow the number of suppliers")
+# theta is that of the run, not of load_parameters.jl
+assert utils.model_theta(data6d) == utils.THETA_BEFORE_SAVED
+np.save(Path(data6d["folder"]) / "theta.npy", np.array(1.9))
+assert utils.model_theta(data6d) == 1.9 and utils.extended_parameters(data6d, verbose=False)["theta_source"] == "run"
+print("6g ok  theta is read from the run folder")
 shutil.rmtree(TMP6d, ignore_errors=True)
 print(f"6d ok  foreign geography: countries laid out as Julia's T columns (TF/gamma_F), the "
       f"suppliers' scales add up to Phi^F_rs, f_rs of the spatial sector spans "

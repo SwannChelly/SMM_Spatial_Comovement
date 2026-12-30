@@ -25,7 +25,7 @@ import pyfixest as pf          # PPML with absorbed fixed effects (ppmlhdfe)
 from utils import (
     CF_COLORS, EMPIRICAL_MEAN_LOG_D, NU_S_DEFAULT, THETA_DEFAULT,
     _despine, _downstream_ze_index, _read_named_value, _ze_key, fs, get_figsize,
-    load_granular_data, pct, reference_color, set_name_axis_fontsize, sim_color,
+    load_granular_data, model_theta, pct, reference_color, set_name_axis_fontsize, sim_color,
     toulouse_color, unpack_estimated_T, log_tau, tau_elasticity, tau_log_knots, reg_cell_sample,
     reporting_folder, sourcing_geometry, simulate_economy, extended_parameters, distance_category,
 )
@@ -1546,6 +1546,128 @@ def plot_purchases_by_distance(data, table=None, save_to=None):
     return ax
 
 
+def _size_regression(cells, n_coef):
+    """
+    The Poisson regression of block 5 on two outcomes for the same cells: the number of
+    suppliers, and the purchases. Within each sector x area group the purchases are rescaled to
+    add up to the number of suppliers, so that a group has the same weight in both and the
+    difference of the coefficients is the gradient of the average purchases per supplier.
+
+    `cells`: `reg_cell_sample` with columns `n_suppliers` and `purchases`. Returns, in block-5
+    order [beta_d ; beta_kappa]: the coefficients of the number, the difference (purchases -
+    number) and the standard error of the difference, clustered by ZE. NaN when a coefficient
+    is not identified (no supplier in a distance category).
+    """
+    # Groups that identify something: a supplier, purchases, and two cells
+    by_group = cells.groupby("group")
+    suppliers, purchases = by_group["n_suppliers"].transform("sum"), by_group["purchases"].transform("sum")
+    cells = cells[(suppliers > 0) & (purchases > 0) & (by_group["ze"].transform("size") > 1)]
+    terms = ["log_d"] if n_coef == 1 else [f"category_{c}" for c in range(1, n_coef + 1)]
+    if n_coef > 1:
+        cells = cells.assign(**{f"category_{c}": (cells["bin"] == c).astype(float) for c in range(1, n_coef + 1)})
+    terms = terms + ["log_n"]
+
+    # The two outcomes stacked: every effect may differ between them
+    stacked = pd.concat([cells.assign(outcome=cells["n_suppliers"].astype(float), is_value=0),
+                         cells.assign(outcome=cells["purchases"] * suppliers / purchases, is_value=1)])
+    stacked["group_outcome"] = 2 * stacked["group"] + stacked["is_value"]
+    differences = [f"{term}_value" for term in terms]
+    for term, difference in zip(terms, differences):
+        stacked[difference] = stacked[term] * stacked["is_value"]
+    if (stacked.loc[stacked["outcome"] > 0, terms[:-1]].abs().sum() == 0).any():
+        return (np.full(len(terms), np.nan),) * 3
+    fit = pf.fepois(f"outcome ~ {' + '.join(terms + differences)} | group_outcome", data=stacked,
+                    vcov={"CRV1": "ze"}, iwls_tol=1e-8)
+    coef, se = fit.coef().reindex(terms + differences), fit.se().reindex(terms + differences)
+    return coef[terms].to_numpy(float), coef[differences].to_numpy(float), se[differences].to_numpy(float)
+
+
+def supplier_size_by_distance(data, n_rep=100, seed=20261230, quantiles=WORLD_Q):
+    """
+    Untargeted: do suppliers close to the downstream ZE sell more to the industry than remote ones?
+
+    Block 5 targets the number of suppliers by distance. The same Poisson regression with the
+    purchases as outcome (`_size_regression`: same cells, distance, ln n_ls, sector x area
+    effects) gives the gradient of the purchases; the difference is that of the average
+    purchases per supplier. In the model a more competitive region wins more varieties but does
+    not sell more per variety TO A GIVEN BUYER. The number of buyers per variety does change with
+    distance (a supplier next to one buyer often serves that buyer only), so the difference is not
+    zero and the data must be compared with `simulated`.
+
+    Data: K_ls and gamma_ls. Model: `n_rep` networks of N_hat_s varieties at the estimate,
+    regressed one by one as the data; `simulated` is their mean and `net_lo`, `net_hi` the
+    2.5/97.5% quantiles: where the model places ONE network, hence the data. The parameters are
+    held at the estimate. One row per distance category and ln n_ls, columns by outcome
+    (suppliers, purchases, size), in percent of the reference (100(exp(beta) - 1)).
+    """
+    n_coef = int(data["n_coef"])
+    # The cells of the data regression, without the selection on the data outcome (redone per network)
+    cells = reg_cell_sample(data, drop_uninformative_groups=False).reset_index(drop=True)
+    s, ze = cells["s"].to_numpy(int), cells["ze"].to_numpy(int)
+    cells["purchases"] = np.asarray(data["emp_gamma_ls"], float)[s, ze]
+    number, size, size_se = _size_regression(cells, n_coef)
+
+    geometry, theta_plus = sourcing_geometry(data), extended_parameters(data, verbose=False)
+    draws = np.full((n_rep, 3, n_coef + 1), np.nan)
+    for b in range(n_rep):
+        economy = simulate_economy(data, theta_plus, n_rep=1, seed=seed + b, geometry=geometry)
+        sales = economy.value["Y_r"][0]
+        n_suppliers, network_purchases = np.zeros((2, data["S"], data["R"] + 1))         # ZE 0: imported
+        for sector in range(data["S"]):
+            winner = economy[sector]["winner"].astype(int)                           # (variety, buyer)
+            np.add.at(network_purchases[sector], winner, economy[sector]["exp_val"] * sales)
+            won = np.zeros((winner.shape[0], data["R"] + 1), bool)
+            won[np.arange(winner.shape[0])[:, None], winner] = True
+            n_suppliers[sector] = won.sum(axis=0)
+        beta_number, beta_size, _ = _size_regression(
+            cells.assign(n_suppliers=n_suppliers[s, ze + 1], purchases=network_purchases[s, ze + 1]), n_coef)
+        draws[b] = beta_number, beta_number + beta_size, beta_size
+
+    def _percent(beta):
+        return 100 * np.expm1(beta)
+
+    labels = _ame_labels(n_coef)[-(n_coef + 1):]
+    usable = np.isfinite(draws).all(axis=(1, 2))
+    blocks = {}
+    for k, (outcome, beta) in enumerate((("suppliers", number), ("purchases", number + size), ("size", size))):
+        lo, hi = np.quantile(draws[usable, k], quantiles, axis=0)
+        block = {"data": _percent(beta), "simulated": _percent(draws[usable, k].mean(axis=0)),
+                 "net_lo": _percent(lo), "net_hi": _percent(hi)}
+        if outcome == "size":
+            z_critical = NormalDist().inv_cdf(quantiles[1])
+            block["data_lo"], block["data_hi"] = _percent(beta - z_critical * size_se), _percent(beta + z_critical * size_se)
+        blocks[outcome] = pd.DataFrame(block, index=pd.Index(labels, name="effect (%)"))
+    table = pd.concat(blocks, axis=1)
+    table.attrs.update(n_networks=int(usable.sum()), n_rep=n_rep,
+                       without_purchases=int(((cells["n_suppliers"] > 0) & (cells["purchases"] <= 0)).sum()),
+                       with_suppliers=int((cells["n_suppliers"] > 0).sum()))
+    return table
+
+
+def plot_supplier_size(data, table=None, save_to=None):
+    """`supplier_size_by_distance`: average purchases per supplier by distance, relative to the
+    downstream ZE of the area, data (95% confidence interval) against the model (95% of the networks)."""
+    table = supplier_size_by_distance(data) if table is None else table
+    n_coef = int(data["n_coef"])
+    size = table["size"].iloc[:n_coef]
+    if n_coef > 1:                                             # the reference category, zero by construction
+        size = pd.concat([pd.DataFrame(0.0, index=_ame_labels(n_coef)[:1], columns=size.columns), size])
+    fig, ax = plt.subplots(figsize=get_figsize(height_fraction=0.62))
+    percent = r"\%" if mpl.rcParams.get("text.usetex") else "%"
+    has_data_interval = "data_lo" in size
+    _paired_errorbar(ax, list(size.index), size["data"].to_numpy(), size["simulated"].to_numpy(),
+                     band_emp=(size["data_lo"].to_numpy(), size["data_hi"].to_numpy()) if has_data_interval else None,
+                     band_sim=(size["net_lo"].to_numpy(), size["net_hi"].to_numpy()),
+                     ylabel=f"Purchases per supplier\ndifference (in {percent})", xlabel="Distance" if n_coef > 1 else "",
+                     emp_label=_ci_label("Empirical", has_data_interval, "CI"),
+                     sim_label=_ci_label("Simulated", True, "band"), legend=False)
+    _legend_below_xaxis(ax)
+    if save_to:
+        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
+        fig.savefig(save_to, format="pdf", bbox_inches="tight")
+    return ax
+
+
 # ============================================================================
 # Moment sensitivity -- one-parameter profiles (Catherine et al., Figure D.1)
 # ============================================================================
@@ -2755,8 +2877,7 @@ def theta_alpha(data):
         [chi_L(1) | chi_s(S) | A(R_d) | alpha(N_TAU) | kappa(1) | T(active (s, col), s-major)],
     so alpha is the N_TAU-long slice after the A block; the length is asserted against the
     rebuilt layout, exactly as `unpack_estimated_T` does in the comparative-advantage
-    section. theta follows the same rule as `model_theta` there: stats.csv when it carries
-    one, else THETA_DEFAULT. Defined here so the section runs on its own.
+    section. theta is `model_theta`'s. Defined here so the section runs on its own.
     """
     best_params = data.get("best_params")
     if best_params is None:
@@ -2768,8 +2889,7 @@ def theta_alpha(data):
     if best_params.size != expected:
         raise ValueError(f"best_params has {best_params.size} entries, layout rebuilt here is "
                          f"{expected} — the run's flags and the ones passed here disagree.")
-    theta_stats = _read_named_value(data["coefs"], "theta") if data.get("coefs") is not None else None
-    theta = float(theta_stats) if theta_stats is not None and np.isfinite(theta_stats) and theta_stats > 0 else THETA_DEFAULT
+    theta = model_theta(data)
     if n_tau == 1:
         return float(theta) * float(best_params[1 + S + R_d])
     # binned tau: no single elasticity -- the rho- and purchase-weighted mean of the local

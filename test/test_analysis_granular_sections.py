@@ -47,6 +47,8 @@ LIBRARIES = (utils, report_lib, diffusion_lib, granular_lib)
 
 
 _REAL_THETA_FROM_JULIA = utils._theta_from_julia
+# The fixtures below have no theta.npy: they plant theta themselves. The file is gated in test_modules.py.
+utils._theta_of_run = lambda data: None
 
 
 def fixture_theta(on=True):

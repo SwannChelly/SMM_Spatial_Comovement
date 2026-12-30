@@ -223,6 +223,8 @@ def _despine(ax=None):
 # is off by the ratio if the two disagree. `extended_parameters` records which of the two
 # it used and warns when it fell back, so the discrepancy is visible rather than silent.
 THETA_DEFAULT = 1.789
+# theta of the runs that did not save it (`theta.npy`, written by main.jl since 2026-12-30).
+THETA_BEFORE_SAVED = 1.768
 # within-sector CES elasticity. CALIBRATED, not estimated and not written to any
 # artefact: `load_parameters.jl` sets nu_s = 1.5 for every sector. It is the
 # substitution parameter of the granular decomposition, so it belongs beside theta.
@@ -1379,9 +1381,21 @@ def _theta_from_julia(root=None):
     return None
 
 
+def _theta_of_run(data):
+    """`theta` the run on disk was estimated at: its `theta.npy`, or `THETA_BEFORE_SAVED` for
+    a run that did not save it. None when `data` has no run folder."""
+    folder = data.get("folder") if isinstance(data, dict) else None
+    if folder is None or not Path(folder).is_dir():
+        return None
+    theta_file = Path(folder) / "theta.npy"
+    return float(np.load(theta_file)) if theta_file.exists() else THETA_BEFORE_SAVED
+
+
 def model_theta(data, verbose=False):
     """
-    Frechet shape parameter, from `load_parameters.jl` first.
+    Frechet shape parameter: that of the RUN when there is one (`_theta_of_run`), so that
+    changing theta in `load_parameters.jl` does not change how an earlier run is read. The
+    rest applies without a run folder: `load_parameters.jl` first.
 
     Precedence is deliberate and is the opposite of what it was. `theta` is a CALIBRATED
     const in `load_parameters.jl`, so it is what every artefact in the run tree was
@@ -1393,6 +1407,9 @@ def model_theta(data, verbose=False):
 
     `THETA_DEFAULT` remains as a last resort for a tree detached from the source.
     """
+    run_value = _theta_of_run(data)
+    if run_value is not None:
+        return run_value
     julia_value = _theta_from_julia(data.get("base") if isinstance(data, dict) else None)
     stats_value = _read_named_value(data["coefs"], "theta") if data.get("coefs") is not None else None
     stats_value = float(stats_value) if stats_value is not None and np.isfinite(stats_value) and stats_value > 0 else None
@@ -1983,7 +2000,7 @@ def extended_parameters(data, n_hat=None, theta=None, verbose=True):
         # second place for the notebook to drift from the estimator.
         theta = model_theta(data, verbose=verbose)
         julia_theta = _theta_from_julia(data.get("base"))
-        theta_source = ("load_parameters.jl" if julia_theta is not None and abs(julia_theta - theta) <= 1e-12
+        theta_source = "run" if _theta_of_run(data) is not None else ("load_parameters.jl" if julia_theta is not None and abs(julia_theta - theta) <= 1e-12
                else ("stats.csv" if data.get("coefs") is not None
                      and _read_named_value(data["coefs"], "theta") is not None
                      else "THETA_DEFAULT"))
