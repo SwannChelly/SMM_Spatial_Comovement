@@ -3485,7 +3485,9 @@ def plot_local_share_levers(tables, figsize=None, save_to=None):
 
     `tables` is `{industry name: local_share_lever_table}`, stacked with the same row height. First column:
     the estimated local share, with its 95% interval. Others: its change when the term is removed, in percentage points, with the
-    95% interval; hollow when the interval contains zero. The last row of an industry is its average.
+    95% interval; hollow when the interval contains zero. The grey zone is the interval of the estimated
+    share, centred on its point estimate: it tells whether the counterfactual share leaves the range of the
+    baseline, whereas the interval of the change (paired) tells whether the effect differs from zero. The last row of an industry is its average.
     """
     levers = list(next(iter(tables.values())).index.get_level_values("lever").unique())
     n_rows = [table.loc[levers[0]].shape[0] for table in tables.values()]
@@ -3498,8 +3500,7 @@ def plot_local_share_levers(tables, figsize=None, save_to=None):
         order, rows = [AVERAGE_ZONE, *zones], np.arange(len(zones) + 1)
         is_average = rows == 0
         for ax in row_axes:
-            for row in rows[1::2]:
-                ax.axhspan(row - 0.5, row + 0.5, color="0.95", linewidth=0, zorder=0)
+            ax.hlines(rows, 0, 1, transform=ax.get_yaxis_transform(), color="0.88", linewidth=0.5, zorder=0)   # row guides
             ax.axhline(0.5, color="gray", linewidth=0.6)
             ax.set_ylim(-0.6, rows[-1] + 0.5)
             ax.set_yticks([])
@@ -3523,6 +3524,10 @@ def plot_local_share_levers(tables, figsize=None, save_to=None):
         row_axes[0].set_ylabel(industry_name, fontsize=fs(10))
         for ax, lever in zip(row_axes[1:], levers):
             effect = table.loc[lever].loc[order]
+            # the interval of the estimated share, as a deviation from its point: a change outside it puts the
+            # counterfactual share outside the interval of the baseline
+            ax.barh(rows, 100 * (effect["local_upper"] - effect["local_lower"]), left=100 * (effect["local_lower"] - effect["local"]),
+                    height=1.0, color="0.85", linewidth=0, zorder=0.5)
             ax.axvline(0.0, color="black", linewidth=0.8)
             ax.hlines(rows, 100 * effect["lower"], 100 * effect["upper"], color=CF_COLORS[lever], linewidth=1.4, alpha=0.7)
             draw(ax, 100 * effect["change"].to_numpy(), effect["excludes_zero"].to_numpy(), CF_COLORS[lever])
