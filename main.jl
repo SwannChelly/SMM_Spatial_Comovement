@@ -11,7 +11,8 @@
 #   Step 4  inference from fake worlds at θ̂_2, whole chain re-estimated
 #           in each                                         (step3/inference_world/)
 #   Steps 2 and 4 end with the moment sensitivity at θ̂_1 / θ̂_2 (sensitivity.jl):
-#           one-parameter profiles and a common-random-numbers Jacobian (<step>/sensitivity/)
+#           one-parameter profiles and a common-random-numbers Jacobian (<step>/sensitivity/);
+#           after Step 4, the identification profiles (α at three values of κ and the reverse)
 #   Post-hoc: the firm-level economy at θ̂_1 and θ̂_2 (suppliers.parquet, ...)
 #
 # Usage: julia main.jl <industry> <n_coef> <n_tau> <n_rho_inf> <relax_n_lo> <regression>
@@ -160,6 +161,14 @@ if run_step4
         println("\n" * "="^70 * "\nSTEP 4b: moment sensitivity at θ̂_2\n" * "="^70)
         run_sensitivity(Vector{Float64}(theta_hat_2), joinpath(step3_dir, "sensitivity");
                         K = sens_K, G = sens_G)
+        # α swept at three values of κ and the reverse, the bounds taken from the Step-4 worlds.
+        try
+            world_thetas = NPZ.npzread(joinpath(step3_dir, "inference_world", "world_inference_draws.npz"))["thetas"]
+            identification_profiles(Vector{Float64}(theta_hat_2), world_thetas; G = sens_G,
+                                    dest = joinpath(step3_dir, "sensitivity"))
+        catch e
+            @warn "identification profiles failed: $e. Run main_identification_profiles.jl"
+        end
     end
 end
 

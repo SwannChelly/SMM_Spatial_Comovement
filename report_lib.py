@@ -1829,6 +1829,165 @@ def sensitivity_profile_table(data):
 
 
 # ============================================================================
+# Identification of (alpha, kappa): each sweep with the other elasticity at three values
+# ============================================================================
+
+IDENTIFICATION_SETTINGS = ("lower bound", "estimate", "upper bound")
+IDENTIFICATION_LINESTYLES = ("dashed", "solid", "dotted")
+
+
+def _identification(data):
+    sens = data.get("sensitivity") or {}
+    if not sens.get("identification"):
+        raise FileNotFoundError(
+            f"no identification profiles in {data['folder']}/{data['inference_step']}/sensitivity/ -- "
+            "main.jl writes them after Step 4 (step 4b); for an earlier run, "
+            "main_identification_profiles.jl <industry>. Load with parts including 'sensitivity'.")
+    return sens["identification"]
+
+
+def _other_tex(profile, values):
+    """'$\\kappa = 0.41$' or, for several alphas, '$\\alpha = (0.2, 0.3)$'."""
+    name = r"\kappa" if profile["other_kind"] == "kappa" else r"\alpha"
+    values = np.ravel(values)
+    shown = f"{values[0]:.3g}" if values.size == 1 else "(" + ", ".join(f"{v:.3g}" for v in values) + ")"
+    return rf"${name} = {shown}$"
+
+
+def identification_data_band(data, i, data_moment, quantiles=WORLD_Q):
+    """
+    Where the moment of ONE network falls, centred on the data: data + the quantiles of
+    beta_world_b - mean_b beta_world_b over the networks of Step 4, drawn at the estimate
+    (moment_intervals.npz). The counterpart of the bootstrap band of the data moment in
+    Figure D.1 of Coster, di Giovanni and Mejean, for a network observed once. None for a
+    moment outside block 5, or without the file.
+    """
+    intervals = data.get("moment_intervals")
+    block, position = _moment_block_of(data, i)
+    if intervals is None or block != 4 or "beta_world" not in intervals:
+        return None
+    draws = np.asarray(intervals["beta_world"], float)[:, position]
+    draws = draws[np.isfinite(draws)]
+    if draws.size < 2:
+        return None
+    return tuple(data_moment + np.quantile(draws - draws.mean(), quantiles))
+
+
+def _crossing(grid, curve, target, estimate):
+    """The swept value where the curve meets `target` (linear interpolation), the crossing
+    nearest the estimate; NaN if the curve does not reach it inside the grid."""
+    ok = np.isfinite(curve)
+    grid, gap = grid[ok], curve[ok] - target
+    crossings = [grid[k] - gap[k] * (grid[k + 1] - grid[k]) / (gap[k + 1] - gap[k])
+                 for k in range(gap.size - 1) if gap[k] * gap[k + 1] <= 0 and gap[k + 1] != gap[k]]
+    return min(crossings, key=lambda v: abs(v - estimate)) if crossings else np.nan
+
+
+def identification_profile_table(data):
+    """
+    One row per (swept elasticity, target moment, value of the other elasticity):
+
+    * `other`: the value of the other elasticity (bounds of its Step-4 interval, estimate);
+    * `slope`: d moment / d swept elasticity at the estimate (central difference on the grid);
+    * `monotone`: share of the grid steps with the sign of that slope;
+    * `fits_data_at`: the swept value where the curve meets the data moment (NaN outside the grid);
+    * `shift`: fits_data_at minus its value with the other at the estimate -- how far the
+      other elasticity, over its interval, moves the value that fits the data;
+    * `shift_share`: that shift over the width of the swept elasticity's own Step-4
+      interval (read from the other file). Small shares: the cross effect is negligible
+      against the precision of the elasticity.
+    """
+    identification = _identification(data)
+    own_interval = {}
+    for label, profile in identification.items():                 # bounds of the OTHER, by name
+        other_values = np.asarray(profile["other_values"], float)
+        if profile["other_kind"] == "kappa":
+            own_interval["kappa"] = (other_values[0, 0], other_values[2, 0])
+        elif other_values.shape[1] == 1:
+            own_interval["alpha"] = (other_values[0, 0], other_values[2, 0])
+    rows = []
+    for label, profile in identification.items():
+        grid = np.asarray(profile["grid"], float)
+        estimate_position = int(np.argmin(np.abs(grid - profile["estimate"])))
+        curves = np.asarray(profile["m_est"], float)
+        converged = np.asarray(profile["converged"], float) > 0
+        interval = own_interval.get("kappa" if label == "kappa" else "alpha" if label.startswith("alpha") else None)
+        width = interval[1] - interval[0] if interval else np.nan
+        for i in profile["targets"]:
+            data_moment = float(np.asarray(profile["data"], float)[i])
+            fits = []
+            for o, setting in enumerate(IDENTIFICATION_SETTINGS):
+                curve = np.where(converged[o], curves[o, :, i], np.nan)
+                slope = ((curve[estimate_position + 1] - curve[estimate_position - 1])
+                         / (grid[estimate_position + 1] - grid[estimate_position - 1])
+                         if 0 < estimate_position < grid.size - 1 else np.nan)
+                steps = np.diff(curve[np.isfinite(curve)])
+                fits.append(_crossing(grid, curve, data_moment, profile["estimate"]))
+                rows.append({"parameter": label, "moment": data["moment_labels"][i], "setting": setting,
+                             "other": np.ravel(profile["other_values"][o]).round(4).tolist(),
+                             "slope": slope,
+                             "monotone": (np.mean(np.sign(steps) == np.sign(slope))
+                                          if steps.size and np.isfinite(slope) else np.nan),
+                             "fits_data_at": fits[-1]})
+            for row, fit in zip(rows[-3:], fits):
+                row["shift"] = fit - fits[1]
+                row["shift_share"] = (fit - fits[1]) / width if width > 0 else np.nan
+    return pd.DataFrame(rows).set_index(["parameter", "moment", "setting"])
+
+
+def plot_identification_profiles(data, save_to=None, quantiles=WORLD_Q):
+    """
+    Figure D.1 of Coster, di Giovanni and Mejean, with the cross effects: one figure per
+    (swept elasticity, target moment). The moment predicted by the model (estimation draws,
+    T and the aggregates re-profiled, N_hat_s re-calibrated at each point) against the swept
+    elasticity, with the other elasticity at the lower bound of its Step-4 interval (dashed),
+    at its estimate (solid) and at its upper bound (dotted). Brown line: the data moment; brown
+    band: where the moment of one network drawn at the estimate falls, centred on the data
+    (`identification_data_band`); dotted vertical line: the estimate.
+
+    Monotone curves identify the elasticity given the other; curves close to one another say
+    that the other elasticity, within its interval, hardly moves the moment. The width of the
+    band over the slope is the precision the moment gives. `save_to` is a stem: the elasticity
+    and the moment are appended. Returns {(parameter, moment): axis}.
+    """
+    identification = _identification(data)
+    labels = data["moment_labels"]
+    stem, ext = os.path.splitext(save_to) if save_to else (None, ".pdf")
+    axes = {}
+    for label, profile in identification.items():
+        grid = np.asarray(profile["grid"], float)
+        curves = np.asarray(profile["m_est"], float)
+        converged = np.asarray(profile["converged"], float) > 0
+        for i in profile["targets"]:
+            fig, ax = plt.subplots(figsize=get_figsize(height_fraction=0.62))
+            data_moment = float(np.asarray(profile["data"], float)[i])
+            band = identification_data_band(data, i, data_moment, quantiles)
+            if band is not None:
+                ax.axhspan(band[0], band[1], color=reference_color, alpha=0.15, linewidth=0,
+                           label=f"Data ({int(round(100 * (quantiles[1] - quantiles[0])))}\\% of one network)")
+            ax.axhline(data_moment, color=reference_color, linewidth=1.3,
+                       label=None if band is not None else "Data")
+            for o, (setting, linestyle) in enumerate(zip(IDENTIFICATION_SETTINGS, IDENTIFICATION_LINESTYLES)):
+                ok = converged[o] & np.isfinite(curves[o, :, i])
+                ax.plot(grid[ok], curves[o, ok, i], color=sim_color, linestyle=linestyle,
+                        linewidth=1.6 if o == 1 else 1.2, marker="o" if o == 1 else None, markersize=3,
+                        label=_other_tex(profile, profile["other_values"][o]))
+            ax.axvline(profile["estimate"], color="black", linewidth=0.6, linestyle="dotted")
+            ax.set_xlabel(_param_tex(label))
+            ax.set_ylabel(_moment_tex(labels[i]))
+            ax.grid(axis="y", linestyle="dashed", alpha=0.4)
+            _despine(ax)
+            _legend_below_xaxis(ax, ncol=2)
+            if stem:
+                tag = "_".join(re.sub(r"[^A-Za-z0-9]+", "_", part).strip("_") for part in (label, labels[i]))
+                path = f"{stem}_{tag}{ext or '.pdf'}"
+                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+                fig.savefig(path, format="pdf", bbox_inches="tight")
+            axes[(label, labels[i])] = ax
+    return axes
+
+
+# ============================================================================
 # Jacobian -- which parameter moves which moment
 # ============================================================================
 

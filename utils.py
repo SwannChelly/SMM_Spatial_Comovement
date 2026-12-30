@@ -410,7 +410,8 @@ def load_sensitivity(sens_dir, moment_labels=None):
     """
     Read `<step>/sensitivity/` (sensitivity.jl).
 
-    Returns {"jacobian": {...} or None, "profiles": {label: {...}}, "report": str}.
+    Returns {"jacobian": {...} or None, "profiles": {label: {...}},
+    "identification": {label: {...}}, "report": str}.
     The Jacobian entry carries `J`, `J_est`, `J_sd` (one draw set), `J_se = J_sd/sqrt(K)`
     (the standard error of the reported mean, which is what the noise-to-signal mask
     must compare with), the elasticities `J_elast = J * scale_j / m_i` with
@@ -462,6 +463,21 @@ def load_sensitivity(sens_dir, moment_labels=None):
             profile["kind"] = SENS_KINDS[int(np.ravel(profile["kind"])[0])]
             profile["estimate"] = float(np.ravel(profile["estimate"])[0])
             result["profiles"][label] = profile
+    # The identification profiles (after Step 4): the same sweeps with the other elasticity at
+    # the bounds of its Step-4 interval. `m_est` is (low, estimate, high) x grid x moments.
+    result["identification"] = {}
+    index_path = sens_dir / "identification_index.txt"
+    if index_path.exists():
+        for line in index_path.read_text().splitlines():
+            if not line.strip():
+                continue
+            label, file_name = line.split("\t")
+            with np.load(sens_dir / file_name) as archive:
+                profile = {k: archive[k] for k in archive.files}
+            profile["targets"] = np.rint(profile["targets"]).astype(int) - 1      # 0-based
+            profile["other_kind"] = SENS_KINDS[int(np.ravel(profile["other_kind"])[0])]
+            profile["estimate"] = float(np.ravel(profile["estimate"])[0])
+            result["identification"][label] = profile
     report_path = sens_dir / "profiles_report.txt"
     result["report"] = report_path.read_text() if report_path.exists() else None
     return result
@@ -1182,6 +1198,11 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     sens_dir = folder / inf_step / "sensitivity"
     if ("jacobian" in parts or "sensitivity" in parts) and sens_dir.exists():
         sensitivity = load_sensitivity(sens_dir, moment_labels=moment_labels)
+        stale = [label for label, profile in sensitivity["identification"].items()
+                 if best_params is not None and not np.allclose(profile["theta_hat"], np.ravel(best_params), rtol=1e-6)]
+        if stale:
+            print(f"[loader] the identification profiles of {sens_dir} were computed at another estimate: ignored.")
+            sensitivity["identification"] = {}
         jacobian = sensitivity.get("jacobian")
         if jacobian is not None:
             jacobian_entries.update(J=jacobian["J"], J_sd=jacobian["J_se"], J_elast=jacobian["J_elast"],
