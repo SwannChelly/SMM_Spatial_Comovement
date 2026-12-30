@@ -71,7 +71,7 @@ def notebook_namespace():
         for k in vars(m):
             if not k.startswith("__"):
                 ns[k] = getattr(m, k)
-    for name, value in (("THETA_DEFAULT", 1.768),      # the notebook Constants cell's
+    for name, value in (("THETA_DEFAULT", 1.789),      # the notebook Constants cell's
                         ("NU_S_DEFAULT", 1.5),
                         ("EMPIRICAL_MEAN_LOG_D", 5.8)):
         ns.setdefault(name, value)
@@ -623,7 +623,7 @@ def gate_comparative_advantage():
 
     # ---------------------------------------------------------------- synthetic run
     S, R, n_AA, n_tau = 4, 24, 6, 1
-    THETA, ALPHA = 1.768, 0.30
+    THETA, ALPHA = 1.789, 0.30
     inp = TMP / "synthinput_ca"
     folder = TMP / "synthrun_ca"
     (folder / "step3").mkdir(parents=True, exist_ok=True)
@@ -689,7 +689,7 @@ def gate_comparative_advantage():
     # ------------------------------------------------------------------ unpack
     est = NS["unpack_estimated_T"](data)
     assert abs(est["alpha"][0] - ALPHA) < 1e-12
-    assert abs(est["theta"] - 1.768) < 1e-12, est["theta"]
+    assert abs(est["theta"] - 1.789) < 1e-12, est["theta"]
     for s in range(S):
         ref = T_REF_AA[s]
         assert abs(est["T"][s, ref] - 1.0) < 1e-12                     # ref-normalised
@@ -1080,7 +1080,7 @@ def gate_amplification():
     # win probabilities, so the synthetic tree has to carry the geometry those need: one
     # attraction area per downstream region, every cell modelled, and a raw best_params
     # in the layout `unpack_estimated_T` rebuilds.
-    n_AA, n_tau, ALPHA, THETA = R_d, 1, 0.4, 1.768
+    n_AA, n_tau, ALPHA, THETA = R_d, 1, 0.4, 1.789
     N_down = np.zeros(R); N_down[:R_d] = 1.0            # downstream regions are 1..R_d
     aa_of_ze = np.argmin(D[:, :R_d], axis=1)            # each ZE to its closest buyer
     CELL_MASK = np.ones((S, R), dtype=bool)

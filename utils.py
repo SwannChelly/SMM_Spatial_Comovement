@@ -218,11 +218,11 @@ def _despine(ax=None):
 # ============================================================================
 
 # Frechet shape. Read from `stats.csv` when it carries a `theta` column and taken from
-# here otherwise, so this value MUST track `load_parameters.jl` (`theta = 1.78`) — the
+# here otherwise, so this value MUST track `load_parameters.jl` (`theta = 1.789`) — the
 # economy on disk was solved at the Julia value, and every theta*alpha-scaled object here
 # is off by the ratio if the two disagree. `extended_parameters` records which of the two
 # it used and warns when it fell back, so the discrepancy is visible rather than silent.
-THETA_DEFAULT = 1.78
+THETA_DEFAULT = 1.789
 # within-sector CES elasticity. CALIBRATED, not estimated and not written to any
 # artefact: `load_parameters.jl` sets nu_s = 1.5 for every sector. It is the
 # substitution parameter of the granular decomposition, so it belongs beside theta.
@@ -1956,7 +1956,7 @@ def extended_parameters(data, n_hat=None, theta=None, verbose=True):
 
     `theta` is the one number with a real failure mode. It is read from `stats.csv` and
     falls back to `THETA_DEFAULT` only when that file carries none; the Julia run uses
-    `load_parameters.jl`'s own value (1.768), so a silent fallback would compute every
+    `load_parameters.jl`'s own value (1.789), so a silent fallback would compute every
     `theta*alpha`-scaled object at a distance elasticity the economy was never solved at.
     The source is therefore RECORDED and announced, and the gate requires it to be the
     run's own.

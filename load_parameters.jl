@@ -68,7 +68,7 @@ R_down_    = count(!=(0), N_downstream_per_region_local)
 @everywhere const nu                  = $(0.2)
 @everywhere const nu_s                = $(ones(S_) .* 1.5)
 # Read by the Python reporting (utils._theta_from_julia): keep the `const theta = $(…)` form.
-@everywhere const theta               = $(1.768)
+@everywhere const theta               = $(1.789)
 @everywhere const delta_r             = $(ones(R_full))
 
 # Γ((θ+1−ν_s)/θ)^{1/(1−ν_s)}: constant of the closed-form sector price index used by the
