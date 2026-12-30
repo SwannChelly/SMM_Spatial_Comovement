@@ -77,6 +77,26 @@ for line in readlines(joinpath(profile_dir, "profiles_index.txt"))
     end
 end
 
+println("\n(4) Identification profiles")
+# Worlds spread around the estimate: α × e^{±0.2}, κ ± 0.1 (only the bounds are read).
+world_rng = MersenneTwister(7)
+world_thetas = repeat(permutedims(theta_vec), 40)
+world_thetas[:, alpha_range()] .*= exp.(0.1 .* randn(world_rng, 40, length(alpha_range())))
+world_thetas[:, kappa_index()] .+= 0.05 .* randn(world_rng, 40)
+ident_dir = mktempdir()
+identification_profiles(theta_vec, world_thetas; G = 5, dest = ident_dir)
+for line in readlines(joinpath(ident_dir, "identification_index.txt"))
+    label, file_name = split(line, '\t')
+    ident = NPZ.npzread(joinpath(ident_dir, file_name))
+    profile_file = NPZ.npzread(joinpath(profile_dir, "profile_" * replace(label, r"[^A-Za-z0-9_]+" => "_") * ".npz"))
+    check("$label: 3 × grid × moments", size(ident["m_est"]) == (3, length(ident["grid"]), length(base_moments)))
+    check("$label: the middle curve is the one-parameter profile",
+          ident["grid"] == profile_file["grid"] && isequal(ident["m_est"][2, :, :], profile_file["m_est"]))
+    other = ident["other_values"]
+    check("$label: the other elasticity's bounds bracket the estimate", all(other[1, :] .<= other[2, :] .<= other[3, :]))
+    check("$label: the bounds move the curve", any(ident["m_est"][1, :, :] .!= ident["m_est"][2, :, :]))
+end
+
 println("\n", pass ? "ALL SENSITIVITY GATES PASS" : "SOME SENSITIVITY GATES FAILED")
 columns = sens_columns(theta_vec)
 for k in (:aggregate, :alpha, :kappa, :T, :N)

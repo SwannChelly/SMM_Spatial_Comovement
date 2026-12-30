@@ -213,6 +213,10 @@ Steps 2 and 4 end with the **moment sensitivity** (`sensitivity.jl`, `<step>/sen
 one-parameter profiles of α, κ and N_s (T and the aggregates re-profiled at each point) and a
 Jacobian over the aggregates, α, κ, T and N_s by central differences with common random numbers, on the
 estimation draws and `SENS_K` (10) independent draw sets. `SENS=0` skips it.
+After Step 4 it adds the **identification profiles** (`identification_*.npz`): α swept with κ at the bounds of
+its Step-4 interval and at its estimate, and κ swept with α at the same three values, to show that each
+elasticity is pinned by its own moment whatever the other within its interval (plotted by `model_report.ipynb`).
+For a run finished before: `julia SMM_Spatial_Comovement/main_identification_profiles.jl auto` (ENV `N_WORKERS`, `IDENT_G`).
 
 **After the run**, `main_truth_test.jl` gives a confidence interval for each elasticity. A value is
 imposed and the other elasticity is re-estimated on the data; `LR` is the loss of fit this costs. `TRUTH_B`

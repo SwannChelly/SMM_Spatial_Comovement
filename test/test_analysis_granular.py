@@ -379,6 +379,22 @@ def _build_industry(ROOT, industry, sectors):
                  kind=np.array([kd]))
     with open(f"{SD}/profiles_index.txt", "w") as f:
         f.write(f"alpha\tprofile_alpha.npz\nN_s[{sectors[0]}]\tprofile_N_s_{sectors[0]}_.npz\n")
+    # identification profiles: planted linear curves whose crossing with the data is known.
+    # alpha: m = data - 2 (alpha - 0.3) + 0.1 (o - 1) crosses at 0.3 + 0.05 (o - 1), kappa at (0.4, 0.5, 0.6);
+    # kappa: m = data + (kappa - 0.5) - 0.02 (o - 1) crosses at 0.5 + 0.02 (o - 1), alpha at (0.2, 0.3, 0.4).
+    grid_k = 0.5 + np.linspace(-0.5, 0.5, 7)
+    for fn, grid, slope, est, shift, tg, others, other_kind in (
+            ("identification_alpha.npz", grid_a, -2.0, 0.3, 0.1, tg_a, [0.4, 0.5, 0.6], 3.0),
+            ("identification_kappa.npz", grid_k, 1.0, 0.5, -0.02, np.array([off_reg + N_REG]), [0.2, 0.3, 0.4], 2.0)):
+        curves = np.tile(m_base, (3, 7, 1))
+        for o in range(3):
+            curves[o][:, tg] = emp_masked[tg][None, :] + slope * (grid - est)[:, None] + shift * (o - 1)
+        np.savez(f"{SD}/{fn}", grid=grid, other_values=np.array(others)[:, None], other_kind=np.array([other_kind]),
+                 m_est=curves, N_est=np.tile(N_HAT.astype(float), (3, 7, 1)), converged=np.ones((3, 7)),
+                 estimate=np.array([est]), targets=(tg + 1).astype(float), data=emp_masked,
+                 quantiles=np.array([0.025, 0.975]), n_worlds=np.array([float(B_I)]), theta_hat=PAR["step3"][:, -1])
+    with open(f"{SD}/identification_index.txt", "w") as f:
+        f.write("alpha\tidentification_alpha.npz\nkappa\tidentification_kappa.npz\n")
 
     # ---- the expectations the test checks against ----------------------------
     expected = {
@@ -1107,6 +1123,33 @@ def run_checks(ns, ROOT, exp):
     check("profile figures written, one file per parameter",
           os.path.exists(os.path.join(outd, "prof_alpha.pdf"))
           and os.path.exists(os.path.join(outd, f"prof_N_s_{d2['sector_names'][0]}.pdf")))
+    print("\n=== 13b. identification profiles: alpha at three kappas and the reverse ===")
+    it = ns["identification_profile_table"](d2)
+    check("identification table: three rows per (elasticity, target moment)",
+          len(it) == 3 * (exp["n_coef"] + 1))
+    fits = it.loc["alpha"]["fits_data_at"].to_numpy().reshape(-1, 3)
+    check("the planted alpha curves meet the data at 0.25, 0.30, 0.35",
+          close(fits, np.tile([0.25, 0.30, 0.35], (exp["n_coef"], 1))))
+    check("shift share of alpha = 0.05 over the width 0.2 of its interval (read from the kappa file)",
+          close(it.loc["alpha"]["shift_share"].to_numpy().reshape(-1, 3), np.tile([-0.25, 0.0, 0.25], (exp["n_coef"], 1))))
+    check("kappa: crossings at 0.48, 0.50, 0.52, shift share 0.1, slope 1, monotone",
+          close(it.loc["kappa"]["fits_data_at"].to_numpy(), [0.48, 0.50, 0.52])
+          and close(it.loc["kappa"]["shift_share"].to_numpy(), [-0.1, 0.0, 0.1])
+          and close(it.loc["kappa"]["slope"].to_numpy(), [1.0, 1.0, 1.0])
+          and (it.loc["kappa"]["monotone"] == 1).all())
+    i_reg = exp["n_mom_kept"] - S - 1
+    band = ns["identification_data_band"](d2, i_reg, 0.7)
+    beta_world = d2["moment_intervals"]["beta_world"][:, -1]
+    check("the data band is the data + the quantiles of one network around the mean of the networks",
+          band is not None and close(band, 0.7 + np.quantile(beta_world - beta_world.mean(), [0.025, 0.975])))
+    check("no data band outside block 5", ns["identification_data_band"](d2, 0, 0.7) is None)
+    ident_axes = ns["plot_identification_profiles"](d2, save_to=os.path.join(outd, "ident.pdf"))
+    check("one figure per (elasticity, target moment), three curves each",
+          len(ident_axes) == exp["n_coef"] + 1
+          and all(sum(len(l.get_xdata()) == 7 for l in ax.lines) == 3 for ax in ident_axes.values()))
+    check("identification figures written",
+          os.path.exists(os.path.join(outd, "ident_kappa_beta_kappa.pdf")))
+
     for fn in ("plot_identification_map", "plot_channel_elasticities", "plot_jacobian_full"):
         try:
             ns[fn](d2, save_to=os.path.join(outd, f"{fn}.pdf"))

@@ -1,4 +1,4 @@
-##### sensitivity.jl — moment sensitivity at an estimate: Jacobian and one-parameter profiles #####
+##### sensitivity.jl — moment sensitivity at an estimate: Jacobian, one-parameter and identification profiles #####
 #
 # Two objects, both written under `<step>/sensitivity/` and plotted by the Python
 # reporting (report_lib):
@@ -43,6 +43,12 @@
 #      saw) and on the same K independent draw sets (the band). The global sweep shows
 #      what a derivative cannot: flat stretches, non-monotonicity, and whether the curve
 #      crosses the data moment inside the grid.
+#
+#   3. IDENTIFICATION PROFILES `identification_profiles`. The profiles of α and κ again, with
+#      the OTHER elasticity held at three values (the bounds of its Step-4 interval and the
+#      estimate) instead of the estimate alone: monotone curves close to one another say that
+#      each elasticity is pinned by its own moment whatever the other within its interval.
+#      After Step 4 only (it reads the re-estimated worlds); estimation draws only.
 #
 # Seeds: draw set k ≥ 1 is `world_simulator(seed + k)`, disjoint from the fake worlds'.
 
@@ -333,6 +339,103 @@ function sensitivity_profiles(theta::AbstractVector; K::Int = 10, G::Int = 15,
     write(joinpath(dest, "profiles_report.txt"), join(lines, "\n") * "\n")
     println(join(lines, "\n"))
     return nothing
+end
+
+# ── identification profiles: one elasticity swept, the other held at three values ──
+
+"""
+    identification_profiles(theta, world_thetas; G=15, span=2.0, kappa_span=0.5,
+                            quantiles=(0.025, 0.975), seed, dest) -> Int
+
+The profiles of α and κ above (Figure D.1) hold the other elasticity at its estimate, so
+they show that each moment moves with its own parameter, not that the PAIR (α, κ) is
+pinned down: if κ also moved the distance coefficients, another (α, κ) could fit them as
+well. Here each elasticity is swept on the grid of `profile_grid` while the other is held
+at THREE values: the lower bound of its Step-4 interval, the estimate, the upper bound
+(`quantiles` of the re-estimated worlds `world_thetas`, rows = worlds, the layout of θ).
+For a sweep of α_k the other is κ; for the sweep of κ it is the α vector, each α_j at its
+quantile (sorted, so that α stays increasing). Curves close to one another mean that the
+other elasticity, over the range the data leave it, hardly moves the moment.
+
+Each point is evaluated as in `sensitivity_profiles` (T and the aggregates re-profiled, N̂_s
+re-calibrated), on the estimation draws only: a curve is the surface the estimator searched.
+One file per swept elasticity, `identification_<label>.npz`: `grid` (G), `other_values`
+(3 × n_other: low, estimate, high), `other_kind` (2 = α, 3 = κ, the codes of `kind`),
+`m_est` (3 × G × moments), `N_est` (3 × G × S), `converged` (3 × G), `estimate`,
+`targets` (1-based), `data`, `quantiles`, `n_worlds`, `theta_hat`; plus `identification_index.txt`.
+Returns the number of swept elasticities.
+"""
+function identification_profiles(theta::AbstractVector, world_thetas::AbstractMatrix; G::Int = 15,
+                                 span::Float64 = 2.0, kappa_span::Float64 = 0.5,
+                                 quantiles::NTuple{2, Float64} = (0.025, 0.975),
+                                 seed::Int = SENS_SEED, dest::AbstractString)
+    mkpath(dest)
+    theta_vec = collect(Float64, theta)
+    alpha_rows, kappa_row = collect(alpha_range()), kappa_index()
+    size(world_thetas, 2) == length(theta_vec) ||
+        error("the world estimates have $(size(world_thetas, 2)) columns, θ has $(length(theta_vec))")
+    usable = vec(all(isfinite, world_thetas[:, vcat(alpha_rows, kappa_row)]; dims = 2))
+    worlds = world_thetas[usable, :]
+    size(worlds, 1) >= 10 || error("$(size(worlds, 1)) re-estimated worlds: too few for the bounds of an interval")
+    N_hat = sens_moments(theta_vec, sens_drawset(0; seed = seed))[2]
+    columns = filter(column -> column.kind in (:alpha, :kappa),
+                     sens_columns(theta_vec; include_T = false, include_aggregates = false))
+
+    # 1) The three values of the other elasticity: bounds of its Step-4 interval and the estimate.
+    function other_settings(column)
+        rows = column.kind === :alpha ? [kappa_row] : alpha_rows
+        bound(q) = [quantile(worlds[:, row], q) for row in rows]
+        values = [bound(quantiles[1]), theta_vec[rows], bound(quantiles[2])]
+        if column.kind === :kappa
+            values = [sort(clamp.(v, ALPHA_MIN, ALPHA_MAX)) for v in values]
+        else
+            values = [clamp.(v, KAPPA_LO, KAPPA_HI) for v in values]
+        end
+        return rows, values
+    end
+    settings = [other_settings(column) for column in columns]
+    grids = [profile_grid(theta_vec, column, N_hat; G = G, span = span, kappa_span = kappa_span) for column in columns]
+
+    # 2) One task per (swept elasticity, value of the other): a profile on the estimation draws.
+    tasks = [(j, o) for j in eachindex(columns) for o in 1:3]
+    function task(t)
+        j, o = t
+        rows, values = settings[j]
+        theta_point = copy(theta_vec); theta_point[rows] .= values[o]
+        return _profile_task(theta_point, columns[j], grids[j], 0, N_hat, seed)
+    end
+    println("Identification profiles: $(length(columns)) elasticities × 3 values of the other × " *
+            "≤ $(maximum(length.(grids))) points, bounds from $(size(worlds, 1)) worlds")
+    results = pmap_progress(task, tasks; label = "identification profiles")
+
+    # 3) Write one file per swept elasticity.
+    data_moments = vec(empirical_moments)
+    file_name(label) = "identification_" * replace(label, r"[^A-Za-z0-9_]+" => "_") * ".npz"
+    index_lines = String[]
+    for (j, column) in enumerate(columns)
+        rows, values = settings[j]
+        curves = [results[i] for (i, t) in enumerate(tasks) if t[1] == j]           # o = 1, 2, 3
+        n_grid, n_moments = size(curves[1].moments_on_grid)
+        m_est = [curves[o].moments_on_grid[g, l] for o in 1:3, g in 1:n_grid, l in 1:n_moments]
+        N_est = [curves[o].N[g, s] for o in 1:3, g in 1:n_grid, s in 1:S]
+        converged = [Float64(curves[o].converged[g]) for o in 1:3, g in 1:n_grid]
+        other_kind = column.kind === :alpha ? 3.0 : 2.0
+        NPZ.npzwrite(joinpath(dest, file_name(column.label)),
+                     Dict("grid" => Float64.(grids[j]), "other_values" => permutedims(hcat(values...)),
+                          "other_kind" => [other_kind], "m_est" => m_est, "N_est" => N_est,
+                          "converged" => converged, "estimate" => [theta_vec[column.index]],
+                          "targets" => Float64.(profile_targets(column)), "data" => data_moments,
+                          "quantiles" => collect(quantiles), "n_worlds" => [Float64(size(worlds, 1))],
+                          "theta_hat" => theta_vec))
+        push!(index_lines, column.label * "\t" * file_name(column.label))
+        for o in (1, 3)
+            failed = count(==(0.0), converged[o, :])
+            failed > 0 && println("  $(column.label), other at $(round.(values[o]; sigdigits = 4)): $failed points did not converge")
+        end
+    end
+    write(joinpath(dest, "identification_index.txt"), join(index_lines, "\n") * "\n")
+    println("  written to $dest")
+    return length(columns)
 end
 
 """
