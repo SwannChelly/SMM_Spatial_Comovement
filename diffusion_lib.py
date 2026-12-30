@@ -3379,8 +3379,16 @@ def plot_io_benchmark(data, benchmark=None, figsize=None, save_to=None, **kw):
 # ----------------------------------------------------------------------------
 # The local share region by region: three levers, with their confidence intervals
 # ----------------------------------------------------------------------------
-# psi_lrs = T_a n_ls^kappa d_lr^(-theta alpha): one lever per term.
-LOCAL_SHARE_LEVERS = ("Equal area advantage", "No density gradient", "No trade cost")
+# psi_lrs = T_a n_ls^kappa d_lr^(-theta alpha). Each lever removes one term; "No clusters" removes the two
+# terms that depend on the supplier's location only, so that distance alone is left.
+LOCAL_SHARE_TERMS_REMOVED = {"Equal area advantage": ("area advantage",),
+                             "No density gradient": ("number of firms",),
+                             "No clusters": ("area advantage", "number of firms"),
+                             "No trade cost": ("distance",)}
+LOCAL_SHARE_LEVERS = tuple(LOCAL_SHARE_TERMS_REMOVED)
+LEVER_TITLES = {"Equal area advantage": "Equal area\nadvantage", "No density gradient": "Equal number\nof firms",
+                "No clusters": "No clusters\n(both)", "No trade cost": "No trade\ncost"}
+CF_COLORS["No clusters"] = (0.40, 0.20, 0.45)
 AVERAGE_ZONE = "Average"
 EMPTY_T_CUT = 1e-20          # an area that won nothing in a simulated network has T below it (inference.jl)
 
@@ -3389,8 +3397,9 @@ def expected_local_shares(data, theta_vec=None, radius_km=AMPLIFICATION_RADIUS_K
                           levers=LOCAL_SHARE_LEVERS, hold_sector_mix=True):
     """
     Closed form of L_r = the share of buyer r's purchases from French suppliers landing within
-    `radius_km`, at the parameter vector `theta_vec` (default: the estimate) and with each term of
-    psi_lrs = T_a n_ls^kappa tau_lr^(-theta) removed in turn. (1 + n_levers, R_d), estimate first.
+    `radius_km`, at the parameter vector `theta_vec` (default: the estimate) and with the terms of
+    psi_lrs = T_a n_ls^kappa tau_lr^(-theta) listed in `LOCAL_SHARE_TERMS_REMOVED` removed, lever by lever.
+    (1 + n_levers, R_d), estimate first.
 
     Within a sector the share is the share of psi_lrs within the radius. Across sectors it is averaged
     with the domestic bill of the buyer, chi_s P_rs^(1-nu) (1 - f_rs), f_rs held at the estimate.
@@ -3419,12 +3428,12 @@ def expected_local_shares(data, theta_vec=None, radius_km=AMPLIFICATION_RADIUS_K
         if cells.size == 0:
             continue
         distance = np.maximum(distances[np.ix_(cells, downstream)], 1.0)                 # (cell, buyer)
-        terms = {"Equal area advantage": np.log(T_area)[:, None],
-                 "No density gradient": estimate["kappa"] * estimate["log_n"][s, cells][:, None],
-                 "No trade cost": -theta * log_tau(estimate["alpha"], np.log(distance), knots)}
+        terms = {"area advantage": np.log(T_area)[:, None],
+                 "number of firms": estimate["kappa"] * estimate["log_n"][s, cells][:, None],
+                 "distance": -theta * log_tau(estimate["alpha"], np.log(distance), knots)}
         PhiF_r = estimate["PhiF_sr"][s]
-        for k, removed in enumerate((None, *levers)):
-            psi = np.exp(sum(term for name, term in terms.items() if name != removed)
+        for k, removed in enumerate(((), *(LOCAL_SHARE_TERMS_REMOVED[lever] for lever in levers))):
+            psi = np.exp(sum(term for name, term in terms.items() if name not in removed)
                          + np.zeros(distance.shape))
             Phi_domestic = psi.sum(axis=0)
             if k == 0:
@@ -3535,8 +3544,7 @@ def plot_local_share_levers(tables, figsize=None, save_to=None):
     axes[-1, 0].set_xlabel(pct(), fontsize=fs(9))
     axes[-1, 0].set_xlim(left=0.0)
     for j, lever in enumerate(levers, start=1):
-        axes[0, j].set_title(lever.replace(" advantage", "\nadvantage").replace(" gradient", "\ngradient"),
-                             fontsize=fs(9), color=CF_COLORS[lever])
+        axes[0, j].set_title(LEVER_TITLES[lever], fontsize=fs(9), color=CF_COLORS[lever])
         axes[-1, j].set_xlabel("Change (pp)", fontsize=fs(9))
     for ax in axes[-1]:
         ax.tick_params(axis="x", labelsize=fs(8))
