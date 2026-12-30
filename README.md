@@ -222,6 +222,11 @@ rejected when fewer than 5% of the networks lose as much as the data (`step3/tru
 `nohup julia SMM_Spatial_Comovement/main_truth_test.jl auto > truth_test_auto.log 2>&1 &`
 (ENV `N_WORKERS`, `TRUTH_B`, `TRUTH_GRID`). `run.sh` stops every Julia process, this one included.
 
+**Intervals of the moments.** After Step 4, `main.jl` computes each moment at the parameters re-estimated on each
+network: the 2.5/97.5% quantiles are the interval of the simulated moment
+(`step3/inference_world/moment_intervals.npz`, plotted by `model_report.ipynb`). For a run finished before
+this step existed, from the parent directory: `julia SMM_Spatial_Comovement/main_moment_intervals.jl auto`.
+
 Post-hoc: the firm-level economy at θ̂₁ and θ̂₂ (`suppliers.parquet` etc.), the input of
 the Python `check_against_julia`.
 
