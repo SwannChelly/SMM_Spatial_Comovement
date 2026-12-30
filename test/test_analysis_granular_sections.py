@@ -1152,6 +1152,9 @@ def gate_amplification():
     out = TMP / "figs"
     out.mkdir(exist_ok=True)
     NS["plot_amplification"](data, summary=summ, save_to=str(out / "amp.png"))
+    ax = NS["plot_amplification_by_industry"]({"A": summ, "B": summ}, save_to=str(out / "amp_both.png"))
+    assert [len(c.get_offsets()) for c in ax.collections if hasattr(c, "get_sizes") and len(c.get_offsets()) > 1] \
+        == [len(summ)] * 2, "one dot per zone and industry"
     # the nested bars: every radius on ONE bar, all opaque, the narrower drawn over the
     # wider — so a bar reads "this much within 100 km, this much more out to 200 km"
     axl = NS["plot_local_share"](data, radii=(100, 200), summary=summ,

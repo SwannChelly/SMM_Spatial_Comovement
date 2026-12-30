@@ -16,6 +16,7 @@ and `amplification_total` is the whole intermediate bill `D_total_r - 1`.
 import os
 import re
 import math
+import unicodedata
 from pathlib import Path
 
 import numpy as np
@@ -762,7 +763,7 @@ def granularity_report(data, radii=None, value_col="share", verbose=True,
 
 def plot_amplification(data, value_col="share", summary=None, figsize=None,
                        save_to=None):
-    """Top panel of Figure 6: the amplification coefficient D_r - 1, by commuting zone."""
+    """The amplification coefficient D_r - 1 of one industry, one bar per commuting zone (detail of Figure 6)."""
     s = (amplification_summary(data, value_col=value_col) if summary is None
          else summary).sort_values("amplification")
     # Form of the other paper figures: document width, dashed grid on the value axis, no title (the
@@ -777,6 +778,53 @@ def plot_amplification(data, value_col="share", summary=None, figsize=None,
     ax.set_axisbelow(True)
     print(f"{data['industry']}, mu_{data['mu']}: mean D_r - 1 = {s['amplification'].mean():.3f}")
     for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    fig.tight_layout()
+    if save_to:
+        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
+        fig.savefig(save_to, bbox_inches="tight")
+    return ax
+
+
+def plot_amplification_by_industry(summaries, named_zones=("Île-de-France", "Toulouse"), figsize=None,
+                                   save_to=None):
+    """
+    Figure 6 of the paper: D_r - 1 of every downstream zone, both industries on one axis.
+
+    `summaries` is `{industry name: table of amplification_summary}`, drawn from top to bottom. One dot
+    per zone, a vertical tick at the industry's unweighted mean. Named: the lowest and the highest zone
+    of each industry (above the dots) and `named_zones` when they are downstream zones (below).
+    """
+    fig_width, _ = get_figsize()
+    fig, ax = plt.subplots(figsize=figsize or (fig_width, 0.6 + 1.0 * len(summaries)))
+    rows = range(len(summaries) - 1, -1, -1)
+    for row, (industry_name, summary) in zip(rows, summaries.items()):
+        zones = summary.assign(region=summary["region"].astype(str).map(
+            lambda name: unicodedata.normalize("NFC", name))).sort_values("amplification")
+        mean = zones["amplification"].mean()
+        ax.hlines(row, zones["amplification"].iloc[0], zones["amplification"].iloc[-1],
+                  color="lightgray", linewidth=1.0, zorder=1)
+        ax.scatter(zones["amplification"], np.full(len(zones), row), s=45, color=toulouse_color,
+                   alpha=0.45, edgecolor="white", linewidth=0.6, zorder=2)
+        ax.vlines(mean, row - 0.17, row + 0.17, color="black", linewidth=1.6, zorder=3)
+        extremes = zones.iloc[[0, -1]]
+        others = zones[zones["region"].isin(named_zones) & ~zones.index.isin(extremes.index)]
+        for named, side in ((extremes, 1), (others, -1)):
+            for zone in named.itertuples():
+                ax.annotate(zone.region, (zone.amplification, row + 0.09 * side),
+                            (zone.amplification, row + 0.25 * side), ha="center",
+                            va="bottom" if side > 0 else "top", fontsize=fs(8),
+                            arrowprops=dict(arrowstyle="-", linewidth=0.5, color="gray"))
+        print(f"{industry_name}: mean D_r - 1 = {mean:.3f}, from {zones['amplification'].iloc[0]:.3f} "
+              f"to {zones['amplification'].iloc[-1]:.3f}, {len(zones)} zones")
+    ax.set_yticks(list(rows), list(summaries))
+    ax.set_ylim(-0.6, len(summaries) - 0.4)
+    ax.margins(x=0.1)
+    ax.tick_params(axis="y", length=0)
+    ax.set_xlabel(r"Amplification coefficient $D_r - 1$")
+    ax.grid(axis="x", linestyle="dashed", alpha=0.5)
+    ax.set_axisbelow(True)
+    for side in ("top", "right", "left"):
         ax.spines[side].set_visible(False)
     fig.tight_layout()
     if save_to:
