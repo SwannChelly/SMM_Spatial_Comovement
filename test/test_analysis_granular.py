@@ -323,6 +323,19 @@ def _build_industry(ROOT, industry, sectors):
             f.write("\n".join(w_lbl) + "\n")
         W_DRAWS[st] = (P.tolist(), est.tolist())
 
+    # ---- moment_intervals.jl: each world's moments, observed and predicted at its estimate ----
+    # Own stream, so that the other draws are unchanged.
+    interval_rng = np.random.default_rng(99)
+    beta_predicted = sim_reg[None, :] + interval_rng.normal(0, 0.02, (B_I, k4))
+    count_predicted = interval_rng.dirichlet(np.ones(5), (B_I, S))[:, :, :4]
+    purchases_predicted = interval_rng.uniform(0.5, 1.5, (B_I, R))
+    np.savez(f"{RUN}/step3/inference_world/moment_intervals.npz",
+             beta_predicted=beta_predicted, beta_world=beta_predicted + interval_rng.normal(0, 0.03, (B_I, k4)),
+             count_predicted=count_predicted, count_world=count_predicted + interval_rng.normal(0, 0.05, (B_I, S, 4)),
+             purchases_predicted=purchases_predicted,
+             purchases_world=purchases_predicted * interval_rng.uniform(0.8, 1.2, (B_I, R)),
+             purchases_estimate=np.ones(R), theta_hat=PAR["step3"][:, -1], count_K=np.arange(4))
+
     # ---- sensitivity.jl: the CRN Jacobian and two profiles, at theta_hat_2 ------
     SD = f"{RUN}/step3/sensitivity"
     os.makedirs(SD, exist_ok=True)
@@ -547,32 +560,28 @@ def run_checks(ns, ROOT, exp):
     check("residual is simulated - empirical",
           close(cc["residual"].values, cc["simulated"].values - cc["empirical"].values))
     # ---- the band, on the simulated series only -------------------------------
-    # The variety counts each simulated economy re-calibrates (step3/inference_world for
-    # mu = 2), pushed through the closed form at q_hat. The empirical series has none.
+    # The curves predicted by the model re-estimated on each network of Step 4. The empirical
+    # series has none.
     check("the count curve carries no empirical interval column",
           "se_empirical" not in cc.columns)
-    P3 = np.array(exp["world_draws"]["step3"][0])
-    Nw = np.rint(P3[:, 2:2 + exp["S"]]).astype(int)
-    lgf = ns["_logfact"](exp["n_rho"])
-    kc = np.rint(np.array(exp["q_hat"]) * exp["n_rho"]).astype(int)
-    cs = ns["_cell_sectors"](d2)
-    s0 = 1
-    manual = np.array([[ns["gbar_cells"](kc[cs == s0], exp["n_rho"], n, K, lgf).mean()
-                        for K in range(4)] for n in Nw[:, s0]])
-    sub = cc.xs(d2["sector_names"][s0], level="A129")
-    check("simulated band = 2.5/97.5% quantiles of the curve at the worlds' N_s",
-          close(sub["sim_lo"].values, np.quantile(manual, 0.025, axis=0))
-          and close(sub["sim_hi"].values, np.quantile(manual, 0.975, axis=0)))
-    lo_row, hi_row = ns["g_curve_world_band"](d2, K_values=(0,))
-    check("plot_G0's K = 0 band is the French-cell curve at each world's N_s",
-          close(lo_row[s0, 0], np.quantile(manual[:, 0], 0.025))
-          and close(hi_row[s0, 0], np.quantile(manual[:, 0], 0.975)))
+    intervals = d2["moment_intervals"]
+    lo, hi = np.quantile(intervals["count_predicted"], [0.025, 0.975], axis=0)
+    check("simulated interval = 2.5/97.5% quantiles of the predicted curves",
+          close(cc["sim_lo"].values, lo.ravel()) and close(cc["sim_hi"].values, hi.ravel()))
+    gap_lo, gap_hi = np.quantile(intervals["count_world"] - intervals["count_predicted"], [0.025, 0.975], axis=0)
+    gap = (cc["empirical"] - cc["simulated"]).values
+    check("the data gap is read against the gaps observed - predicted of the networks",
+          close(cc["gap_lo"].values, gap_lo.ravel()) and close(cc["gap_hi"].values, gap_hi.ravel())
+          and list(cc["gap_ok"].astype(bool)) == list((gap >= gap_lo.ravel()) & (gap <= gap_hi.ravel())))
+    check("plot_G0's interval is the K = 0 column",
+          close(ns["count_curve_interval"](d2, K_values=(0,))["ci_lo"][:, 0], lo[:, 0]))
+    check("a K that Julia does not tabulate has no interval",
+          bool(np.isnan(ns["count_curve_interval"](d2, K_values=(0, 7))["ci_lo"][:, 1]).all()))
+    check("no interval file: no interval, the points are kept",
+          "gap_ok" not in ns["count_curve"]({**d2, "moment_intervals": None}, K_values=(0, 1)))
     check("the draw count is n_draw when written, not the N_HI rule (wrong under N_MAX)",
           ns["_diag_draw_count"]({"n_draw": np.array([3000.0]), "N_HI": np.array([10.0])}) == 3000
           and ns["_diag_draw_count"]({"N_HI": np.array([10.0])}) == 100)
-    check("the band brackets the fitted K = 0 point in every sector",
-          bool(np.all(cc.xs(0, level="K")["sim_lo"] <= cc.xs(0, level="K")["simulated"] + 1e-12)
-               and np.all(cc.xs(0, level="K")["simulated"] <= cc.xs(0, level="K")["sim_hi"] + 1e-12)))
     check("the clamp flag is carried onto every K of that sector",
           bool((cc["clamped"].values.reshape(exp["S"], 4)[3]).all()) and
           not bool((cc["clamped"].values.reshape(exp["S"], 4)[0]).any()))
@@ -878,11 +887,15 @@ def run_checks(ns, ROOT, exp):
           len(at) == nd + (nd > 1) + 1 and (nd == 1 or (at["data"].iloc[0] == 0
                                                         and at["simulated"].iloc[0] == 0))
           and at.index[-1] == r"$\ln n_{ls}$")
-    dr = np.array([100 * np.append(*ns["extensive_ame"](smp, sim4 + e, nd)) for e in E])
-    check("AME band = quantiles of the AME of each world's beta_sim + e_b (not of the "
-          "transformed band end points)",
-          close(at["band_lo"].values, np.quantile(dr, 0.025, axis=0))
-          and close(at["band_hi"].values, np.quantile(dr, 0.975, axis=0)))
+    predicted, world = (np.array([100 * np.append(*ns["extensive_ame"](smp, beta, nd)) for beta in d2["moment_intervals"][name]])
+                        for name in ("beta_predicted", "beta_world"))
+    check("AME interval = quantiles of the AME of each network's predicted coefficients",
+          close(at["ci_lo"].values, np.quantile(predicted, 0.025, axis=0))
+          and close(at["ci_hi"].values, np.quantile(predicted, 0.975, axis=0)))
+    check("AME gap interval = quantiles of the AME observed on the network minus predicted",
+          close(at["gap_lo"].values, np.quantile(world - predicted, 0.025, axis=0))
+          and close(at["gap"].values, (at["data"] - at["simulated"]).values)
+          and (nd == 1 or bool(at["gap_ok"].iloc[0])))
     beta_draws = np.random.default_rng(0).multivariate_normal(emp4, cov4, size=1000)
     data_draws = np.array([100 * np.append(*ns["extensive_ame"](smp, b, nd)) for b in beta_draws])
     check("AME data interval = quantiles of the AME of beta ~ N(beta_hat, V_data)",
@@ -960,8 +973,9 @@ def run_checks(ns, ROOT, exp):
     check("Panel C: the extensive margin, beta_d bins and beta_kappa",
           "Panel C: Extensive Margin" in tex and r"$\beta_\kappa$" in tex
           and all(f"{v:.4f}" in tex for v in exp["reg_coef"]))
-    check("Panel C carries the fake-world sd under each simulated coefficient, beta_kappa included",
-          all(f"({v:.4f})" in tex for v in wt["world_sd_e"].values))
+    beta_lo, beta_hi = np.quantile(d2["moment_intervals"]["beta_predicted"], [0.025, 0.975], axis=0)
+    check("Panel C carries the 95% CI under each simulated coefficient, beta_kappa included",
+          all(f"[{lo:.4f}, {hi:.4f}]" in tex for lo, hi in zip(beta_lo, beta_hi)))
     panel_C = tex.split("Panel C:")[1].split("Panel D:")[0]
     ci_rows = [line.split("&") for line in panel_C.splitlines() if "[" in line and line.strip().endswith(r"\\")]
     check("Panel C: the empirical 95% CI in brackets under Emp. of the industry with "

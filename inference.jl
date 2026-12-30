@@ -95,6 +95,8 @@ the statistics computed on it as on the real data:
   * `sales_shares` — downstream sales shares π_r (R_d), `DOWNSTREAM_REGIONS` order;
   * `labor_share`, `sector_shares` — the labour share and the sector shares (S) of
               intermediate spending (blocks 1–2), targets of the profile with `sales_shares`;
+  * `n_suppliers`, `purchases_flat` — by cell (n_good): the number of varieties won for at least
+              one buyer, and the purchases from the cell (untargeted moments, moment_intervals.jl);
   * `ref_empty` — true when some sector's reference area wins nothing (the world cannot
               be normalised and is excluded).
 """
@@ -130,7 +132,8 @@ function draw_world(theta::AbstractVector, N_hat::Vector{Int}, seed::Integer)
     Y_downstream = network.Y_r[DOWNSTREAM_REGIONS]
     ref_empty = any(s -> T_REF_REGION[s] > 0 && gamma_area[T_REF_REGION[s], s] <= 0, 1:S)
     return (beta = beta, ok = ok, G = G, gamma = gamma_area, sales_shares = Y_downstream ./ sum(Y_downstream), ref_empty = ref_empty,
-            labor_share = labor_share(network.c_tilde_r, theta), sector_shares = X_s ./ sum(X_s))
+            labor_share = labor_share(network.c_tilde_r, theta), sector_shares = X_s ./ sum(X_s),
+            n_suppliers = n_suppliers, purchases_flat = network.X_ls_flat)
 end
 
 """
@@ -396,7 +399,7 @@ purchase-weighted mean sourcing distance (km) and the local shares within each r
 aggregated over buyers with their upstream purchases (`mean_*`) and at the median buyer
 (`med_*`), and by buyer (`mean_dist_by_buyer`, `local_share_by_buyer`, one vector per radius). `amplification_by_buyer` is
 D_r − 1, the domestic upstream sales per euro of final demand (`mean_amplification` weights buyers
-by their sales). `:equal_T` sets every non-empty cell's T to one (`Equal comparative
+by their sales), `purchases_by_ze` the purchases from each upstream ZE (R). `:equal_T` sets every non-empty cell's T to one (`Equal comparative
 advantage`), `:no_trade_cost` sets τ ≡ 1; prices are re-solved in both. The flows are
 DOMESTIC (the shares are of French purchases).
 
@@ -450,7 +453,8 @@ function incidence_stats(params::AbstractVector; regime::Symbol = :estimate,
             mean_local = [dot(buyer_weight, shares) for shares in local_share_r], med_local = [median(shares) for shares in local_share_r],
             import_share = PhiF ./ prices.Phi, mean_dist_by_buyer = mean_distance_r, local_share_by_buyer = local_share_r,
             amplification_by_buyer = purchases_r ./ (prices.mu .* prices.Y_r),
-            mean_amplification = sum(purchases_r) / sum(prices.mu .* prices.Y_r))
+            mean_amplification = sum(purchases_r) / sum(prices.mu .* prices.Y_r),
+            purchases_by_ze = vec(sum(X_lr; dims = 2)))
 end
 
 const CF_REGIMES = (:estimate, :equal_T, :no_trade_cost)

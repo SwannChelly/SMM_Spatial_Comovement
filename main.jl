@@ -42,6 +42,7 @@ Random.seed!(seed)
 @everywhere include("reporting.jl")
 @everywhere include("inference.jl")
 @everywhere include("sensitivity.jl")
+@everywhere include("moment_intervals.jl")
 
 ############## Arguments ##############
 
@@ -141,6 +142,12 @@ if run_step4
                     dest = joinpath(step3_dir, "inference_world"),
                     tcol_names = _tcol_names, sector_names = string.(SECTOR_NAMES),
                     label = "θ̂_2, W = Ω̃⁻¹")
+    # Moments predicted by each re-estimated world, and their gaps; the estimation is already saved.
+    try
+        moment_intervals(Vector{Float64}(theta_hat_2), W_world; dest = joinpath(step3_dir, "inference_world"))
+    catch e
+        @warn "moment intervals failed: $e. Run main_moment_intervals.jl"
+    end
     report_granular(theta_hat_2, step3_dir; industry = industry, label = "theta_2")
     if run_sens
         println("\n" * "="^70 * "\nSTEP 4b: moment sensitivity at θ̂_2\n" * "="^70)

@@ -1040,7 +1040,9 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     #       theta_hat_2 with W_world): one row of `params` per usable world, labelled by
     #       world_inference_labels.txt (alpha, kappa, N_s, T, A, chi_L, chi_s).
     n_gamma_kept = int(mask[off_gam:off_gam + S * n_Tcol].sum())
-    world_residuals = Omega_world = W_world = world_inference = None
+    #   <inf_step>/inference_world/moment_intervals.npz  each world's moments: observed on it
+    #       (`*_world`) and predicted at its own estimate (`*_predicted`), moment_intervals.jl.
+    world_residuals = Omega_world = W_world = world_inference = moment_intervals = None
     if "inference" in parts:
         file_path = folder / "step2" / "world_residuals.npz"
         if file_path.exists():
@@ -1082,6 +1084,16 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
                     np.ravel(best_params)[first_alpha:first_alpha + len(searched)], rtol=1e-6):
                 print(f"[loader] {artefact_path} was drawn at another estimate than {step_dir}: ignored.")
                 world_inference = None
+        artefact_path = folder / inf_step / "inference_world" / "moment_intervals.npz"
+        if artefact_path.exists() and world_inference is not None:
+            with np.load(artefact_path) as archive:
+                moment_intervals = {k: archive[k] for k in archive.files}
+            if best_params is not None and not np.allclose(moment_intervals["theta_hat"], np.ravel(best_params), rtol=1e-6):
+                print(f"[loader] {artefact_path} was computed at another estimate than {step_dir}: ignored.")
+                moment_intervals = None
+        if moment_intervals is None and mu == 2:
+            print(f"[loader] no moment intervals for {step_dir}: run main_moment_intervals.jl {industry} "
+                  "(the simulated moments are drawn without interval).")
     # The search of the step (optimizer.jl): the pre-test points and the end of every local
     # search, coordinates [alpha ; kappa], with the criterion of the step.
     search_history = None
@@ -1312,7 +1324,8 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
         "jacobian_param_indices": jacobian_entries["jacobian_param_indices"],
         # inference: fake worlds (None when the step has not run)
         "world_residuals": world_residuals, "Omega_world": Omega_world,
-        "W_world": W_world, "world_inference": world_inference, "search_history": search_history,
+        "W_world": W_world, "world_inference": world_inference,
+        "moment_intervals": moment_intervals, "search_history": search_history,
         # the pre-world inference objects, no longer written by the Julia code; kept as
         # None so a function that tests for them degrades instead of raising
         "Sigma_data": None, "Sigma_sim": None, "Omega": None, "W_step3": None,
