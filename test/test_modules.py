@@ -52,10 +52,9 @@ from _fixture_tree import build as build_tree                         # noqa: E4
 TMP, KW = build_tree()
 
 # NOTHING under step3 but best_parameters_list and post_hoc_N_hat; no
-# best_simulated_moments, no Sigma_*, no jacobian_*, no suppliers.parquet.
+# best_simulated_moments, no inference, no sensitivity, no suppliers.parquet.
 data = utils.load_granular_data("test", mu=2, parts=("core", "geography"), **KW)
-for k in ("best_simulated_moments", "J", "Sigma_data", "Omega", "suppliers",
-          "se_empirical", "G_curve_sim"):
+for k in ("best_simulated_moments", "sensitivity", "world_inference", "moment_intervals", "suppliers"):
     assert data[k] is None, f"{k} was read although its part was not asked for"
 assert data["best_params"] is not None and data["post_hoc_N_hat"] is not None
 assert data["regional_wage"] is not None, "geography was asked for"
@@ -72,10 +71,10 @@ try:
     raise AssertionError("an unknown part was not refused")
 except ValueError:
     pass
-assert utils.resolve_parts("jacobian") == {"jacobian", "moments", "counts"}
-print(f"2 ok  a tree with no moment, inference or Jacobian artefact opens under "
+assert utils.resolve_parts("sensitivity") == {"sensitivity", "moments", "counts"}
+print(f"2 ok  a tree with no moment, inference or sensitivity artefact opens under "
       f"parts=('core','geography'); asking for a part whose files are absent fails, "
-      f"and 'jacobian' pulls in what it is read against")
+      f"and 'sensitivity' pulls in what it is read against")
 
 # --- 3. the parquet-free path --------------------------------------------------------
 assert data["suppliers"] is None                     # there is no parquet in this tree
@@ -113,109 +112,27 @@ assert max(D_of.values()) - min(D_of.values()) > 1e-6, \
     ("the simulated regimes must move D_r -- holding it at the baseline is exactly what "
      "the two-route arrangement had to do", D_of)
 base_dl = regs["Both forces"][1]
-cf = {lab: diffusion_lib.counterfactual_amplification(base_dl, radii=(200,),
-                                                      regimes={lab: kw}, verbose=False)
-      for lab, kw in utils.CF_REGIMES.items()}
-D_fixed = {lab: float(v["amplification"].mean()) for lab, v in cf.items()}
+reallocated = diffusion_lib.counterfactual_amplification(base_dl, radii=(200,), verbose=False)
+D_fixed = reallocated.groupby("regime", observed=True)["amplification"].mean().to_dict()
+assert set(D_fixed) == set(utils.CF_REGIMES)
 assert max(D_fixed.values()) - min(D_fixed.values()) < 1e-9, \
     ("the closed-form reallocation holds the sector spend fixed, so D_r cannot move",
      D_fixed)
-# the continuum benchmark is simulated here instead of read from a second parquet
-cont = utils.continuum_data(data, theta_plus, n_var=40, n_rep=2)
-# the count asked for replaces theta+'s, in every sector; by default it is the run's N_MAX
-continuum_counts = np.asarray(cont["post_hoc_N_hat"])
-assert (continuum_counts == 40).all(), continuum_counts
-default_counts = utils.continuum_economy(data, theta_plus, n_rep=1).meta["N"]
-expected_count = utils._draw_count_from_diagnostics(data) or utils.N_MAX_BASELINE
-assert (np.asarray(default_counts) == expected_count).all(), (default_counts, expected_count)
-rep = diffusion_lib.granularity_report(data=regs["Both forces"][1], radii=(200,),
-                                       continuum=cont["suppliers"], verbose=False)
-assert "granularity" in rep.columns and np.isfinite(rep["granularity"]).any()
-assert rep.loc["supplier_cells", "granularity"] < 0.0, \
-    "the finite-variety economy must reach FEWER origins than its continuum limit"
 print(f"3 ok  every regime is built from theta+ with no parquet in the tree; D_r closes "
       f"against the value block ({D_of['Both forces']:.4f}) and now MOVES across regimes "
       f"(range {max(D_of.values()) - min(D_of.values()):.4f}) where the closed-form "
-      f"reallocation holds it fixed, the local share moves under both, and the "
-      f"continuum benchmark is simulated "
-      f"({rep.loc['supplier_cells', 'granularity']:.1f} origins of granularity)")
+      f"reallocation holds it fixed, and the local share moves under both")
 
-# --- 4. the counterfactual lets the SPENDING SHARES respond --------------------------
-# The question the amplification section asks is how the distribution of comparative
-# advantage governs how much of a euro is bought upstream at all. A counterfactual that
-# holds the upstream spend fixed cannot answer it: T and alpha do not appear in
-# D_r = 1 + (1-chi_L)(P_r/c_r)^(1-lambda), but they set which cell wins each variety and
-# at what delivered cost, hence P_sr, hence P_r -- and with lambda < 1 labour and
-# intermediates are COMPLEMENTS, so a higher input price index raises the intermediate
-# expenditure share. Equalising comparative advantage therefore changes how much leaves
-# for upstream, not only where it goes.
-#
-# What has to hold is the factorisation the three channels rest on, and it is EXACT:
-#
-#     X_{lr} = (D_r - 1) * sum_s theta_{rs} * rho_{lrs},
-#
-# so D_r moves through the LEVEL channel alone, while L_r(d) and d_r are ratios in which
-# (D_r - 1) cancels and move through the sector MIX and the GEOGRAPHY alone.
-RAD = 300
-# `economy_by_regime` hands back (economy, data_like); `reporting_data` the flattened
-# form. Normalise once so the gate reads the same either way.
+# --- 4. (archived) the decomposition of the counterfactual into the level, mix and
+# geography channels (`amplification_decomposition`, Test 4) is gated in
+# old_version/reporting_2026_12/test/test_modules.py.
 ECON = {lab: {**dl, "economy": e} for lab, (e, dl) in regs.items()}
-det = diffusion_lib.amplification_decomposition(ECON, radii=(RAD,), verbose=False)
-col = f"share_within_{RAD}km"
-
-# (a) the factorisation, within ONE replication, against the economy's own value block
-worst = 0.0
-for lab, dl in ECON.items():
-    ec = dl["economy"]
-    D, th = ec.value["D_r"], ec.value["theta_rs"]
-    for s in sorted(ec):
-        rep_of = np.asarray(ec[s]["replication"])
-        for b in range(ec.meta["n_rep"]):
-            got = ec[s]["exp_val"][rep_of == b].sum(axis=0)
-            worst = max(worst, float(np.abs(got - th[b, s] * (D[b] - 1.0)).max()))
-assert worst < 1e-12, worst
-
-# (b) the baseline row is its own reference: holding either channel at the baseline
-#     cannot move it
-for c in ("mean_upstream_distance", col):
-    b = det.xs("Both forces", level="regime")
-    assert np.allclose(b[c], b[f"{c}_geography"], atol=1e-12)
-    assert np.allclose(b[c], b[f"{c}_mix"], atol=1e-12)
-
-# (c) D_r MOVES across regimes and is the value block's own -- this is the correction
-amp = det["amplification"].unstack("regime")
-assert float(amp.max(axis=1).sub(amp.min(axis=1)).max()) > 1e-6, amp
-for lab, dl in ECON.items():
-    assert np.allclose(amp[lab].to_numpy(),
-                       dl["economy"].value["D_r"].mean(axis=0) - 1.0, atol=1e-12)
-
-# (d) both channels are live: neither is identically the baseline under every regime
-moved = {}
-for c in (col, "mean_upstream_distance"):
-    tot = det[c].unstack("regime")
-    for suffix in ("_geography", "_mix"):
-        ch = det[f"{c}{suffix}"].unstack("regime")
-        moved[(c, suffix)] = float((ch.sub(tot["Both forces"], axis=0)).abs().max().max())
-assert all(v > 0 for v in moved.values()), moved
-
-# (e) and the fixed-spend route is the GEOGRAPHY channel, not the answer: it holds D_r
-#     at the baseline by construction, which the decomposition does not
-fixed = {lab: float(diffusion_lib.counterfactual_amplification(
-             ECON["Both forces"], radii=(RAD,), regimes={lab: kw},
-             verbose=False)["amplification"].mean())
-         for lab, kw in utils.CF_REGIMES.items()}
-assert max(fixed.values()) - min(fixed.values()) < 1e-9, fixed
-print(f"4 ok  the counterfactual lets the spending shares respond: the factorisation "
-      f"X = (D_r-1) * sum_s theta_rs rho_lrs is exact to {worst:.1e}, D_r moves with the "
-      f"regime (range {float(amp.max(axis=1).sub(amp.min(axis=1)).max()):.4f}) where the "
-      f"fixed-spend route pins it, and the sector MIX moves the local share "
-      f"({moved[(col, '_mix')]:.2e}) beside the geography ({moved[(col, '_geography')]:.2e})")
 
 # --- 5. two defects the merged Test 6 surfaced, both latent ---------------------------
-# (a) `plot_local_share` defaulted `sort_by` to the literal "share_within_100km". The
+# (a) `plot_local_share` used to sort its rows on the literal "share_within_100km". The
 #     section's radii are a free parameter (`AMPLIFICATION_RADII`, documented as "any
 #     tuple works"), so any choice not containing 100 km raised a KeyError on a column
-#     the caller had never asked for. The default now derives from `radii`.
+#     the caller had never asked for. The rows are now sorted on the smallest radius.
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -238,7 +155,7 @@ b = utils.reporting_data("test", mu=2, parts=("core", "geography"), base=TMP,
                          n_rep=utils.ECONOMY_REPLICATIONS, verbose=False, **kw)
 assert len(utils._REPORTING_CACHE) == n_entries, "an explicit n_rep missed the cache"
 assert a["Both forces"] is b["Both forces"], "the same request returned two economies"
-print(f"5 ok  the local-share figure accepts any radii (the default sort key derives from "
+print(f"5 ok  the local-share figure accepts any radii (it is sorted on the smallest of "
       f"them), and `reporting_data` resolves n_rep before its cache key, so naming the "
       f"replication count explicitly hits the same solve ({n_entries} cache entry)")
 
@@ -255,7 +172,7 @@ xp6 = utils.extended_parameters(data6, verbose=False)
 geom = utils.sourcing_geometry(data6)
 assert (xp6["PhiF"] > 0).all()
 n6 = 4000
-econ6 = utils.simulate_economy(data6, xp6, n_rep=n6, seed=11, verbose=False)
+econ6 = utils.simulate_economy(data6, xp6, n_rep=n6, seed=11)
 utils.economy_identities(econ6, xp6, verbose=False)
 worst = 0.0
 for s, blk in econ6.items():
@@ -272,7 +189,7 @@ for kw in ({"equalise_T": True}, {"alpha": 0.0}):
         b = geom["by_sector"][s]
         assert np.array_equal(blk["f"], b["f"])
         assert np.allclose(blk["PhiF_r"] / (blk["phi_dom"] + blk["PhiF_r"]), b["f"], rtol=1e-12)
-    ecf = utils.simulate_economy(data6, xp6, n_rep=n6, seed=12, verbose=False, **kw)
+    ecf = utils.simulate_economy(data6, xp6, n_rep=n6, seed=12, **kw)
     utils.economy_identities(ecf, xp6, verbose=False)
     for s, blk in ecf.items():
         imp = (blk["winner"] == 0).astype(float)
@@ -302,7 +219,7 @@ print(f"6b ok  F_r: D_r = 1 + s_I(1 - F_r) closes economy by economy, the leak-f
 # --- 6c. the two channels of D_r --------------------------------------------------
 #   log(D_r - 1) = log s^I_r + log(1 - F_r): the deviations add up zone by zone, the
 #   variance shares sum to one, and the direct log(D_r - 1) agrees with the sum.
-channels = diffusion_lib.amplification_channels({**data6, "economy": econ6}, table=import_table, draws=import_draws)
+channels = diffusion_lib.amplification_channels({**data6, "economy": econ6})
 assert np.allclose(channels["dev_total"], channels["dev_cost_share"] + channels["dev_leakage"], rtol=0, atol=1e-12)
 assert abs(channels.attrs["share_cost_share"] + channels.attrs["share_leakage"] - 1.0) < 1e-10
 kept = import_draws[import_draws["F_r"] < 1.0 - 1e-12]
@@ -335,7 +252,7 @@ assert np.ptp(sector0["f"]) > 0.01, sector0["f"]                                
 xp6d = utils.extended_parameters(data6d, verbose=False)
 worst6d = 0.0
 for kw in ({}, {"equalise_T": True}):
-    econ6d = utils.simulate_economy(data6d, xp6d, n_rep=n6, seed=13, verbose=False,
+    econ6d = utils.simulate_economy(data6d, xp6d, n_rep=n6, seed=13,
                                     geometry=utils.sourcing_geometry(data6d, **kw))
     utils.economy_identities(econ6d, xp6d, verbose=False)
     for s, blk in econ6d.items():

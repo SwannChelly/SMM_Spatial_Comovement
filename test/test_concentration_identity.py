@@ -96,12 +96,11 @@ CF_COLORS = {"Both forces": toulouse_color, "Equal comparative advantage": sim_c
 # It sits BEFORE the install, and that is the whole difference a module makes: under the
 # old `exec` a stub written here would have been overwritten by the cell's own definition,
 # so it had to be written after and the ordering had to be explained.
-def extended_parameters(data, n_hat=None, theta=None, verbose=False):
+def extended_parameters(data, verbose=False):
     nb_ = len(buyers)
     return {"chi_L": 0.31, "chi_s": np.full(S, 1.0 / S),
             "A": np.linspace(0.8, 1.2, nb_), "alpha": np.array([ALPHA]), "T": None,
-            "N": np.asarray(N_HAT).astype(int) if n_hat is None
-                 else np.asarray(n_hat).astype(int),
+            "N": np.asarray(N_HAT).astype(int),
             "theta": THETA, "theta_source": "fixture",
             "nu_s": np.full(S, NU_S_DEFAULT), "nu": NU_ACROSS_DEFAULT,
             "lambda": LAMBDA_DEFAULT, "epsilon": -16.0,
@@ -150,16 +149,13 @@ assert add.iloc[0] > add.iloc[-1]
 print(f"4 ok  four cells add up; E[H] formula within {err:.3%}; "
       f"granular addition {add.to_numpy().round(3)} falls with N_s")
 
-chk = expected_network_check(data, verbose=False)
-assert (chk["corr"] > .95).all()
-print(f"5 ok  E[omega] vs rho: median TV {chk['tv'].median():.4f}")
+# 5. (archived) E[omega] against rho, `expected_network_check`: gated in
+# old_version/reporting_2026_12/test/test_concentration_identity.py
 
 zm = incidence_variance_map(data, verbose=False)
 assert abs(zm["share_of_M"].sum() - 1) < 1e-12
 print("6 ok  the zone attribution of M sums to one")
 
-tab = concentration_table(data, sector=sec, granular=gr, verbose=False)
-assert np.isnan(tab.loc["No trade cost", "gran_share_spec"])
 axes = plot_concentration_decomposition({"X": gr}, save_to="/tmp/x1.pdf")
 assert len(axes[0][0].patches) == 4 * len(gr)
 # The top band is three stacked things (twin ticks, twin label, title) plus a figure
@@ -181,18 +177,15 @@ for _ax in axes[0]:
     assert _xl.y0 >= _tk - 1, "the twin label sits on its own ticks"
     assert _t.y0 >= _xl.y1, "the panel title sits on the twin label"
     assert _leg.y0 >= _t.y1, "the legend sits on a panel title"
-# The default must keep the TABLE's own row order: sorting by `n_hat_s` would turn
-# the y axis into a ranking of variety counts, which is not what the bars measure.
-_want = [str(r.sector_name) for r in gr.itertuples()]
-assert [t.get_text() for t in axes[0][0].get_yticklabels()] == _want
-# the kwarg must still be live: a column the planted table is NOT already sorted on
-_gr2 = gr.assign(_k=np.arange(len(gr))[::-1])
-_ax2 = plot_concentration_decomposition({"X": _gr2}, order_by="_k")[0][0]
-assert [t.get_text() for t in _ax2.get_yticklabels()] == _want[::-1]
+# The rows must keep the TABLE's own order: sorting by `n_hat_s` would turn the y axis
+# into a ranking of variety counts, which is not what the bars measure. The planted
+# table is sorted on `n_hat_s`, so it is checked upside down.
+_ax2 = plot_concentration_decomposition({"X": gr.iloc[::-1]})[0][0]
+assert [t.get_text() for t in _ax2.get_yticklabels()] == [str(name) for name in gr["sector_name"][::-1]]
 axes = plot_buyer_concentration({"X": by}, save_to="/tmp/x2.pdf")
-print("7 ok  table and both figures render; rows keep the table order by default")
+print("7 ok  table and both figures render; rows keep the table order")
 
-rep = concentration_report(data, industry="gate", verbose=False)
+rep = concentration_report(data, verbose=False)
 assert set(rep) == {"sector", "summary", "derivatives", "buyers", "buyer_granular",
                     "reach", "tail", "variety", "cosourcing", "granular",
                     "granular_equal", "granular_size", "table", "zones"}
@@ -284,7 +277,7 @@ print(f"12 ok four cells add up; rho hits its floor {cells['rho_floor'].mean():.
       f"when winners are independent and >0.9 when shared; the variety route "
       f"reproduces the realisation route to {gap:.1%}")
 
-# the closed form diverges at this calibration and must say so
+# the closed form diverges where the variance of the variety weights is not finite
 tail = variety_tail_index(data, verbose=False)
 assert np.isclose(tail["kappa"].iloc[0], THETA / (NU_S_DEFAULT - 1))
 assert not np.isfinite(_xi_of_kappa(2.0)) and _xi_of_kappa(4.0) > 1
@@ -292,10 +285,10 @@ print(f"13 ok kappa = {tail['kappa'].iloc[0]:.2f}; Xi diverges at kappa <= 2")
 
 # the re-simulated economy reproduces the parquet's own statistics, and alpha = 0
 # gives the exact controls
-sim = simulate_granular_regime(data, n_rep=40, n_hat=N_HAT, seed=5)
+sim = simulate_granular_regime(data, n_rep=40, seed=5)
 c_sim = granular_cells(data, panel=sim, empirical=None, verbose=False)
 c0 = granular_cells(data, panel=simulate_granular_regime(
-    data, alpha=0.0, n_rep=20, n_hat=N_HAT, seed=6), empirical=None, verbose=False,
+    data, alpha=0.0, n_rep=20, seed=6), empirical=None, verbose=False,
     structural=structural_networks(data, alpha=0.0, buyers=buyers))
 assert np.allclose(c0["rho_s"], 1.0, atol=1e-12), c0["rho_s"].to_numpy()
 assert np.allclose(c0["C_structural"], 1.0, atol=1e-12)
@@ -386,32 +379,23 @@ print(f"15b ok gran = V x slack; the buyer-level gap reproduces the hand-compute
       f"{fin['V'].median():.4f})")
 
 ax = plot_buyer_granular_concentration(bg, save_to="/tmp/x3.pdf")
-# one bar per (buyer, non-baseline regime); the baseline is the zero rule, not a
-# series, and `Infinite varieties` is dropped by default
+# one bar per (buyer, regime), but for the estimated economy, which is the zero rule, and
+# `Infinite varieties`, which is left out
 n_b = bg.loc["Both forces"].shape[0]
-n_reg = bg.index.get_level_values("regime").nunique()
-assert len(ax.patches) == (n_reg - 2) * n_b, len(ax.patches)
+drawn_regimes = [r for r in bg.index.get_level_values("regime").unique() if r not in ("Both forces", INFINITE_REGIME)]
+assert len(ax.patches) == len(drawn_regimes) * n_b, len(ax.patches)
 assert len(ax.get_yticklabels()) == n_b
-# the right-margin annotation IS the baseline level, one per row plus the header
+# the bar is the change of H itself, the object the paper is written in: `1/E[H_r]` is its
+# reciprocal, not a rescaling, and drawing it would invert the ranking of every regime
+base_h = bg.loc["Both forces", "h"]
+change = [100 * (h - base_h[b]) / base_h[b] for r in drawn_regimes for b, h in bg.loc[r, "h"].items()]
+assert np.allclose(sorted(patch.get_width() for patch in ax.patches), sorted(change), atol=1e-9)
+# the right margin carries the level of the estimated economy, one per row plus the header
 lv = [t.get_text() for t in ax.texts]
 assert len(lv) == n_b + 1, lv
-base_h = bg.loc["Both forces", "n_eff"].reindex(
-    [ix for ix in bg.loc["Both forces"].index])
-assert sorted(float(t) for t in lv[:n_b]) == sorted(
-    round(float(v), 1) for v in base_h), (lv, base_h.to_dict())
-ax_lvl = plot_buyer_granular_concentration(bg, units="level", save_to="/tmp/x4.pdf")
-assert len(ax_lvl.patches) == (n_reg - 1) * n_b
-# drop=() restores the infinite series; an unknown regime is named, not ignored
-ax_all = plot_buyer_granular_concentration(bg, drop=(), save_to="/tmp/x4b.pdf")
-assert len(ax_all.patches) == (n_reg - 1) * n_b
-try:
-    plot_buyer_granular_concentration(bg, drop=("No such regime",))
-    raise AssertionError("dropping an absent regime must raise")
-except KeyError:
-    pass
-print("16 ok the per-buyer figure carries one bar per (buyer, regime), drops the "
-      "baseline series in percentage units and the infinite-variety series by "
-      "default, and annotates each row with its baseline level")
+assert sorted(lv[:n_b]) == sorted(f"{h:.3f}" for h in base_h), (lv, base_h.to_dict())
+print("16 ok the per-buyer figure carries one bar per (buyer, regime), equal to the change of "
+      "H in percent of the estimated economy, and annotates each row with its level")
 
 
 # --- 17. the REGION count, which carries no variety weighting -----------------
@@ -424,7 +408,7 @@ print("16 ok the per-buyer figure carries one bar per (buyer, regime), drops the
 #     equal to the support exactly.
 # (c) INVARIANT to the expenditure shares: doubling one sector's spend changes the
 #     input mix and hence E[H_r], but cannot change which zones are reached.
-rc = buyer_region_reach(data, n_hat=N_HAT, verbose=False)
+rc = buyer_region_reach(data, verbose=False)
 nets = structural_networks(data, buyers=buyers)
 
 # (a) brute force
@@ -446,16 +430,15 @@ assert (rc["reach"] <= rc["support"] + 1e-9).all()
 assert np.allclose(rc.loc[INFINITE_REGIME, "reach"],
                    rc.loc[INFINITE_REGIME, "support"], rtol=0, atol=0)
 assert np.allclose(rc.loc[INFINITE_REGIME, "reach_share"], 1.0)
-lo = buyer_region_reach(data, n_hat=N_HAT / 4, include_infinite=False, verbose=False)
-hi = buyer_region_reach(data, n_hat=N_HAT * 4, include_infinite=False, verbose=False)
-assert (lo["reach"] < rc.drop(index=INFINITE_REGIME, level="regime")["reach"]).all()
-assert (hi["reach"] > rc.drop(index=INFINITE_REGIME, level="regime")["reach"]).all()
+lo, finite, hi = (buyer_region_reach(dict(data, post_hoc_N_hat=N_HAT * k), verbose=False)
+                  .drop(index=INFINITE_REGIME, level="regime") for k in (0.25, 1, 4))
+assert (lo["reach"] < finite["reach"]).all() and (finite["reach"] < hi["reach"]).all()
 assert (hi["reach"] <= hi["support"] + 1e-9).all()
 
 # (c) the expenditure shares cannot move it, but they DO move E[H_r] — so the
 #     invariance is a separating test, not a vacuous one
 sp2 = _sector_spend(data).copy(); sp2.iloc[:, 0] *= 5.0
-rc2 = buyer_region_reach(data, spend=sp2, n_hat=N_HAT, verbose=False)
+rc2 = buyer_region_reach(data, spend=sp2, verbose=False)
 assert np.allclose(rc2["reach"].to_numpy(), rc["reach"].to_numpy(), rtol=1e-12)
 bg2 = buyer_granular_concentration(data, spend=sp2, panel=pan, verbose=False)
 assert not np.allclose(bg2.loc["Both forces", "h"].to_numpy(),
@@ -466,34 +449,9 @@ print(f"17 ok reach matches a brute-force recomputation, rises with N_s, is capp
       f"invariant to the expenditure shares that move E[H_r]")
 
 ax = plot_buyer_region_reach(rc, save_to="/tmp/x5.pdf")
-assert len(ax.patches) == 5 * n_b, len(ax.patches)      # levels keep the baseline
+assert len(ax.patches) == 5 * n_b, len(ax.patches)      # levels keep the estimated economy
 assert ax.get_xlim()[0] == 0.0                          # a count has an honest zero
-ax_p = plot_buyer_region_reach(rc, units="pct", save_to="/tmp/x6.pdf")
-assert len(ax_p.patches) == 4 * n_b
-# the concentration figure on a log axis must refuse bars: a bar's length would
-# encode the axis limits rather than the number
-ax_l = plot_buyer_granular_concentration(bg, units="level", kind="point", logx=True,
-                                         drop=(), save_to="/tmp/x7.pdf")
-assert ax_l.get_xscale() == "log" and len(ax_l.patches) == 0
-assert len(ax_l.lines) == n_reg + n_b    # one series per regime + one rule per buyer
-for bad in (dict(units="level", kind="bar", logx=True), dict(units="pct", logx=True),
-            dict(quantity="H")):
-    try:
-        plot_buyer_granular_concentration(bg, **bad); raise AssertionError(bad)
-    except ValueError:
-        pass
-# `quantity` must draw the TABLE'S OWN column, not a transform of it: the paper is
-# written in H, and `1/E[H_r]` is the reciprocal, not a rescaling, so a figure that
-# silently kept drawing n_eff would invert the ranking of every regime.
-for q in ("h", "n_eff"):
-    ax_q = plot_buyer_granular_concentration(bg, quantity=q, units="level", drop=(),
-                                             save_to=f"/tmp/x8_{q}.pdf")
-    drawn = sorted(round(pt.get_width(), 12) for pt in ax_q.patches)
-    assert drawn == sorted(round(v, 12) for v in bg[q]), q
-    assert ("1/" in ax_q.get_xlabel()) == (q == "n_eff"), ax_q.get_xlabel()
-print("18 ok the reach figure keeps an honest zero in levels; the concentration "
-      "figure draws points on a log axis, refuses bars there, and draws whichever of "
-      "H or 1/H the caller asked for")
+print("18 ok the reach figure draws every regime in levels, from an honest zero")
 
 # ---------------------------------------------------------------- 19
 # The factor split. What it has to get right is not arithmetic but the BENCHMARK: a
@@ -501,7 +459,7 @@ print("18 ok the reach figure keeps an honest zero in levels; the concentration 
 # break-evens to their defining property (each alone makes gran = H) and checks that
 # the ratio built on them is the SAME number as the ratio of the terms -- which is
 # what makes the comparison symmetric rather than a choice of grouping.
-fs = granular_factor_decomposition(bg, regime="Both forces")
+fs = granular_factor_decomposition(bg)
 cells = fs.attrs["cells"]
 assert len(cells) == len(secs) * n_b, (len(cells), len(secs), n_b)
 V_c = cells["V"].to_numpy(); H_c = cells["h_struct"].to_numpy()
@@ -531,11 +489,6 @@ assert abs(float(fs["spend share"].sum()) - 1.0) < 1e-12
 assert np.allclose(fs["V_s spread"].to_numpy(), 0.0, atol=1e-12)
 assert np.allclose(fs["V_s"].to_numpy(),
                    [1.0 / N_HAT[s] for s in sorted(secs)], rtol=1e-12)
-for bad in (dict(regime="Nonexistent regime"),):
-    try:
-        granular_factor_decomposition(bg, **bad); raise AssertionError(bad)
-    except KeyError:
-        pass
 stripped = bg.copy(); stripped.attrs = {}
 try:
     granular_factor_decomposition(stripped); raise AssertionError("no by_cell")

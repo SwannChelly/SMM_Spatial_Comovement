@@ -9,7 +9,8 @@ and neither can be checked by a section gate.
      property the old single-namespace layout gave for free and that a notebook of
      imports has to earn: a function left behind in the other notebook would read here
      as a NameError only when the cell was run, which is exactly how `alignment_frame`
-     went missing for four days.
+     went missing for four days. Every call of a library function passes only options
+     that the function has, for the same reason.
 
   2. FUNCTIONALLY, the wiring the refactor changed actually runs: the imports, the
      Constants cell and the economy run cell execute against a real (if tiny) run tree
@@ -17,7 +18,7 @@ and neither can be checked by a section gate.
 
 The libraries' own behaviour is gated by the section files; this one gates the notebooks.
 """
-import ast, builtins, json, os, re, shutil, sys, warnings
+import ast, builtins, inspect, json, os, re, shutil, sys, warnings
 warnings.filterwarnings("ignore")
 import matplotlib
 matplotlib.use("Agg")
@@ -86,6 +87,26 @@ for nbname in NOTEBOOKS:
 print(f"1 ok  {len(NOTEBOOKS)} notebooks, {n_cells} code cells: every cell parses and "
       "every free name is bound by the libraries or an earlier cell")
 
+# --- 1b. every call of a library function passes only options that it has -------------
+functions = {name: function for module in LIB.values() for name, function in vars(module).items()
+             if inspect.isfunction(function) and not name.startswith("_")}
+n_calls = 0
+for nbname in NOTEBOOKS + ["step_comparison.ipynb", "gates.ipynb"]:
+    for i, c in enumerate(json.load(open(os.path.join(ROOT, nbname), encoding="utf-8"))["cells"]):
+        if c["cell_type"] != "code" or "".join(c["source"]).lstrip().startswith("%"):
+            continue
+        for call in ast.walk(ast.parse("".join(c["source"]))):
+            name = getattr(getattr(call, "func", None), "id", getattr(getattr(call, "func", None), "attr", None))
+            if not isinstance(call, ast.Call) or name not in functions:
+                continue
+            n_calls += 1
+            options = {keyword.arg: None for keyword in call.keywords if keyword.arg is not None}
+            try:                             # raises on an unknown option or on too many arguments
+                inspect.signature(functions[name]).bind_partial(*call.args, **options)
+            except TypeError as error:
+                raise AssertionError(f"{nbname} cell {i}: {name}: {error}")
+print(f"1b ok  {n_calls} calls of library functions pass only options that these functions have")
+
 # --- 2. neither notebook reads the parquet in its reporting path ---------------------
 for nbname in NOTEBOOKS:
     src = "".join("".join(c["source"]) for c in
@@ -136,9 +157,13 @@ assert "plot_counterfactual_local_share" not in run6, "the retired per-region ba
 _run6_code = "\n".join(l for l in run6.splitlines() if not l.lstrip().startswith("#"))
 assert "fixed_V" not in _run6_code, "the fixed_V band is drawn again"
 hdr = next(t for k, t in src_cells if k == "markdown" and t.startswith("# Amplification"))
-assert "**eight tests**" in hdr and "| 9 |" not in hdr, "the header still advertises nine"
+assert "| 9 |" not in hdr, "the header still advertises a test 9"
+# the archived tests are named in the header, and none of their headings is left
+assert "tests_counterfactuals_archived.ipynb" in hdr, "the header does not point to the archive"
+for archived in ("## Test 3 bis", "## Test 4 ", "## Test 5 —", "## Test 7", "## Test 8"):
+    assert not any(h.startswith(archived) for h in heads), f"{archived} is back in the notebook"
 print(f"2b ok  Test 9 is merged into Test 6: {len(heads)} test headings, both halves in "
-      "Test 6's markdown, both halves called by its run cell, and the header agrees")
+      "Test 6's markdown, both halves called by its run cell; the archived tests are gone")
 
 # --- 3. the wiring runs against a tree with no parquet -------------------------------
 TMP, KW = build_tree()

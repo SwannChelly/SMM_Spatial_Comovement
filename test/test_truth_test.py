@@ -104,7 +104,7 @@ with tempfile.TemporaryDirectory() as base:
                "outcome_curves", "amplification", "distance_km", "local_share_200km")
 
     def run_cell(source):
-        namespace = {**vars(report_lib), "display": print, "out_folder": base,
+        namespace = {**vars(report_lib), "os": os, "display": print, "out_folder": base,
                      "RUN_KWARGS": dict(base=base, relax_n_lo=True, regression="ppml", parts=("core", "inference")),
                      "load_granular_data": lambda industry, **kwargs: worlds,
                      "INDUSTRIES": [{"industry": "auto", "display_name": "Motor Vehicles"},

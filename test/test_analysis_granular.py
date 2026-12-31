@@ -3,7 +3,7 @@ Gate for the granular / attraction-area Python reporting (`utils.py` + `report_l
 the library behind `model_report.ipynb`).
 
 Standalone and data-free: it writes a SYNTHETIC baseline + reporting tree with the
-exact file layout `main.jl --granular=true --ca_level=aa` produces, then executes the
+exact file layout `main.jl` produces, then executes the
 NOTEBOOK'S OWN code cells against it and checks the objects the reporting depends on —
 the attraction-area mapping and names, the AA-level gamma aggregation and its s-major
 flattening, MOMENT_MASK, the block split of `best_simulated_moments.npy`, the mu_1 /
@@ -642,12 +642,18 @@ def run_checks(ns, ROOT, exp):
         if os.path.exists(gkv_path):
             os.remove(gkv_path)
 
-    # k_max truncates every count-curve input at once, so raising the constant is the
-    # single place that widens the reporting.
-    d_k1 = ns["load_granular_data"]("test", mu=2, base=ROOT, regression="cloglog", k_max=1)
-    check("k_max truncates the empirical curve",
+    # COUNT_CURVE_K_MAX truncates every count-curve input at once, so raising the constant
+    # is the single place that widens the reporting.
+    import utils
+    k_max = utils.COUNT_CURVE_K_MAX
+    try:
+        utils.COUNT_CURVE_K_MAX = 1
+        d_k1 = ns["load_granular_data"]("test", mu=2, base=ROOT, regression="cloglog")
+    finally:
+        utils.COUNT_CURVE_K_MAX = k_max
+    check("COUNT_CURVE_K_MAX truncates the empirical curve",
           d_k1["G_curve_K"] == [0, 1] and d_k1["G_pmf"].shape[1] == 2)
-    check("k_max leaves G_target (the K = 0 targeted moment) untouched",
+    check("COUNT_CURVE_K_MAX leaves G_target (the K = 0 targeted moment) untouched",
           close(d_k1["G_target"], d2["G_target"]))
 
     # A (sector, K) row absent from G_K.csv is a K no cell has: a share of 0, announced,
@@ -812,8 +818,8 @@ def run_checks(ns, ROOT, exp):
     print("\n=== 7. figures render ===")
     outdir = os.path.join(ROOT, "out")
     os.makedirs(outdir, exist_ok=True)
-    for fn, kw in (("plot_search", {}), ("plot_overidentification", {}), ("plot_reg_coef", {}),
-                   ("plot_G0", {}), ("plot_count_curve", {"K_values": (0, 1, 2, 3)}),
+    for fn, kw in (("plot_search", {}), ("plot_overidentification", {}), ("plot_G0", {}),
+                    ("plot_count_curve", {"K_values": (0, 1, 2, 3)}),
                    ("plot_parameter_ci", {}), ("plot_world_covariance", {})):
         try:
             with warnings.catch_warnings():
@@ -830,14 +836,6 @@ def run_checks(ns, ROOT, exp):
     check("reg bin labels: three categories against the downstream ZE",
           ns["reg_bin_labels"](3) == [r"$]0,50]$", r"$]50,100]$", r"$>100$"])
     check("with_kappa appends ln n", ns["reg_bin_labels"](1, with_kappa=True)[-1] == r"$\ln n_{ls}$")
-    ax4 = ns["plot_reg_coef"](d2)
-    nd = d2["n_coef"]
-    sims = [c for c in ax4.containers if c.get_label().startswith("Simulated")]
-    seg = sims[0][2][0].get_segments() if sims and sims[0][2] else []
-    check("plot_reg_coef: one panel, beta_d only, the band drawn on each distance bin",
-          len(ax4.get_xticks()) == nd and len(seg) == nd
-          and close(sorted([seg[-1][0][1], seg[-1][1][1]]),
-                    [wt["band_lo"].iloc[nd - 1], wt["band_hi"].iloc[nd - 1]], 1e-9))
     # the data point's sampling interval, from beta_cov_<n_coef>.npy
     cov4 = np.load(os.path.join(ROOT, "baseline_test", f"beta_cov_{COEF_SPEC}.npy"))
     se4 = np.sqrt(np.diag(cov4))
@@ -848,12 +846,6 @@ def run_checks(ns, ROOT, exp):
           close(wt["data_se"].values, se4)
           and close(wt["data_lo"].values, emp4 - 1.959963984540054 * se4, 1e-12)
           and close(wt["data_hi"].values, emp4 + 1.959963984540054 * se4, 1e-12))
-    emps = [c for c in ax4.containers if c.get_label().startswith("Empirical")]
-    seg_e = emps[0][2][0].get_segments() if emps and emps[0][2] else []
-    check("plot_reg_coef: the empirical point carries its CI on each distance bin",
-          len(seg_e) == nd and close(sorted([seg_e[-1][0][1], seg_e[-1][1][1]]),
-                                     [wt["data_lo"].iloc[nd - 1], wt["data_hi"].iloc[nd - 1]], 1e-9)
-          and "CI" in emps[0].get_label())
     d_second = ns["load_granular_data"]("test2", mu=2, base=ROOT, regression="cloglog")
     check("no beta_cov file: no data interval, empirical point without bar",
           d_second["reg_coef_cov"] is None and ns["data_reg_coef_interval"](d_second) is None
@@ -883,7 +875,6 @@ def run_checks(ns, ROOT, exp):
     check("PPML effects: 100 (exp(beta) - 1) percent by category, then the elasticity",
           close(effects["data"], 100 * np.r_[0.0, np.expm1(d_ppml["reg_coef"][:-1]), d_ppml["reg_coef"][-1]], 1e-10))
     ns["plot_extensive_ame"](d_ppml, table=effects, save_to=os.path.join(outdir, "plot_effects_ppml.pdf"))
-    ns["plot_reg_coef"](d_ppml, save_to=os.path.join(outdir, "plot_reg_coef_ppml.pdf"))
     ppml_table = ns["generate_combined_table"]([{"industry": "test", "display_name": "Test"}], mu=2, base=ROOT,
                                                output_file=None)
     check("Panel C names the Poisson regression", "Number of Suppliers (Poisson)" in ppml_table)
@@ -898,7 +889,7 @@ def run_checks(ns, ROOT, exp):
           close(np.bincount(smp["group"], ns["_cloglog_F"](a_g[smp["group"]] + xb)), gsum, 1e-9))
     check("AME: every group of the regression set has variation in y",
           bool(((gsum > 0) & (gsum < np.bincount(smp["group"]))).all()))
-    at = ns["extensive_ame_table"](d2, sample=smp)
+    at = ns["extensive_ame_table"](d2)
     check("AME table: reference bin first and zero, distance bins, then ln n",
           len(at) == nd + (nd > 1) + 1 and (nd == 1 or (at["data"].iloc[0] == 0
                                                         and at["simulated"].iloc[0] == 0))
@@ -915,8 +906,7 @@ def run_checks(ns, ROOT, exp):
     beta_draws = np.random.default_rng(0).multivariate_normal(emp4, cov4, size=1000)
     data_draws = np.array([100 * np.append(*ns["extensive_ame"](smp, b, nd)) for b in beta_draws])
     check("AME data interval = quantiles of the AME of beta ~ N(beta_hat, V_data)",
-          at.attrs["n_data_draws"] == 1000
-          and close(at["data_lo"].values, np.quantile(data_draws, 0.025, axis=0))
+          close(at["data_lo"].values, np.quantile(data_draws, 0.025, axis=0))
           and close(at["data_hi"].values, np.quantile(data_draws, 0.975, axis=0)))
     check("AME data interval: degenerate at the reference bin, covers the point elsewhere",
           (nd == 1 or (at["data_lo"].iloc[0] == 0 and at["data_hi"].iloc[0] == 0))
@@ -926,8 +916,15 @@ def run_checks(ns, ROOT, exp):
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            ns["plot_extensive_ame"](d2, table=at, save_to=os.path.join(outdir, "plot_extensive_ame.pdf"))
+            ax4 = ns["plot_extensive_ame"](d2, table=at, save_to=os.path.join(outdir, "plot_extensive_ame.pdf"))
         check("plot_extensive_ame -> pdf", os.path.getsize(os.path.join(outdir, "plot_extensive_ame.pdf")) > 0)
+        for label, side in (("Empirical", "data"), ("Simulated", "ci")):
+            bars = next(c for c in ax4.containers if c.get_label().startswith(label))
+            last_bar = bars[2][0].get_segments()[-1]
+            check(f"plot_extensive_ame: one bar per distance category, reference included ({label})",
+                  len(ax4.get_xticks()) == nd + 1 and "CI" in bars.get_label()
+                  and close(sorted([last_bar[0][1], last_bar[1][1]]),
+                            [at[f"{side}_lo"].iloc[nd], at[f"{side}_hi"].iloc[nd]], 1e-9))
     except Exception as e:
         check("plot_extensive_ame -> pdf", False, f"{type(e).__name__}: {e}")
     # on a planted cloglog with fixed effects, the AME at the cloglog MLE reproduces the
@@ -957,8 +954,7 @@ def run_checks(ns, ROOT, exp):
     tex = ns["generate_combined_table"](
         [{"industry": "test", "display_name": "Synthetic A"},
          {"industry": "test2", "display_name": "Synthetic B"}],
-        output_file=os.path.join(outdir, "moments.tex"), mu=2, base=ROOT, regression="cloglog",
-        name_A129_path=os.path.join(ROOT, "does_not_exist.csv"))
+        output_file=os.path.join(outdir, "moments.tex"), mu=2, base=ROOT, regression="cloglog")
     check("both industries have their own column pair",
           "Synthetic A" in tex and "Synthetic B" in tex
           and tex.count(r"{Emp.} & {Sim.}") == 2)
@@ -1013,19 +1009,12 @@ def run_checks(ns, ROOT, exp):
           all(f'{v:.4f}' in tex for v in exp["sim_final"]["industry"]))
     check("mu is recorded in the notes", "Step~3" in tex)
 
-    print("\n=== 10. mismatched-flags guard ===")
-    try:
-        ns["load_granular_data"]("test", mu=2, base=ROOT, regression="cloglog", granular=False)
-        check("wrong --granular flag is caught", False)
-    except (ValueError, FileNotFoundError) as e:
-        check("wrong --granular flag is caught", True)
-
-    print("\n=== 11. globals().update(data) exposes the analysis.ipynb names ===")
+    print("\n=== 10. globals().update(data) exposes the names the notebooks read ===")
     g = {}
     g.update(d2)
     for name in ("input_folder", "folder", "coefs", "agg_labor_share", "epsilon",
                  "agg_industry_share", "emp_pi_r", "reg_coef", "emp_gamma_ls", "X_dr",
-                 "filter_N_upstream_df", "idf_ze", "N_downstream", "K",
+                 "filter_N_upstream_df", "idf_ze", "N_downstream",
                  "empirical_moments", "empirical_moments_dict", "best_simulated_moments",
                  "best_simulated_moments_dict", "best_params", "n_coef", "industry",
                  "emp_gamma_aa", "aa_names", "AA_ACTIVE", "G_target"):
@@ -1046,9 +1035,9 @@ def run_checks(ns, ROOT, exp):
     check("N_supplier_s read", close(g["N_supplier_s"], exp["N_supplier_s"]))
 
     print("\n=== 12. labels: the Julia layout with kappa ===")
-    check("no Jacobian when the sensitivity part is not asked for",
+    check("no identification profiles when the sensitivity part is not asked for",
           ns["load_granular_data"]("test", mu=2, base=ROOT, regression="cloglog",
-                                   parts=("core", "moments", "inference"))["J"] is None)
+                                   parts=("core", "moments", "inference"))["sensitivity"] is None)
     check("moment blocks: labor, industry-1, pi_r-1, gamma free, [beta_d ; beta_kappa], G0",
           list(d2["moment_block_sizes"]) ==
           [1, S - 1, exp["n_AA"] - 1, exp["n_gamma_kept"], exp["n_coef"] + 1, S]
@@ -1078,51 +1067,9 @@ def run_checks(ns, ROOT, exp):
     ws = ns["world_weight_summary"](d2)
     check("world_weight_summary returns the block-5 table", ws is not None and len(ws) == exp["n_coef"] + 1)
 
-    print("\n=== 13. moment sensitivity: CRN Jacobian and profiles (sensitivity.jl) ===")
-    Jd, K_S = np.array(exp["sens_Jd"]), exp["sens_K"]
-    check("the Jacobian is read from step3/sensitivity and replaces the parameter axis",
-          d2["J"].shape == (exp["n_mom_kept"], len(exp["sens_labels"]))
-          and d2["param_labels"] == exp["sens_labels"])
-    check("parameter blocks in column order, kappa its own block",
-          d2["param_block_names"] == ["chi_L", "Industry shares", "Productivity",
-                                      "Comparative advantage", "Trade cost", "Density",
-                                      "Variety count"]
-          and list(d2["param_block_sizes"]) == [1, S - 1, exp["n_AA"] - 1,
-                                               exp["n_gamma_kept"], 1, 1, S]
-          and d2["n_N_cols"] == S)
-    check("J is the mean over the K draw sets, its SE = sd / sqrt(K)",
-          close(d2["J"], Jd.mean(0)) and close(d2["J_sd"], Jd.std(0, ddof=1) / np.sqrt(K_S)))
-    sc = np.where(np.array(exp["sens_kind"]) == 3, 1.0, np.array(exp["sens_theta"]))
-    check("elasticity = J * theta_j / m_i, kappa as a semi-elasticity",
-          close(d2["J_elast"], Jd.mean(0) * sc[None, :] / np.array(exp["sens_m"])[:, None]))
-    check("the estimation-draw Jacobian is kept beside the mean", close(d2["J_est"], Jd[0]))
-    pt = ns["sensitivity_profile_table"](d2)
-    check("profile table: one row per (parameter, target moment)",
-          len(pt) == exp["n_coef"] + 1
-          and set(pt.index.get_level_values(0)) == {"alpha", f"N_s[{d2['sector_names'][0]}]"})
-    check("a planted decreasing profile reads as monotone with a negative slope",
-          bool((pt.loc["alpha", "slope"] < 0).all() and (pt.loc["alpha", "monotone"] == 1).all()))
-    i_g0 = exp["n_mom_kept"] - S
-    band = ns["world_data_band"](d2, i_g0)
-    Gw = np.load(os.path.join(ROOT, "reporting_test_profiled_aa_gran_kappa_nlo1_pso", "step2",
-                              "world_residuals.npz"))["G_world"][:, 0]
-    check("the G0 data band is the 5/95% of the worlds' empty-cell share",
-          band is not None and close(band, np.quantile(Gw, [0.05, 0.95])))
-    check("no data band for a moment the worlds do not record (labor share)",
-          ns["world_data_band"](d2, 0) is None)
     outd = os.path.join(ROOT, "out")
-    axs = ns["plot_sensitivity_profiles"](d2, save_to=os.path.join(outd, "prof.pdf"))
-    a0 = axs["alpha"].ravel()[0]
-    check("one figure per parameter, one panel per target moment",
-          set(axs) == {"alpha", f"N_s[{d2['sector_names'][0]}]"}
-          and sum(a.get_visible() for a in axs["alpha"].ravel()) == exp["n_coef"])
-    check("each panel: the estimate as a vertical line, the data moment as a horizontal one",
-          any(len(l.get_xdata()) == 2 and np.allclose(l.get_xdata(), 0.3) for l in a0.lines)
-          and any(len(l.get_ydata()) == 2 and np.ptp(l.get_ydata()) == 0
-                  and np.allclose(l.get_xdata(), [0, 1]) for l in a0.lines))
-    check("profile figures written, one file per parameter",
-          os.path.exists(os.path.join(outd, "prof_alpha.pdf"))
-          and os.path.exists(os.path.join(outd, f"prof_N_s_{d2['sector_names'][0]}.pdf")))
+    # 13. (archived) the CRN Jacobian and the one-parameter profiles are gated in
+    # old_version/reporting_2026_12/test/test_analysis_granular.py
     print("\n=== 13b. identification profiles: alpha at three kappas and the reverse ===")
     it = ns["identification_profile_table"](d2)
     check("identification table: three rows per (elasticity, target moment)",
@@ -1149,14 +1096,6 @@ def run_checks(ns, ROOT, exp):
           and all(sum(len(l.get_xdata()) == 7 for l in ax.lines) == 3 for ax in ident_axes.values()))
     check("identification figures written",
           os.path.exists(os.path.join(outd, "ident_kappa_beta_kappa.pdf")))
-
-    for fn in ("plot_identification_map", "plot_channel_elasticities", "plot_jacobian_full"):
-        try:
-            ns[fn](d2, save_to=os.path.join(outd, f"{fn}.pdf"))
-            check(f"{fn} on the sensitivity Jacobian -> pdf",
-                  os.path.getsize(os.path.join(outd, f"{fn}.pdf")) > 0)
-        except Exception as e:
-            check(f"{fn} on the sensitivity Jacobian -> pdf", False, f"{type(e).__name__}: {e}")
 
     print("\n" + "=" * 60)
     print(f"{len(ok)} passed, {len(fail)} failed")

@@ -420,11 +420,6 @@ for reg, (e, dl) in regs.items():
 # the three regimes are genuinely different economies, and the head is common to them
 assert not np.allclose(regs["Both forces"][0].value["D_r"],
                        regs["Equal comparative advantage"][0].value["D_r"])
-try:
-    economy_by_regime(d12, XP, n_rep=2, baseline="nope", verbose=False)
-    raise AssertionError("an absent baseline was accepted")
-except KeyError:
-    pass
 print("12 ok  economy_by_regime reads theta+ once and returns every regime with its own "
       "frame, N held fixed, the caller's data untouched, and the counterfactuals moving "
       "D_r where the two-route arrangement had to hold it at the baseline")

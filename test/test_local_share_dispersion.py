@@ -7,7 +7,7 @@ variety by variety FROM the geometry, with equal expenditure across a buyer's va
 That is what makes the central gate real: the measured standard deviation across
 replications and the closed form `sqrt(sum_s theta^2 V p(1-p))` are two routes that share no
 code, and they must agree to the Monte-Carlo scale."""
-import inspect, os, re, sys, tempfile, numpy as np, pandas as pd, matplotlib, warnings
+import os, re, sys, tempfile, numpy as np, pandas as pd, matplotlib, warnings
 matplotlib.use("Agg"); import matplotlib.pyplot as plt
 warnings.filterwarnings("ignore")
 
@@ -97,12 +97,11 @@ CF_COLORS = {"Both forces": toulouse_color, "Equal comparative advantage": sim_c
 # It sits BEFORE the install, and that is the whole difference a module makes: under the
 # old `exec` a stub written here would have been overwritten by the cell's own definition,
 # so it had to be written after and the ordering had to be explained.
-def extended_parameters(data, n_hat=None, theta=None, verbose=False):
+def extended_parameters(data, verbose=False):
     nb_ = len(buyers)
     return {"chi_L": 0.31, "chi_s": np.full(S, 1.0 / S),
             "A": np.linspace(0.8, 1.2, nb_), "alpha": np.array([ALPHA]), "T": None,
-            "N": np.asarray(N_HAT).astype(int) if n_hat is None
-                 else np.asarray(n_hat).astype(int),
+            "N": np.asarray(N_HAT).astype(int),
             "theta": THETA, "theta_source": "fixture",
             "nu_s": np.full(S, NU_S_DEFAULT), "nu": NU_ACROSS_DEFAULT,
             "lambda": LAMBDA_DEFAULT, "epsilon": -16.0,
@@ -321,11 +320,9 @@ print(f"8 ok  the report keeps the declared regime order; cell by cell the bar g
       "condition it needs")
 
 # --- 9. the figure ------------------------------------------------------------
-# The default layout is one INDEPENDENT FIGURE per regime: the overlay put three marks
-# and three bands in every buyer row, and with arms of the order of the between-regime
-# movement they interleave. Separate figures then have to be tied together by the
-# WINDOW and the buyer ORDER, since there is no shared axis left to do it.
-_regs = _regime_order(tab, "Both forces")
+# The default layout is one INDEPENDENT FIGURE per regime. Separate figures have to be
+# tied together by the WINDOW and the buyer ORDER, since there is no shared axis to do it.
+_regs = _regime_order(tab)
 axes = plot_local_share_dispersion(tab)
 assert isinstance(axes, dict) and list(axes) == list(_regs), (list(axes), _regs)
 figs = [a.figure for a in axes.values()]
@@ -346,9 +343,8 @@ for lab in _regs[1:]:
     g = _ghosts(axes[lab])
     assert len(g) == 1
     assert np.allclose(g[0].get_xdata(), a0.containers[0][0].get_xdata(), atol=1e-12)
-# the regime names its own figure, as an annotation rather than a title
-for lab, a in axes.items():
-    assert [t.get_text() for t in a.texts] == [lab], (lab, [t.get_text() for t in a.texts])
+# no text on the figure: the paper names the panels, and the file name carries the regime
+assert all(len(a.texts) == 0 for a in axes.values())
 # every figure names its own buyers, in the baseline order, and they are VISIBLE (there
 # is no leftmost panel to lean on any more)
 want = (tab.loc["Both forces", "local"].sort_values().index.to_numpy())
@@ -378,37 +374,23 @@ lo_d = np.array([g[0][0] for g in seg])
 hi_d = np.array([g[1][0] for g in seg])
 assert np.allclose(lo_d, np.maximum(base_sorted["q10"].to_numpy(), 0.0), atol=1e-9)
 assert np.allclose(hi_d, base_sorted["q90"].to_numpy(), atol=1e-9)
-# the overlay is retained and still carries its legend -- it is the form in which one
-# buyer row can be read without a saccade, at the cost of the crowding
-axo = plot_local_share_dispersion(tab, layout="overlay")
-assert not isinstance(axo, np.ndarray) and len(axo.containers) == len(CF_REGIMES)
-assert axo.get_legend() is not None and axo.get_xlim()[0] == 0.0
-# the vertical layout the plan describes, and the per-sector view
-axv = plot_local_share_dispersion(tab, orientation="v")
-_v0 = axv["Both forces"]
-assert len(_v0.get_xticklabels()) == len(buyers) and _v0.get_ylim()[0] == 0.0
-# the quantity moves to the y axis there, on EVERY figure, and the x axis -- now the
-# buyer axis -- is again unnamed
-assert all(a.get_ylabel() and not a.get_xlabel() for a in axv.values()), \
-    [(a.get_ylabel(), a.get_xlabel()) for a in axv.values()]
-# the band and per-sector switches are GONE: one figure, one band, no way to ask for
-# a symmetric sd or a single sector by accident
-for gone in ("band", "k", "sector"):
-    assert gone not in inspect.signature(plot_local_share_dispersion).parameters, gone
-for bad, kw in ((ValueError, dict(orientation="diagonal")),
-                (ValueError, dict(layout="grid")),
-                (KeyError, dict(baseline="nope"))):
-    try:
-        plot_local_share_dispersion(tab, **kw); raise AssertionError(f"no raise: {kw}")
-    except bad:
-        pass
+# the two-exhibit form: the estimate alone, then every counterfactual on one figure, each
+# in its own sub-row with the ring of the estimate, under the same window
+pair = plot_local_share_dispersion(tab, layout="pair")
+assert list(pair) == ["baseline", "counterfactuals"]
+assert len(pair["baseline"].containers) == 1 and _ghosts(pair["baseline"]) == []
+assert len(pair["counterfactuals"].containers) == len(_ghosts(pair["counterfactuals"])) == len(_regs) - 1
+assert pair["baseline"].get_xlim() == pair["counterfactuals"].get_xlim() == a0.get_xlim()
+try:
+    plot_local_share_dispersion(tab, layout="grid"); raise AssertionError("an unknown layout must raise")
+except ValueError:
+    pass
 plt.close("all")
 print("9 ok  one INDEPENDENT figure per regime by default -- one series each, its own "
       "figure and its own file off the stem, buyers named on every one and ordered by "
       "the baseline level, one shared window, the baseline ghosted in every "
       "counterfactual figure, an honest zero, NO x-axis label, the arms equal to q10 "
-      "and q90 in data units, plus the overlay and the vertical layout; `band`, `k` "
-      "and `sector` are gone from the signature")
+      "and q90 in data units -- plus the two-exhibit form")
 
 # --- 10. the quantile band and the counting regime ---------------------------
 # The band the figure draws is the empirical 10-90 range, not a symmetric sd. Ordering

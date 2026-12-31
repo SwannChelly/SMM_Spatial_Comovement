@@ -2,7 +2,8 @@
 
 > **The Julia scripts described below moved to `old_version/test/`** with the rest of the
 > multi-specification code (2026-10-28 light rewrite); they run against `old_version/`.
-> The Python gates (`test_*.py`) stay here and test the reporting modules.
+> The Python gates (`test_*.py`) stay here and test the reporting modules. The gates of the
+> Python sections archived on 2026-12-31 are in `old_version/reporting_2026_12/test/`.
 
 Scripts that check the estimator is doing what it should. None of them is required
 for a production run — they are run by hand when you want to *validate* a result or
@@ -25,7 +26,7 @@ outside the count-moment block — the noise-to-signal ratio and mask, the Σ/Ω
 their correlation companions, and that `globals().update(data)` binds the analysis.ipynb names. Usage: `python3 test/test_analysis_granular.py` (needs numpy/pandas/matplotlib). |
 | `test_modules.py` | **Gate for the module layout and the two properties the refactor promised.** (1) ONE definition per name across `utils.py`, `report_lib.py`, `diffusion_lib.py` and `granular_lib.py` — the notebook layout carried 75 duplicated definitions and the gates policed the copies for drift; this makes the duplication impossible instead. (2) The SPECIALISED loader: a run tree with `best_simulated_moments.npy`, `Sigma_*`, `jacobian_*` and `G_K.csv` DELETED must open under `parts=("core","geography")`, and asking for a part whose files are missing must fail. (3) The PARQUET-FREE path: with `data["suppliers"]` absent, every regime is built from `theta+`, `D_r` closes against the value block, and the two counterfactual routes are separated — `simulate_economy` re-solves the whole map so `D_r` MOVES with the regime, while `counterfactual_diffusion_frame` reallocates at a fixed sector spend so it cannot. Usage: `python3 test/test_modules.py`. |
 | `test_binned_tau.py` | **Gate for the trade-cost parametrisation.** `utils.log_tau` against a transcription of Julia's `build_tau` (K = 1, 4, 5), `tau_log_knots` against `load_parameters.jl`'s formula, continuity and slope = α_k, homogeneity, `alpha = 0` ⇒ τ ≡ 1; on fixture trees with N_TAU = 1 and 4: equal α_k reproduce the power law's geometry and realised winners, `No trade cost` zeroes every segment, and the variance split, leverage identity and concentration derivative close under binned τ. Usage: `python3 test/test_binned_tau.py`. |
-| `test_notebooks.py` | **Gate for the two notebooks.** Statically: every code cell of `model_report.ipynb` and `tests_counterfactuals.ipynb` parses, and every free name it uses is bound by the libraries it star-imports or by an earlier cell — the property the old single-namespace layout gave for free and that a notebook of imports has to earn. Functionally: the imports, the Constants cell and the economy run cell execute against a run tree carrying no `suppliers.parquet` and produce every regime at the notebook's own replication count. Usage: `python3 test/test_notebooks.py`. |
+| `test_notebooks.py` | **Gate for the two notebooks.** Statically: every code cell of `model_report.ipynb` and `tests_counterfactuals.ipynb` parses, and every free name it uses is bound by the libraries it star-imports or by an earlier cell — the property the old single-namespace layout gave for free and that a notebook of imports has to earn. Every call of a library function in the five notebooks passes only options that the function has. Functionally: the imports, the Constants cell and the economy run cell execute against a run tree carrying no `suppliers.parquet` and produce every regime at the notebook's own replication count. Usage: `python3 test/test_notebooks.py`. |
 | `test_step_comparison.py` | **Gate for `step_comparison.ipynb`** (μ̂₁ against μ̂₂). Runs every code cell on the synthetic tree of `test_analysis_granular.py`: the estimates, the block-5 residuals, `e'W_world e` and the fake-world sd match the run files; with Step 3 overwritten by Step 1 every gap is zero and the verdict is CLOSE. Usage: `python3 test/test_step_comparison.py`. |
 | `test_truth_test.jl` | **Gate for `truth_test.jl`**: the data gap at the estimate equals the block-5 residual of `full_SMM` with the same N̂_s, the constrained estimate holds the moved elasticity with increasing α, the p-value and interval bounds on hand-made curves, the adjustment of the other elasticities on a network (exact on a linear model, equal to a random search when the order of the α binds), and two runs of `truth_test` are identical. Usage, next to a baseline: `julia -p 3 SMM_Spatial_Comovement/test/test_truth_test.jl syn 4 1` (and `4 4`). |
 | `test_truth_test.py` | **Gate for the display of the truth test**: the loader, the curves and the truth-test cells of `model_report.ipynb` on files in the format of `truth_test.jl` (Julia is not run). Usage: `python3 test/test_truth_test.py`. |
@@ -164,13 +165,13 @@ here; see `granular_validation.md`.
 
 ## `test_analysis_granular_sections.py`
 
-Gates the reporting sections, now in the four modules — the identification / sensitivity
-Jacobian (the variety-count columns and the noise-to-signal mask), the untargeted-moment
-PPML (`pyfixest.fepois`, gated against `statsmodels`' Poisson GLM with explicit dummies,
-plus the decomposition identity and the fixed-effect-absorbed distance profile), the
-within-sector
-comparative-advantage comparison, the amplification measures $D_r$ and $L_r(d)$, and the
-input-output / Leontief benchmark. No Julia and no real data: it writes
+Gates the reporting sections the paper uses — the amplification measures $D_r$ and
+$L_r(d)$, the counterfactual frames and the sourcing-distance figures, and the
+input-output / Leontief benchmark. (Since 2026-12-31 the gates of the archived sections —
+the sensitivity Jacobian, the untargeted-moment PPML, the comparative-advantage tests, the
+barycentre, the incidence and the granularity report — run against the frozen libraries in
+`old_version/reporting_2026_12/test/`, together with `test_alignment_covariance.py` and
+`test_portfolio_similarity.py`.) No Julia and no real data: it writes
 synthetic run trees with the exact file layout the loader expects, then executes **the
 notebook's own code cells** against them (located by content, not by index, so inserting
 a section above does not change what is tested). The notebook alternates DEFINITION cells
@@ -217,30 +218,6 @@ point, clipped at zero, with the asymmetry gated as an ORDERING (a radius where 
 must give a more right-skewed band than one where `p` is near one half) so it cannot pass by
 luck on one configuration, and `p x N_eff = local / V` — the count of effective varieties
 landing locally, which says whether a wide band is granular or merely a few events.
-
----
-
-## `test_alignment_covariance.py` — Test 3 bis, the alignment in kilometres
-
-Gate for `Cov_rho(log T, d)`, the rate the `Equal comparative advantage` counterfactual integrates. It
-exists because the section had none: `alignment_frame` was deleted with the
-comparative-advantage section while Test 3 bis kept calling it, so the cell raised
-`NameError` at run time with nothing to catch it. Gate 1 is that regression — the cell must
-define its own `alignment_frame` and `_buyer_weights`, and the helper must be byte-identical
-to Test 8's copy, since two copies are only safe while they agree.
-
-```bash
-python test/test_alignment_covariance.py
-```
-
-Needs `numpy`, `pandas`, `matplotlib` and `scipy`; no data, no Julia. Six gates. The
-covariance is reproduced from a RAW-moment route (`E[xd] - E[x]E[d]`), algebraically
-distinct from the centred form the code evaluates, so a sign or weighting slip cannot
-cancel out; `Cov(log d, d) > 0` everywhere (two increasing functions of the same variable —
-a check, not a finding); a planted ALIGNED geometry comes out negative at the median while
-an orthogonal one does not, with the per-buyer sign flip the aggregate hides left visible
-rather than asserted away; and the buyer aggregation is the spend-weighted mean of its
-sectors, refusing both a missing parquet and a parquet whose region index does not line up.
 
 ---
 
