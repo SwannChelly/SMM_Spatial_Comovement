@@ -94,9 +94,7 @@ only exact check on the port, so run it after any change to either implementatio
 
 ```python
 import utils
-d = utils.load_granular_data("aero", mu=2, base="..", profile_T=True, ca_level="aa",
-                             granular=True, relax_n_lo=True, optimizer="pso",
-                             parts=("core", "firm"))
+d = utils.load_granular_data("aero", mu=2, base="..", parts=("core", "firm"))
 utils.check_against_julia(d)          # needs suppliers.parquet AND post_hoc_u.npy
 ```
 

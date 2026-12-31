@@ -19,13 +19,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-import matplotlib.patheffects as pe
 
 from utils import (
     CF_COLORS, CF_REGIMES, NU_ACROSS_DEFAULT, _as_ze_string, _despine, _downstream_ze_index, _region_labels,
-    annotate_right_margin, fs, get_figsize, label_rows, legend_below_xaxis, log_tau, pct, plot_zone_rows,
-    reference_color, run_title, save_figure, sector_spending, sim_color, sourcing_geometry, tau_log_knots,
-    toulouse_color, unpack_estimated_T, zone_names,
+    fs, get_figsize, label_rows, legend_below_xaxis, log_tau, pct, reference_color, run_title, save_figure,
+    sector_spending, sim_color, sourcing_geometry, tau_log_knots, toulouse_color, unpack_estimated_T, zone_names,
 )
 
 
@@ -61,9 +59,10 @@ AMPLIFICATION_RADIUS_KM = 100      # the paper's Figure 6; 200 etc. are just as 
 # cell's `AMPLIFICATION_RADII`, so re-running that cell cannot clobber an edit here
 # and the section still runs when only the definition cells have been executed.
 _DEFAULT_RADII = (AMPLIFICATION_RADIUS_KM, 200)
+PROFILE_RADII = (25, 50, 75, 100, 150, 200, 300, 500)      # the points of the curve L_r(d)
 
 
-def build_diffusion_frame(data, value_col="share", per_replication=False):
+def build_diffusion_frame(data):
     """
     One row per (shocked downstream region, upstream cell): the upstream sales that
     one euro spent in the downstream region generates there, and the distance
@@ -79,48 +78,32 @@ def build_diffusion_frame(data, value_col="share", per_replication=False):
         raise FileNotFoundError(
             f"no suppliers.parquet under {data['folder']}/{data.get('step_dir','<step>')}/ "
             f"or {data['folder']}/ — main.jl writes one per estimate in its post-hoc block.")
-    if value_col not in suppliers.columns:
-        raise KeyError(f"`{value_col}` is not a column of suppliers.parquet "
-                       f"({list(suppliers.columns)}).")
 
     R = data["R"]
     distances = np.load(data["input_folder"] / "distances.npy")[:R, :R]
 
     # The parquet holds `n_rep` INDEPENDENT realisations of the finite-variety economy
     # (see the section header). Pooling and dividing by `n_rep` gives E[X_lr], on which
-    # D_r -- linear in the euros -- is the exact expectation. `per_replication=True`
-    # keeps the realisations apart instead, which is what the dispersion needs.
+    # D_r -- linear in the euros -- is the exact expectation.
     keys = ["ze2010_downstream", "ze2010"]
-    has_rep = "replication" in suppliers.columns
-    n_rep = int(suppliers["replication"].nunique()) if has_rep else 1
-    if per_replication and has_rep:
-        keys = ["replication"] + keys
-        scale = 1.0
-    else:
-        scale = 1.0 / n_rep
+    n_rep = int(suppliers["replication"].nunique()) if "replication" in suppliers.columns else 1
     sales_by_pair = (suppliers.groupby(keys, as_index=False)
-              .agg(upstream_sales=(value_col, "sum"),
-                   n_links=(value_col, "size")))
-    sales_by_pair["upstream_sales"] *= scale
-    sales_by_pair["n_links"] = sales_by_pair["n_links"] * scale
-    shocked = np.sort(suppliers["ze2010_downstream"].unique())
+                     .agg(upstream_sales=("share", "sum"), n_links=("share", "size")))
+    sales_by_pair[["upstream_sales", "n_links"]] *= 1.0 / n_rep
 
-    levels = ([np.sort(suppliers["replication"].unique())] if keys[0] == "replication" else []) \
-        + [shocked, np.arange(1, R + 1)]
-    grid = pd.MultiIndex.from_product(levels, names=keys).to_frame(index=False)
+    shocked = np.sort(suppliers["ze2010_downstream"].unique())
+    grid = pd.MultiIndex.from_product([shocked, np.arange(1, R + 1)], names=keys).to_frame(index=False)
     df = grid.merge(sales_by_pair, on=keys, how="left").fillna(
         {"upstream_sales": 0.0, "n_links": 0})
     df["distance"] = distances[df["ze2010"].to_numpy() - 1, df["ze2010_downstream"].to_numpy() - 1]
 
     region_labels = _region_labels(data)
-    df = (df.merge(region_labels.rename(columns={"index": "ze2010", "ze2010": "ze_code",
-                                       "ze2010_name": "ze_name"}), on="ze2010")
-            .merge(region_labels.rename(columns={"index": "ze2010_downstream",
-                                       "ze2010": "shocked_code",
-                                       "ze2010_name": "shocked_name"}),
-                   on="ze2010_downstream"))
-    df["value_col"] = value_col
-    return df
+    return (df.merge(region_labels.rename(columns={"index": "ze2010", "ze2010": "ze_code",
+                                                   "ze2010_name": "ze_name"}), on="ze2010")
+              .merge(region_labels.rename(columns={"index": "ze2010_downstream",
+                                                   "ze2010": "shocked_code",
+                                                   "ze2010_name": "shocked_name"}),
+                     on="ze2010_downstream"))
 
 
 def _sales_within(diffusion, radius, zones):
@@ -129,8 +112,7 @@ def _sales_within(diffusion, radius, zones):
     return near.reindex(zones).fillna(0.0)
 
 
-def amplification_summary(data, radii=(AMPLIFICATION_RADIUS_KM,), value_col="share",
-                          diffusion=None):
+def amplification_summary(data, radii=(AMPLIFICATION_RADIUS_KM,), diffusion=None):
     """
     One row per shocked downstream region: the amplification coefficient
     `D_r - 1 = sum_l X_lr` (column `amplification`, equal to `upstream_sales`) and the
@@ -138,7 +120,7 @@ def amplification_summary(data, radii=(AMPLIFICATION_RADIUS_KM,), value_col="sha
 
     `radii` is a tuple, so 100 km and 200 km (or any other) come out of one pass.
     """
-    df = build_diffusion_frame(data, value_col) if diffusion is None else diffusion
+    df = build_diffusion_frame(data) if diffusion is None else diffusion
     upstream_total = df.groupby("ze2010_downstream")["upstream_sales"].sum()
     summary = pd.DataFrame({
         "region": df.groupby("ze2010_downstream")["shocked_name"].first(),
@@ -152,23 +134,20 @@ def amplification_summary(data, radii=(AMPLIFICATION_RADIUS_KM,), value_col="sha
     for radius in radii:
         summary[f"share_within_{int(radius)}km"] = (_sales_within(df, radius, summary.index)
                                                     / upstream_total.replace(0, np.nan))
-    summary.attrs["value_col"] = value_col
-    summary.attrs["radii"] = tuple(radii)
     return summary.sort_values("amplification", ascending=False)
 
 
-def local_share_profile(data, radii=(25, 50, 75, 100, 150, 200, 300, 500),
-                        value_col="share", diffusion=None):
+def local_share_profile(data, diffusion=None):
     """
-    The share within `d` as a FUNCTION of `d`: the mean across shocked regions, its
-    interquartile band, and the sales-weighted mean. The single 100 km number of
+    The share within `d` as a FUNCTION of `d` (`PROFILE_RADII`): the mean across shocked
+    regions, its interquartile band, and the sales-weighted mean. The single 100 km number of
     Figure 6 is one point on this curve, and the curve says whether that number is a
     knife edge or a plateau.
     """
-    df = build_diffusion_frame(data, value_col) if diffusion is None else diffusion
+    df = build_diffusion_frame(data) if diffusion is None else diffusion
     upstream_total = df.groupby("ze2010_downstream")["upstream_sales"].sum()
     rows = []
-    for radius in radii:
+    for radius in PROFILE_RADII:
         near = _sales_within(df, radius, upstream_total.index)
         local_share = (near / upstream_total.replace(0, np.nan)).dropna()
         rows.append({"radius_km": radius, "mean": local_share.mean(), "median": local_share.median(),
@@ -186,8 +165,7 @@ def local_share_profile(data, radii=(25, 50, 75, 100, 150, 200, 300, 500),
 # builds them.
 
 
-def counterfactual_diffusion_frame(data, alpha=None, equalise_T=False,
-                                   value_col="share", diffusion=None, verbose=True):
+def counterfactual_diffusion_frame(data, alpha=None, equalise_T=False, diffusion=None, verbose=True):
     """
     ONE CHANNEL of a counterfactual, not the counterfactual: the upstream euros
     REALLOCATED across cells at a FIXED upstream spend,
@@ -204,12 +182,11 @@ def counterfactual_diffusion_frame(data, alpha=None, equalise_T=False,
     modelled cell, whereas the parquet is a finite-variety draw concentrated on the cells
     that won. It, and not the realised frame, is the baseline of the other regimes.
     """
-    base = (build_diffusion_frame(data, value_col) if diffusion is None
-            else diffusion).copy()
+    base = build_diffusion_frame(data) if diffusion is None else diffusion
     geometry = sourcing_geometry(data, alpha=alpha, equalise_T=equalise_T)
     col_of_rd = {int(zone): buyer_column for buyer_column, zone in enumerate(geometry["downstream"])}
     # Averaged over the realisations, as the euros of the base frame are: `D_r` is linear in them.
-    spend = sector_spending(data, value_col)
+    spend = sector_spending(data)
 
     R = data["R"]
     X_lr = np.zeros((R, R))                      # [upstream region, shocked region], 0-based
@@ -227,41 +204,34 @@ def counterfactual_diffusion_frame(data, alpha=None, equalise_T=False,
               f"cells or no downstream column and were dropped "
               f"({lost:.3g} of upstream sales): {[(r, s) for r, s, _ in dropped[:4]]}")
 
-    frame = base.drop(columns=[c for c in ("upstream_sales", "n_links") if c in base.columns])
+    frame = base.drop(columns=["upstream_sales", "n_links"])
     frame["upstream_sales"] = X_lr[frame["ze2010"].to_numpy() - 1,
                               frame["ze2010_downstream"].to_numpy() - 1]
     frame["n_links"] = np.nan       # a closed-form allocation has no realised linkages
-    no_tau = alpha is not None and bool(np.all(np.asarray(alpha, dtype=float) == 0))
-    frame.attrs["regime"] = ("alpha=0 " if no_tau else "") + ("T equalised" if equalise_T else "")
-    frame.attrs["value_col"] = value_col
     return frame
 
 
-def counterfactual_frames(data, regimes=CF_REGIMES, value_col="share", diffusion=None,
-                          verbose=True):
+def counterfactual_frames(data, diffusion=None, verbose=True):
     """One reallocated diffusion frame per regime, built once off a shared base frame."""
-    base = build_diffusion_frame(data, value_col) if diffusion is None else diffusion
-    return {label: counterfactual_diffusion_frame(data, value_col=value_col,
-                                                  diffusion=base, verbose=verbose, **kw)
-            for label, kw in regimes.items()}
+    base = build_diffusion_frame(data) if diffusion is None else diffusion
+    return {regime: counterfactual_diffusion_frame(data, diffusion=base, verbose=verbose, **regime_options)
+            for regime, regime_options in CF_REGIMES.items()}
 
 
-def simulated_frames(economies, value_col="share"):
+def simulated_frames(economies):
     """`{regime: diffusion frame}` from the SIMULATED economies.
 
     A drop-in replacement for `counterfactual_frames` wherever the full response is
-    wanted rather than the geography channel alone: every consumer that takes `frames=`
-    (`counterfactual_amplification`, the figures) then reads an economy in which the
-    intermediate expenditure share and the sector mix have responded, not one in which
-    they were pinned at the estimate.
+    wanted rather than the geography channel alone: `counterfactual_amplification(frames=)`
+    then reads an economy in which the intermediate expenditure share and the sector mix
+    have responded, not one in which they were pinned at the estimate.
     """
     economies = {regime: ({**entry[1], "economy": entry[0]} if isinstance(entry, tuple) else entry)
                  for regime, entry in economies.items()}
-    return {regime: build_diffusion_frame(data_like, value_col) for regime, data_like in economies.items()}
+    return {regime: build_diffusion_frame(data_like) for regime, data_like in economies.items()}
 
 
-def counterfactual_amplification(data, regimes=CF_REGIMES, radii=None, value_col="share",
-                                 frames=None, diffusion=None, verbose=True):
+def counterfactual_amplification(data, radii=_DEFAULT_RADII, frames=None, diffusion=None, verbose=True):
     """
     One row per (shocked region, regime): the amplification coefficient, the share of
     upstream sales within each radius, and the mean distance those sales travel.
@@ -271,14 +241,9 @@ def counterfactual_amplification(data, regimes=CF_REGIMES, radii=None, value_col
     drawn at the same seed, and it measured 0.00 against "Both forces" on D_r, on every
     distance quantile and on the local share.
     """
-    radii = _DEFAULT_RADII if radii is None else tuple(radii)
-    base = build_diffusion_frame(data, value_col) if diffusion is None else diffusion
-    frames = (counterfactual_frames(data, regimes=regimes, value_col=value_col,
-                                    diffusion=base, verbose=verbose)
-              if frames is None else frames)
+    frames = counterfactual_frames(data, diffusion=diffusion, verbose=verbose) if frames is None else frames
 
-    rows = {regime: amplification_summary(data, radii=radii, value_col=value_col,
-                                       diffusion=frame) for regime, frame in frames.items()}
+    rows = {regime: amplification_summary(data, radii=radii, diffusion=frame) for regime, frame in frames.items()}
     detail = pd.concat([s.assign(regime=regime) for regime, s in rows.items()])
     detail["regime"] = pd.Categorical(detail["regime"], categories=list(rows), ordered=True)
     detail = detail.reset_index().set_index(["ze2010_downstream", "regime"]).sort_index()
@@ -359,17 +324,16 @@ def _regime_profile(data, geometry, mix, radii):
 # ============================================================================
 
 
-def plot_amplification_by_industry(summaries, named_zones=("Île-de-France", "Toulouse"), figsize=None,
-                                   save_to=None):
+def plot_amplification_by_industry(summaries, save_to=None):
     """
     Figure 6 of the paper: D_r - 1 of every downstream zone, both industries on one axis.
 
     `summaries` is `{industry name: table of amplification_summary}`, drawn from top to bottom. One dot
     per zone, a vertical tick at the industry's unweighted mean. Named: the lowest and the highest zone
-    of each industry (above the dots) and `named_zones` when they are downstream zones (below).
+    of each industry (above the dots), Île-de-France and Toulouse when they are downstream zones (below).
     """
     fig_width, _ = get_figsize()
-    fig, ax = plt.subplots(figsize=figsize or (fig_width, 0.6 + 1.0 * len(summaries)))
+    fig, ax = plt.subplots(figsize=(fig_width, 0.6 + 1.0 * len(summaries)))
     rows = range(len(summaries) - 1, -1, -1)
     for row, (industry_name, summary) in zip(rows, summaries.items()):
         zones = summary.assign(region=summary["region"].astype(str).map(
@@ -381,7 +345,7 @@ def plot_amplification_by_industry(summaries, named_zones=("Île-de-France", "To
                    alpha=0.45, edgecolor="white", linewidth=0.6, zorder=2)
         ax.vlines(mean, row - 0.17, row + 0.17, color="black", linewidth=1.6, zorder=3)
         extremes = zones.iloc[[0, -1]]
-        others = zones[zones["region"].isin(named_zones) & ~zones.index.isin(extremes.index)]
+        others = zones[zones["region"].isin(("Île-de-France", "Toulouse")) & ~zones.index.isin(extremes.index)]
         for named, side in ((extremes, 1), (others, -1)):
             for zone in named.itertuples():
                 ax.annotate(zone.region, (zone.amplification, row + 0.09 * side),
@@ -423,7 +387,7 @@ def plot_amplification_by_industry(summaries, named_zones=("Île-de-France", "To
 # the closed form sum_s sigma_rs f_rs: the realised mix sigma_rs and the realised import
 # indicators are drawn together.
 
-def import_share_distribution(data, quantiles=(0.025, 0.10, 0.50, 0.90, 0.975)):
+def import_share_distribution(data):
     """
     The import share F_r of each downstream zone's intermediate bill, economy by economy.
 
@@ -435,7 +399,7 @@ def import_share_distribution(data, quantiles=(0.025, 0.10, 0.50, 0.90, 0.975)):
              `D_no_leak` = 1 + s^I_r, the formula that counts imports as French sales;
       table  one row per buyer (index `ze2010_downstream`, the model's 1-based ZE): the
              closed form `F_closed` = sum_s sigma_rs f_rs (sigma_rs averaged over the
-             economies), the mean, sd and `quantiles` of the realised F_r, the means of
+             economies), the mean, sd and quantiles (2.5, 10, 50, 90, 97.5) of the realised F_r, the means of
              s^I_r, D_r and D_no_leak, and `overstatement` = mean of s^I_r F_r, the euros
              the leak-free formula wrongly attributes to French suppliers.
     `table.attrs["f_rs"]` is the (sector x buyer) matrix of f_rs behind F_closed.
@@ -470,7 +434,7 @@ def import_share_distribution(data, quantiles=(0.025, 0.10, 0.50, 0.90, 0.975)):
 
     table = pd.DataFrame({"F_closed": F_closed, "F_mean": np.nanmean(F_r, axis=0),
                           "F_sd": np.nanstd(F_r, axis=0, ddof=1)}, index=pd.Index(buyers, name="ze2010_downstream"))
-    for q in quantiles:
+    for q in (0.025, 0.10, 0.50, 0.90, 0.975):
         table[f"F_q{100 * q:g}"] = np.nanquantile(F_r, q, axis=0)
     table["s_I"] = intermediate_share.mean(axis=0)
     table["D_r"] = value["D_r"].mean(axis=0)
@@ -484,16 +448,16 @@ def import_share_distribution(data, quantiles=(0.025, 0.10, 0.50, 0.90, 0.975)):
     return table, draws
 
 
-def plot_import_share_distribution(data, table=None, draws=None, figsize=None, save_to=None):
+def plot_import_share_distribution(data, table=None, save_to=None):
     """
     F_r by downstream zone: the distribution across the simulated economies (box: 10-90%,
     whiskers: 2.5-97.5%, dot: median) and the closed form sum_s sigma_rs f_rs (open
     diamond). Zones are sorted by the closed form.
     """
-    if table is None or draws is None:
-        table, draws = import_share_distribution(data)
+    if table is None:
+        table, _ = import_share_distribution(data)
     order = table.sort_values("F_closed")
-    fig, ax = plt.subplots(figsize=figsize or (8, max(3.0, 0.30 * len(order))))
+    fig, ax = plt.subplots(figsize=(8, max(3.0, 0.30 * len(order))))
     y = np.arange(len(order))
     ax.hlines(y, order["F_q2.5"], order["F_q97.5"], color=sim_color, lw=1.0)
     ax.hlines(y, order["F_q10"], order["F_q90"], color=sim_color, lw=6.0, alpha=0.45,
@@ -530,13 +494,12 @@ def plot_import_share_distribution(data, table=None, draws=None, figsize=None, s
 # log_access_r = sum_s sigma_rs log Phi^dom_rs (sigma_rs the sector mix of the bill):
 # with Phi^F_s common to every buyer it is the only regional variable of the model.
 
-def amplification_channels(data, weights=None, table=None, draws=None):
+def amplification_channels(data):
     """
     The domestic amplification D_r split into its cost-share and leakage channels.
 
-    `data` is one regime's entry of `utils.reporting_data`. `weights` (one per buyer, in
-    the value block's buyer order) weight the cross-zone means and moments; None is
-    unweighted. Returns one row per buyer (index `ze2010_downstream`):
+    `data` is one regime's entry of `utils.reporting_data`. The cross-zone means and moments
+    are unweighted. Returns one row per buyer (index `ze2010_downstream`):
 
       log_D_minus_1, log_s_I, log_1_minus_F   means over the economies (exact sum);
       dev_total, dev_cost_share, dev_leakage   deviations from the cross-zone mean
@@ -549,8 +512,7 @@ def amplification_channels(data, weights=None, table=None, draws=None):
     correlation, the sd that log(D_r - 1) would have without the offset
     (sqrt(var_cost + var_leak)), and the cross-zone slopes of each channel on log_access.
     """
-    if table is None or draws is None:
-        table, draws = import_share_distribution(data)
+    table, draws = import_share_distribution(data)
     # log(D_r - 1) is taken as the sum of the two channels: D_r - 1 = s^I - M_r cancels
     # when F_r is near one, so the direct log is the LESS precise of the two (equal up to
     # rounding, see the gate in test_modules.py)
@@ -562,7 +524,6 @@ def amplification_channels(data, weights=None, table=None, draws=None):
     draws["log_D_minus_1"] = draws["log_s_I"] + draws["log_1_minus_F"]
     channels = (draws.groupby("ze2010_downstream", sort=False)[["log_D_minus_1", "log_s_I", "log_1_minus_F"]]
                 .mean().reindex(table.index))
-    buyers = table.index.to_numpy()
 
     # the buyer's access to French cells, in the sector mix of its bill
     economy, geometry = data["economy"], sourcing_geometry(data)
@@ -572,10 +533,9 @@ def amplification_channels(data, weights=None, table=None, draws=None):
         log_phi_dom[int(s)] = np.log(np.maximum(sector["phi_dom"], 1e-300))
     log_access = (sigma_rs * log_phi_dom).sum(axis=0) / sigma_rs.sum(axis=0)
 
-    w = np.ones(buyers.size) if weights is None else np.asarray(weights, float)
-    w = w / w.sum()
-    mean = lambda x: float(w @ x)
-    cov = lambda x, y: float(w @ ((x - mean(x)) * (y - mean(y))))
+    zone_weight = np.full(len(table), 1.0 / len(table))
+    mean = lambda x: float(zone_weight @ x)
+    cov = lambda x, y: float(zone_weight @ ((x - mean(x)) * (y - mean(y))))
 
     y, cost, leak = (channels[c].to_numpy() for c in ("log_D_minus_1", "log_s_I", "log_1_minus_F"))
     access = log_access - mean(log_access)
@@ -598,7 +558,7 @@ def amplification_channels(data, weights=None, table=None, draws=None):
         "sd_without_offset": np.sqrt(cov(cost, cost) + cov(leak, leak)),
         "slope_cost_share_on_access": cov(cost, access) / var_access if var_access > 0 else np.nan,
         "slope_leakage_on_access": cov(leak, access) / var_access if var_access > 0 else np.nan,
-        "weighted": weights is not None, "dropped_economies": int((~usable).sum())})
+        "dropped_economies": int((~usable).sum())})
     return out
 
 
@@ -613,7 +573,7 @@ def amplification_channels_report(channels, industry=""):
           f"leakage {a['slope_leakage_on_access']:+.3f}")
 
 
-def plot_amplification_channels(data, channels=None, figsize=None, save_to=None):
+def plot_amplification_channels(data, channels=None, save_to=None):
     """
     Each zone's deviation of D_r from the cross-zone mean, in points of D_r, split into the
     cost-share channel and the leakage channel (bars) with their sum (dot). Sorted by the sum.
@@ -622,7 +582,7 @@ def plot_amplification_channels(data, channels=None, figsize=None, save_to=None)
         channels = amplification_channels(data)
     order = channels.sort_values("dev_total")
     total = order["pts_cost_share"] + order["pts_leakage"]
-    fig, ax = plt.subplots(figsize=figsize or (8, max(3.0, 0.30 * len(order))))
+    fig, ax = plt.subplots(figsize=(8, max(3.0, 0.30 * len(order))))
     y = np.arange(len(order))
     ax.barh(y - 0.18, order["pts_cost_share"], height=0.36, color=sim_color,
             label=r"Cost share $s^I_r$")
@@ -655,9 +615,7 @@ def _ring_colors(n):
     return [toulouse_color] + rings
 
 
-def plot_local_share(data, radii=None, value_col="share", summary=None, radius_km=None,
-                     sort_by=None, order=None, xmax=None, ax=None, figsize=None,
-                     save_to=None, title=None):
+def plot_local_share(data, radii=_DEFAULT_RADII, summary=None, save_to=None):
     """
     Bottom panel of Figure 6, with every radius on the SAME bar.
 
@@ -667,30 +625,19 @@ def plot_local_share(data, radii=None, value_col="share", summary=None, radius_k
     painted over it, all fully opaque — one bar says "this much stays within 100 km, and
     this much more is picked up by going out to 200 km", which is what the nesting
     means. Regions are sorted by the headline (smallest) radius, so the inner segments
-    form a staircase and the blue extensions are read against it. `sort_by` defaults to
-    that radius rather than to a hard-coded column name: the section's radii are a free
-    parameter (`AMPLIFICATION_RADII`), and a default naming one of them turned any other
-    choice into a `KeyError` on a column the caller had never asked for.
-
-    `xmax` pins the axis. Left to itself it tracks the widest bar, which uses the panel
-    but gives the two industries different scales; pass the same number to both when the
-    figures are to be compared side by side.
+    form a staircase and the blue extensions are read against it.
     """
-    if radii is None:
-        radii = (radius_km,) if radius_km is not None else _DEFAULT_RADII
-    radii = tuple(sorted({float(r) for r in np.atleast_1d(radii)}))
+    radii = tuple(sorted({float(radius) for radius in radii}))
     cols = [f"share_within_{int(r)}km" for r in radii]
 
-    s = (amplification_summary(data, radii=radii, value_col=value_col)
-         if summary is None else summary)
+    s = amplification_summary(data, radii=radii) if summary is None else summary
     missing = [column for column in cols if column not in s.columns]
     if missing:
         raise KeyError(f"{missing} not in the summary — pass `radii={radii}` to "
                        "amplification_summary, or let this function build it.")
-    s = s.reindex(order) if order is not None else s.sort_values(sort_by or cols[0])
+    s = s.sort_values(cols[0])
 
-    if ax is None:
-        _, ax = plt.subplots(figsize=figsize or (8, max(3.0, 0.28 * len(s))))
+    fig, ax = plt.subplots(figsize=(8, max(3.0, 0.28 * len(s))))
     colors = _ring_colors(len(radii))
     y = np.arange(len(s))
     handles = []
@@ -702,9 +649,9 @@ def plot_local_share(data, radii=None, value_col="share", summary=None, radius_k
     label_rows(ax, s["region"])
     ax.set_ylim(-0.7, len(s) - 0.3)
     # no bar comes near 1, and a mostly empty panel is harder to read, not more honest:
-    # the axis tracks the widest bar unless `xmax` pins it
+    # the axis tracks the widest bar
     widest_share = float(s[cols[-1]].max())
-    ax.set_xlim(0, xmax if xmax is not None else max(0.1, np.ceil(widest_share * 20) / 20 + 0.05))
+    ax.set_xlim(0, max(0.1, np.ceil(widest_share * 20) / 20 + 0.05))
     # the means ride on the x label: inside the panel they would sooner or later land on
     # a bar, and in the title they would run into the legend
     ax.set_xlabel("Share of the upstream sales a shock generates\n"
@@ -715,10 +662,10 @@ def plot_local_share(data, radii=None, value_col="share", summary=None, radius_k
     # inside the plot it can occupy without covering the regions it explains
     ax.legend(handles=handles[::-1], frameon=False, fontsize=fs(9), ncol=len(radii),
               loc="lower left", bbox_to_anchor=(0.0, 1.005))
-    ax.set_title(title or run_title(data), fontsize=fs(10), loc="right")
+    ax.set_title(run_title(data), fontsize=fs(10), loc="right")
     _despine(ax)
-    ax.figure.tight_layout()
-    save_figure(ax.figure, save_to)
+    fig.tight_layout()
+    save_figure(fig, save_to)
     return ax
 
 
@@ -734,28 +681,24 @@ LOCAL_SHARE_MAP_VLIM = (0.0, 0.45)
 LOCAL_SHARE_MAP_VLIM_WIDE = (0.0, 0.60)   # the same scale, pinned for the 200 km map
 
 
-def plot_local_share_map(data, radius_km=None, value_col="share", summary=None,
-                         diffusion=None, vlim=LOCAL_SHARE_MAP_VLIM, cmap="viridis",
-                         n_label=0, missing_color="0.88", ax=None, figsize=None,
-                         save_to=None, title=None, cbar=True):
+def plot_local_share_map(data, radius_km=AMPLIFICATION_RADIUS_KM, summary=None, vlim=LOCAL_SHARE_MAP_VLIM,
+                         save_to=None):
     """
     $L_r(d)$ on the map: every SHOCKED downstream commuting zone coloured by the share
     of the upstream sales its own shock keeps within `radius_km`.
 
     Only downstream zones carry a value — the object is indexed by where the shock
-    STARTS, not by where the euros land — so every other zone is drawn in
-    `missing_color`. That is not missing data: those zones host no downstream producer
-    and there is no shock to originate there.
+    STARTS, not by where the euros land — so every other zone is drawn in grey. That is not
+    missing data: those zones host no downstream producer and there is no shock to
+    originate there.
 
     `vlim` pins the colour scale so the two industries are comparable; a value outside
     it would be clipped, so an exceedance is reported rather than silently flattened.
 
-    `n_label` names that many of the most local zones on the map. It defaults to ZERO:
-    the figure's content is the SHAPE of the colour field — a couple of bright hubs
-    against a dark ground, or an even mid-tone corridor — and a name pinned to the
-    brightest patch pulls the eye to one zone and invites the pair to be read as a
-    ranking of places rather than as two geographies. The zones that matter are named in
-    the text, where they can be given their number.
+    No zone is named: the figure's content is the SHAPE of the colour field — a couple of
+    bright hubs against a dark ground, or an even mid-tone corridor — and a name pinned to
+    the brightest patch would invite the pair to be read as a ranking of places. The zones
+    that matter are named in the text, where they can be given their number.
     """
     france = data.get("france")
     # a GeoDataFrame, not merely a table of codes: the loader leaves `france` at None
@@ -766,10 +709,7 @@ def plot_local_share_map(data, radius_km=None, value_col="share", summary=None,
             "no commuting-zone GEOMETRY in `data['france']` (france.gpkg missing, or "
             "geopandas is not installed) — the map cannot be drawn.")
 
-    radius_km = _DEFAULT_RADII[0] if radius_km is None else radius_km
-    s = (amplification_summary(data, radii=(radius_km,), value_col=value_col,
-                               diffusion=diffusion)
-         if summary is None else summary).copy()
+    s = (amplification_summary(data, radii=(radius_km,)) if summary is None else summary).copy()
     share_column = f"share_within_{int(radius_km)}km"
     if share_column not in s.columns:
         raise KeyError(f"{share_column} is not in the summary — pass `radii=({radius_km},)` to "
@@ -788,56 +728,41 @@ def plot_local_share_map(data, radius_km=None, value_col="share", summary=None,
         raise ValueError("no shocked commuting zone matched france.gpkg on `ze2010` — "
                          "the codes are formatted differently on the two sides.")
 
-    vmin, vmax = (float(shocked[share_column].min()), float(shocked[share_column].max())) if vlim is None \
-        else (float(vlim[0]), float(vlim[1]))
+    vmin, vmax = vlim
     over = shocked.loc[shocked[share_column] > vmax, "region"]
     if len(over):
         print(f"  [map] {len(over)} zone(s) above the pinned vmax = {vmax:g} and so "
               f"clipped: {', '.join(map(str, over))} — widen LOCAL_SHARE_MAP_VLIM.")
     norm = plt.Normalize(vmin=vmin, vmax=vmax)
 
-    if ax is None:
-        _, ax = plt.subplots(figsize=figsize or get_figsize(width_fraction=0.5, height_fraction=1.0))
-    zones[zones[share_column].isna()].plot(facecolor=missing_color, ax=ax, edgecolor="white",
-                              linewidth=0.25)
-    shocked.plot(column=share_column, ax=ax, norm=norm, cmap=cmap, edgecolor="black",
+    fig, ax = plt.subplots(figsize=get_figsize(width_fraction=0.5, height_fraction=1.0))
+    zones[zones[share_column].isna()].plot(facecolor="0.88", ax=ax, edgecolor="white", linewidth=0.25)
+    shocked.plot(column=share_column, ax=ax, norm=norm, cmap="viridis", edgecolor="black",
                  linewidth=0.35)
-
-    for _, zone_row in shocked.nlargest(n_label, share_column).iterrows() if n_label else ():
-        label_point = zone_row.geometry.representative_point()
-        ax.annotate(str(zone_row["region"]), (label_point.x, label_point.y), fontsize=fs(8), xytext=(6, 4),
-                    textcoords="offset points", color="black",
-                    path_effects=[pe.withStroke(linewidth=2.0, foreground="white")])
 
     ax.set_xlim(-5, 10)
     ax.set_ylim(42, 52)
     ax.set_axis_off()
-    if title is not None:
-        ax.set_title(title, fontsize=fs(11))
-    if cbar:
-        scalar_mappable = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
-        scalar_mappable.set_array([])
-        colorbar = ax.figure.colorbar(scalar_mappable, ax=ax, orientation="horizontal", fraction=0.035,
-                                pad=0.02, aspect=35)
-        colorbar.set_label(f"Share of upstream sales within {radius_km:g} km", fontsize=fs(9))
-        colorbar.ax.tick_params(labelsize=fs(8))
-        colorbar.minorticks_off()
-    ax.figure.tight_layout()
-    save_figure(ax.figure, save_to)
+    scalar_mappable = plt.cm.ScalarMappable(cmap="viridis", norm=norm)
+    scalar_mappable.set_array([])
+    colorbar = fig.colorbar(scalar_mappable, ax=ax, orientation="horizontal", fraction=0.035,
+                            pad=0.02, aspect=35)
+    colorbar.set_label(f"Share of upstream sales within {radius_km:g} km", fontsize=fs(9))
+    colorbar.ax.tick_params(labelsize=fs(8))
+    colorbar.minorticks_off()
+    fig.tight_layout()
+    save_figure(fig, save_to)
     return ax
 
 
-def plot_local_share_profile(data, radii=(25, 50, 75, 100, 150, 200, 300, 500),
-                             mark=(AMPLIFICATION_RADIUS_KM,), value_col="share",
-                             profile=None, figsize=None, save_to=None):
+def plot_local_share_profile(data, mark=(AMPLIFICATION_RADIUS_KM,), profile=None, save_to=None):
     """
     The share within `d` against `d`: the median across shocked regions with its
     interquartile band, and the sales-weighted mean. Shows whether the headline
     number is robust to the radius or sits on a steep part of the curve.
     """
-    profile_table = (local_share_profile(data, radii=radii, value_col=value_col)
-         if profile is None else profile)
-    fig, ax = plt.subplots(figsize=figsize or get_figsize(width_fraction=0.8, height_fraction=0.6))
+    profile_table = local_share_profile(data) if profile is None else profile
+    fig, ax = plt.subplots(figsize=get_figsize(width_fraction=0.8, height_fraction=0.6))
     ax.fill_between(profile_table.index, profile_table["p25"], profile_table["p75"], color=sim_color, alpha=0.20,
                     label="interquartile range across regions")
     ax.plot(profile_table.index, profile_table["median"], marker="o", color=sim_color, label="median region")
@@ -858,85 +783,7 @@ def plot_local_share_profile(data, radii=(25, 50, 75, 100, 150, 200, 300, 500),
     return ax
 
 
-def plot_counterfactual_distance(data, regimes=CF_REGIMES, value_col="share",
-                                 detail=None, frames=None, diffusion=None,
-                                 units="pct", baseline="Both forces",
-                                 kind="bar", annotate_km=True, xmin=None, xmax=None,
-                                 figsize=None, save_to=None):
-    """
-    The average sourcing distance `d_r` of each shocked region, one mark per regime,
-    regions ordered by the realised local share (the order of `plot_local_share`, so the
-    two read together).
-
-    `units` is the design decision, and it is the one that makes the figure readable.
-    Every `d_r` sits between roughly 250 and 450 km, so in KILOMETRES the entire
-    counterfactual lives in the last sixth of the axis and the eye reads the LEVEL of
-    the sourcing distance -- which is common across regions and carries no information --
-    rather than its MOVEMENT, which is the whole content. `units="pct"` (the default)
-    therefore plots each regime as a percentage deviation from `baseline` ("Both forces",
-    the estimated economy), so the origin IS the baseline: a bar's length is then the
-    effect itself, read against a zero that means something, and the honest-zero
-    objection that forced `kind="point"` in kilometres no longer applies. The level is
-    not thrown away -- with `annotate_km=True` each row carries its baseline `d_r` in
-    kilometres at the right margin, so the percentage can be converted back to a
-    distance buyer by buyer. `units="km"` keeps the original levels figure.
-
-    `kind` still switches bars (length from the origin) against points joined by a rule
-    (position only, so a cropped window is legitimate). In percentage units the baseline
-    regime is exactly zero by construction and is drawn as the zero rule, not as a
-    series.
-    """
-    if kind not in ("bar", "point"):
-        raise ValueError(f"kind must be 'bar' or 'point', got {kind!r}.")
-    if units not in ("pct", "km"):
-        raise ValueError(f"units must be 'pct' or 'km', got {units!r}.")
-    detail_table = (counterfactual_amplification(data, regimes=regimes, value_col=value_col, frames=frames,
-                                                 diffusion=diffusion, verbose=False)
-                    if detail is None else detail)
-
-    wide = detail_table["mean_upstream_distance"].unstack("regime")
-    # ordered by the realised local share, so the panels line up with plot_local_share
-    share_cols = sorted(column for column in detail_table.columns if column.startswith("share_within_"))
-    if share_cols and baseline in wide.columns:
-        order = detail_table[share_cols[0]].unstack("regime")[baseline].sort_values().index
-    else:
-        order = wide.iloc[:, 0].sort_values().index
-    wide = wide.loc[order, [regime for regime in regimes if regime in wide.columns]]
-    names = detail_table["region"].groupby(level="ze2010_downstream").first().reindex(order)
-
-    in_pct = units == "pct"
-    if in_pct:
-        if baseline not in wide.columns:
-            raise KeyError(f"baseline regime {baseline!r} not among {list(wide.columns)}.")
-        base_km = wide[baseline].astype(float)
-        wide = wide.drop(columns=[baseline]).apply(
-            lambda column: 100.0 * (column.astype(float) - base_km) / base_km)
-
-    ax = plot_zone_rows(wide, names,
-                        f"Change in the mean distance travelled by the upstream euro ({pct()} of {baseline})"
-                        if in_pct else "Mean distance travelled by the upstream euro (km)",
-                        kind=kind, zero_rule=in_pct, figsize=figsize)
-    lowest, highest = np.nanmin(wide.to_numpy()), np.nanmax(wide.to_numpy())
-    if xmin is None:
-        xmin = (lowest - 0.05 * (highest - lowest) if kind == "point" else min(0.0, lowest) * 1.05 if in_pct else 0.0)
-    if xmax is None:
-        xmax = highest + 0.05 * (highest - lowest + 1e-9) if in_pct else highest * 1.02
-    ax.set_xlim(xmin, xmax)
-    # the level the percentages are taken against, so the figure never hides the km
-    if in_pct and annotate_km:
-        annotate_right_margin(ax, [f"{km:.0f} km" for km in base_km], f"{baseline}\n(km)")
-    ax.legend(frameon=False, fontsize=fs(9), ncol=min(3, max(wide.shape[1], 1)),
-              loc="lower left", bbox_to_anchor=(0.0, 1.005))
-    _despine(ax)
-    ax.figure.tight_layout()
-    save_figure(ax.figure, save_to)
-    return ax
-
-
-def plot_counterfactual_profile(data, regimes=CF_REGIMES,
-                                radii=(25, 50, 75, 100, 150, 200, 300, 500),
-                                mark=None, value_col="share", frames=None,
-                                diffusion=None, figsize=None, save_to=None):
+def plot_counterfactual_profile(data, mark=_DEFAULT_RADII, diffusion=None, save_to=None):
     """
     The whole curve rather than one radius: $L_r(d)$ against $d$, median across shocked
     regions, one line per regime.
@@ -949,15 +796,11 @@ def plot_counterfactual_profile(data, regimes=CF_REGIMES,
     forces`, comparative advantage is sending the shock further away than proximity alone
     would.
     """
-    mark = _DEFAULT_RADII if mark is None else mark
-    base = build_diffusion_frame(data, value_col) if diffusion is None else diffusion
-    frames = (counterfactual_frames(data, regimes=regimes, value_col=value_col,
-                                    diffusion=base) if frames is None else frames)
+    frames = counterfactual_frames(data, diffusion=diffusion)
 
-    fig, ax = plt.subplots(figsize=figsize or get_figsize(width_fraction=0.8, height_fraction=0.6))
-    curves = {regime: local_share_profile(data, radii=radii, value_col=value_col,
-                                       diffusion=frame) for regime, frame in frames.items()}
-    for regime, profile in curves.items():
+    fig, ax = plt.subplots(figsize=get_figsize(width_fraction=0.8, height_fraction=0.6))
+    for regime, frame in frames.items():
+        profile = local_share_profile(data, diffusion=frame)
         ax.plot(profile.index, profile["median"], marker="o", markersize=4,
                 color=CF_COLORS.get(regime, "0.3"), linewidth=1.6, label=regime)
     for radius_mark in mark:
@@ -974,8 +817,7 @@ def plot_counterfactual_profile(data, regimes=CF_REGIMES,
     return ax
 
 
-def distance_distribution(data, regimes=CF_REGIMES, value_col="share", detail=None,
-                          frames=None, diffusion=None):
+def distance_distribution(data, diffusion=None):
     """
     The mean sourcing distance of each shocked downstream region, regime by regime.
 
@@ -987,15 +829,11 @@ def distance_distribution(data, regimes=CF_REGIMES, value_col="share", detail=No
     a force can shift the whole distribution or only its tail, and the mean alone cannot
     tell the two apart.
     """
-    detail_table = (counterfactual_amplification(data, regimes=regimes, value_col=value_col,
-                                        frames=frames, diffusion=diffusion, verbose=False)
-           if detail is None else detail)
+    detail_table = counterfactual_amplification(data, diffusion=diffusion, verbose=False)
     return detail_table["mean_upstream_distance"].unstack("regime").dropna(how="all")
 
 
-def plot_distance_distribution(data, regimes=CF_REGIMES, value_col="share", detail=None,
-                               frames=None, diffusion=None,
-                               figsize=None, save_to=None):
+def plot_distance_distribution(data, diffusion=None, save_to=None):
     """
     How far the shock travels, and how each force moves that.
 
@@ -1008,9 +846,8 @@ def plot_distance_distribution(data, regimes=CF_REGIMES, value_col="share", deta
     `Both forces` is the estimated economy and the curve the other two are read
     against.
     """
-    dist = distance_distribution(data, regimes=regimes, value_col=value_col, detail=detail,
-                                 frames=frames, diffusion=diffusion)
-    fig, ax = plt.subplots(figsize=figsize or get_figsize(width_fraction=0.8, height_fraction=0.6))
+    dist = distance_distribution(data, diffusion=diffusion)
+    fig, ax = plt.subplots(figsize=get_figsize(width_fraction=0.8, height_fraction=0.6))
     for regime in dist.columns:
         sorted_distance = np.sort(dist[regime].dropna().to_numpy())
         if sorted_distance.size == 0:
@@ -1030,12 +867,10 @@ def plot_distance_distribution(data, regimes=CF_REGIMES, value_col="share", deta
     return ax
 
 
-def plot_distance_histogram(data, regimes=CF_REGIMES, value_col="share", detail=None,
-                            frames=None, diffusion=None,
-                            bins=12, layout="overlay", figsize=None, save_to=None):
+def plot_distance_histogram(data, diffusion=None, save_to=None):
     """
     The density companion of `plot_distance_distribution`: the same `d_r` values, drawn
-    as a histogram rather than a cumulative curve.
+    as a histogram rather than a cumulative curve, with the median of each regime.
 
     The CDF is the better object for reading a SHIFT (two curves, the horizontal gap is
     the effect at every quantile); the histogram is the better object for reading a
@@ -1050,64 +885,39 @@ def plot_distance_histogram(data, regimes=CF_REGIMES, value_col="share", detail=
     drawn as a STEP outline, not filled bars: four filled series overlap and the one
     drawn last wins, which silently hides whichever regime happens to be plotted first.
 
-    `layout="overlay"` puts every regime on one panel (the direct comparison);
-    `layout="panels"` gives each its own row on a shared axis, which is the readable
-    choice when the curves cross. Medians are marked in both.
-
     CAVEAT worth weighing before this replaces the CDF in the paper: there are only as
     many observations as there are shocked commuting zones (of order twenty), so the
-    shape is sensitive to `bins` in a way the CDF is not — the CDF uses every point
-    exactly, a histogram of twenty points does not. Vary `bins` before believing a mode.
+    shape is sensitive to the number of bins in a way the CDF is not — the CDF uses every
+    point exactly, a histogram of twenty points does not.
     """
-    dist = distance_distribution(data, regimes=regimes, value_col=value_col, detail=detail,
-                                 frames=frames, diffusion=diffusion)
-    labels = [c for c in dist.columns if dist[c].notna().any()]
-    if not labels:
+    dist = distance_distribution(data, diffusion=diffusion)
+    regimes = [regime for regime in dist.columns if dist[regime].notna().any()]
+    if not regimes:
         raise ValueError("no regime carries a finite mean sourcing distance.")
-    if layout not in ("overlay", "panels"):
-        raise ValueError(f"layout must be 'overlay' or 'panels', got {layout!r}.")
 
-    pooled = dist[labels].to_numpy(dtype=float).ravel()
-    pooled = pooled[np.isfinite(pooled)]
-    edges = np.histogram_bin_edges(pooled, bins=bins)   # ONE grid for every regime
+    pooled = dist[regimes].to_numpy(dtype=float).ravel()
+    edges = np.histogram_bin_edges(pooled[np.isfinite(pooled)], bins=12)   # ONE grid for every regime
 
-    def _draw(ax, regime):
+    fig, ax = plt.subplots(figsize=get_figsize(width_fraction=0.8, height_fraction=0.6))
+    for regime in regimes:
         distance_values = dist[regime].dropna().to_numpy(dtype=float)
         color = CF_COLORS.get(regime, "0.3")
         ax.hist(distance_values, bins=edges, histtype="step", linewidth=1.6, color=color, label=regime)
         ax.axvline(np.median(distance_values), color=color, linewidth=1.0, alpha=0.55, linestyle=":")
-
-    if layout == "overlay":
-        fig, ax = plt.subplots(figsize=figsize or get_figsize(width_fraction=0.8, height_fraction=0.6))
-        for regime in labels:
-            _draw(ax, regime)
-        ax.set_xlabel("Mean distance travelled by the upstream euro (km)")
-        ax.set_ylabel("Number of shocked regions")
-        ax.legend(frameon=False, fontsize=fs(8))
-        _despine(ax)
-        axes = ax
-    else:
-        fig, panel_axes = plt.subplots(len(labels), 1, sharex=True, sharey=True,
-                                figsize=figsize or get_figsize(width_fraction=0.8,
-                                                               height_fraction=0.28 * len(labels)))
-        panel_axes = np.atleast_1d(panel_axes)
-        for ax, regime in zip(panel_axes, labels):
-            _draw(ax, regime)
-            ax.set_ylabel(regime, fontsize=fs(8), rotation=0, ha="right", va="center")
-            _despine(ax)
-        panel_axes[-1].set_xlabel("Mean distance travelled by the upstream euro (km)")
-        axes = panel_axes
+    ax.set_xlabel("Mean distance travelled by the upstream euro (km)")
+    ax.set_ylabel("Number of shocked regions")
+    ax.legend(frameon=False, fontsize=fs(8))
+    _despine(ax)
     fig.tight_layout()
     save_figure(fig, save_to)
-    return axes
+    return ax
 
 
 # ============================================================================
-# The mean sourcing distance on the percentage scale of the counterfactual figure
+# The mean sourcing distance against the uniform allocation
 # ============================================================================
 
-def distance_normalisation(data, regimes=CF_REGIMES, value_col="share", detail=None,
-                           frames=None, diffusion=None, verbose=True):
+def distance_normalisation(data, diffusion=None):
     """
     The average sourcing distance divided by the distance the SAME euro would travel
     under the uniform allocation.
@@ -1120,25 +930,17 @@ def distance_normalisation(data, regimes=CF_REGIMES, value_col="share", detail=N
     means the response travels as far as an unselective allocation would send it, below
     one means the two forces pull it closer than geometry alone.
     """
-    base = build_diffusion_frame(data, value_col) if diffusion is None else diffusion
-    uniform_frame = counterfactual_diffusion_frame(data, alpha=0.0, equalise_T=True,
-                                          value_col=value_col, diffusion=base,
-                                          verbose=False)
-    uniform_distance_by_buyer = amplification_summary(data, radii=(), value_col=value_col,
-                                diffusion=uniform_frame)["mean_upstream_distance"]
-    detail_table = (counterfactual_amplification(data, regimes=regimes, radii=_DEFAULT_RADII,
-                                        value_col=value_col, frames=frames,
-                                        diffusion=base, verbose=False)
-           if detail is None else detail)
-    table = detail_table[["region", "mean_upstream_distance"]].copy()
+    base = build_diffusion_frame(data) if diffusion is None else diffusion
+    uniform_frame = counterfactual_diffusion_frame(data, alpha=0.0, equalise_T=True, diffusion=base, verbose=False)
+    uniform_distance_by_buyer = amplification_summary(data, radii=(), diffusion=uniform_frame)["mean_upstream_distance"]
+    table = counterfactual_amplification(data, diffusion=base, verbose=False)[["region", "mean_upstream_distance"]].copy()
     table["uniform_distance"] = uniform_distance_by_buyer.reindex(
         table.index.get_level_values("ze2010_downstream")).to_numpy()
     table["distance_ratio"] = table["mean_upstream_distance"] / table["uniform_distance"]
-    if verbose:
-        print("  d_r normalised by the uniform-allocation distance (1 = as far as an "
-              "unselective allocation would send it):")
-        print(table.groupby(level="regime", observed=True)["distance_ratio"]
-                 .describe()[["mean", "50%", "min", "max"]].round(3).to_string())
+    print("  d_r normalised by the uniform-allocation distance (1 = as far as an "
+          "unselective allocation would send it):")
+    print(table.groupby(level="regime", observed=True)["distance_ratio"]
+             .describe()[["mean", "50%", "min", "max"]].round(3).to_string())
     return table
 
 
@@ -1174,38 +976,27 @@ def read_io_table(kind, folder):
     return io_table
 
 
-def io_flow_matrix(data, kinds=("dom",), io_folder=None):
+def io_flow_matrix(data, kind="dom"):
     """
-    The square (supplying x using) flow matrix, summed over `kinds`.
+    The square (supplying x using) flow matrix of one TES block.
 
-    `kinds=("dom",)` is the domestic technology — the right support for a multiplier
-    that is meant to stay in France, since imports leak out of the cascade.
-    `("dom", "imp")` is total use, which is the support the sector shares `pi_s` were
-    built on.
+    `kind="dom"` is the domestic technology — the right support for a multiplier that is
+    meant to stay in France, since imports leak out of the cascade. The sector shares `pi_s`
+    were built on total use, "dom" plus "imp".
     """
-    folders = ([Path(io_folder)] if io_folder is not None
-               else [data["input_folder"], data["folder"], data["input_folder"].parent])
-    total, used = None, None
-    for folder_candidate in folders:
+    folders = [data["input_folder"], data["folder"], data["input_folder"].parent]
+    for folder in folders:
         try:
-            parts = [read_io_table(k, folder_candidate) for k in kinds]
+            flows = read_io_table(kind, folder)
         except FileNotFoundError:
             continue
-        used = folder_candidate
-        for table_part in parts:
-            flow_block = table_part.pivot(index="A129_1", columns="A129_2", values="value").fillna(0.0)
-            total = flow_block if total is None else total.add(flow_block, fill_value=0.0)
-        break
-    if total is None:
-        raise FileNotFoundError(
-            "no TES table found. Looked for " + ", ".join(f"TES_{k}.csv" for k in kinds)
-            + " in " + ", ".join(str(folder_candidate) for folder_candidate in folders) +
-            ". Pass `io_folder=` to point at the directory that holds them.")
-    sectors = sorted(set(total.index) | set(total.columns))
-    total = total.reindex(index=sectors, columns=sectors).fillna(0.0)
-    total.attrs["io_folder"] = str(used)
-    total.attrs["kinds"] = tuple(kinds)
-    return total
+        flow_matrix = flows.pivot(index="A129_1", columns="A129_2", values="value")
+        sectors = sorted(set(flow_matrix.index) | set(flow_matrix.columns))
+        flow_matrix = flow_matrix.reindex(index=sectors, columns=sectors).fillna(0.0)
+        flow_matrix.attrs["io_folder"] = str(folder)
+        return flow_matrix
+    raise FileNotFoundError(f"no TES table found. Looked for TES_{kind}.csv in "
+                            + ", ".join(str(folder) for folder in folders) + ".")
 
 
 def io_technical_coefficients(X, intermediate_share):
@@ -1229,10 +1020,10 @@ def io_technical_coefficients(X, intermediate_share):
     return (X / column_total).fillna(0.0) * intermediate_shares
 
 
-def leontief_multipliers(A, max_rounds=None):
+def leontief_multipliers(A, max_rounds):
     """
-    Column sums of the Leontief inverse — total output per euro of final demand — and,
-    when `max_rounds` is given, the same truncated after that many rounds.
+    Column sums of the Leontief inverse — total output per euro of final demand — and the
+    same truncated after 1, ..., `max_rounds` rounds.
 
     `(I - A)^{-1} = I + A + A^2 + ...`, so the round-1 truncation `1 + sum_i a_{id}`
     is the object the model's single upstream tier corresponds to.
@@ -1243,16 +1034,15 @@ def leontief_multipliers(A, max_rounds=None):
         raise ValueError("(I - A) is not invertible or the inverse is not positive — "
                          "check the intermediate shares.")
     multipliers = {"total": pd.Series(L.sum(axis=0), index=A.columns)}
-    if max_rounds:
-        A_power, cumulative = np.eye(n), np.eye(n)
-        for round_index in range(max_rounds):
-            A_power = A_power @ A.to_numpy()
-            cumulative = cumulative + A_power
-            multipliers[f"rounds_{round_index + 1}"] = pd.Series(cumulative.sum(axis=0), index=A.columns)
+    A_power, cumulative = np.eye(n), np.eye(n)
+    for round_index in range(max_rounds):
+        A_power = A_power @ A.to_numpy()
+        cumulative = cumulative + A_power
+        multipliers[f"rounds_{round_index + 1}"] = pd.Series(cumulative.sum(axis=0), index=A.columns)
     return pd.DataFrame(multipliers)
 
 
-def io_downstream_column(data, io_folder=None):
+def io_downstream_column(data):
     """
     Who supplies the downstream industry, in the IO table and in the model.
 
@@ -1263,8 +1053,7 @@ def io_downstream_column(data, io_folder=None):
     a sector where they do not is a fit problem rather than a benchmarking one.
     """
     downstream_code = data["d"]
-    domestic_flows = io_flow_matrix(data, kinds=("dom",), io_folder=io_folder)
-    import_flows = io_flow_matrix(data, kinds=("imp",), io_folder=io_folder)
+    domestic_flows, import_flows = io_flow_matrix(data, "dom"), io_flow_matrix(data, "imp")
     if downstream_code not in domestic_flows.columns:
         raise KeyError(f"the downstream industry {downstream_code} is not a column of the TES table.")
     column_table = pd.DataFrame({"dom": domestic_flows[downstream_code], "imp": import_flows[downstream_code].reindex(domestic_flows.index).fillna(0.0)})
@@ -1287,8 +1076,7 @@ def io_downstream_column(data, io_folder=None):
     return column_table.sort_values("total", ascending=False)
 
 
-def io_amplification_benchmark(data, summary=None, intermediate_share=None,
-                               kinds=("dom",), io_folder=None, verbose=True):
+def io_amplification_benchmark(data, summary=None, intermediate_share=None, verbose=True):
     """
     The model's amplification coefficient D_r - 1 against the input-output benchmarks,
     read on the same footing (multiplier - 1: output induced UPSTREAM per euro of final
@@ -1305,7 +1093,7 @@ def io_amplification_benchmark(data, summary=None, intermediate_share=None,
     `multiplier - 1`.
     """
     downstream_code = data["d"]                                    # C29A (auto) / C30C (aero)
-    X = io_flow_matrix(data, kinds=kinds, io_folder=io_folder)
+    X = io_flow_matrix(data)
     if downstream_code not in X.columns:
         raise KeyError(f"the downstream industry {downstream_code} is not a column of the TES table "
                        f"({len(X.columns)} sectors).")
@@ -1335,7 +1123,7 @@ def io_amplification_benchmark(data, summary=None, intermediate_share=None,
 
     # --- coverage: what fraction of the true first round the model can represent,
     # from shares alone, with no output data and no assumption
-    column_table = io_downstream_column(data, io_folder=io_folder)
+    column_table = io_downstream_column(data)
     cov_dom = float(column_table.loc[column_table["modelled"], "dom"].sum() / column_table["dom"].sum())
     cov_tot = float(column_table.loc[column_table["modelled"], "total"].sum() / column_table["total"].sum())
     dom_share = float(column_table["dom"].sum() / column_table["total"].sum())
@@ -1347,7 +1135,7 @@ def io_amplification_benchmark(data, summary=None, intermediate_share=None,
     benchmark["model_amplification"] = amplification_mean
     benchmark["captured_of_aggregate"] = amplification_mean / (benchmark["leontief_total"] - 1.0)
     benchmark["model_over_round1"] = amplification_mean / (benchmark["round1"] - 1.0)
-    benchmark.attrs.update(intermediate_share=intermediate_share_used, downstream=downstream_code, kinds=tuple(kinds),
+    benchmark.attrs.update(intermediate_share=intermediate_share_used, downstream=downstream_code,
                      io_folder=X.attrs["io_folder"], per_sector=per_sector,
                      missing_sectors=missing, downstream_column=column_table,
                      scalar_m=scalar_m,
@@ -1360,7 +1148,7 @@ def io_amplification_benchmark(data, summary=None, intermediate_share=None,
 
     if verbose:
         print(f"[{data['industry']}]  downstream industry {downstream_code}, TES from "
-              f"{X.attrs['io_folder']} ({'+'.join(kinds)}), "
+              f"{X.attrs['io_folder']} (dom), "
               f"intermediate share m = {intermediate_share_used if np.isscalar(intermediate_share_used) else 'per sector'}")
         print(f"  model  : mean D_r - 1 = {amplification_mean:.3f}  -> the modelled domestic "
               f"sectors are {amplification_mean:.3f} of downstream unit cost")
@@ -1389,15 +1177,14 @@ def io_amplification_benchmark(data, summary=None, intermediate_share=None,
     return benchmark
 
 
-def plot_io_benchmark(data, benchmark=None, figsize=None, save_to=None, **kw):
+def plot_io_benchmark(data, benchmark=None, save_to=None):
     """
     Is D_r - 1 large? The distribution of the Leontief total multiplier minus one (upstream
     output per euro of final demand) across ALL sectors, with the downstream industry, the
     model's mean D_r - 1 and the first-round benchmark marked on it. A number is high or
     low relative to that distribution, not in itself.
     """
-    benchmark_table = io_amplification_benchmark(data, verbose=False, **kw) if benchmark is None \
-        else benchmark
+    benchmark_table = io_amplification_benchmark(data, verbose=False) if benchmark is None else benchmark
     mult = benchmark_table.attrs["per_sector"]["full"]["total"].sort_values() - 1.0     # upstream part
     downstream_code = benchmark_table.attrs["downstream"]
     amplification_mean = float(benchmark_table["model_amplification"].iloc[0])
@@ -1407,7 +1194,7 @@ def plot_io_benchmark(data, benchmark=None, figsize=None, save_to=None, **kw):
               "places the model, but the spread is an artefact — pass a per-sector "
               "`intermediate_share` for a real distribution.")
 
-    fig, ax = plt.subplots(figsize=figsize or get_figsize(width_fraction=0.85, height_fraction=0.6))
+    fig, ax = plt.subplots(figsize=get_figsize(width_fraction=0.85, height_fraction=0.6))
     ax.plot(mult.to_numpy(), np.linspace(0, 1, len(mult)), color=sim_color, lw=1.6,
             label="all A129 sectors (Leontief total $-$ 1)")
     round1_upstream = float(benchmark_table.loc["full", "round1"]) - 1.0
@@ -1448,8 +1235,7 @@ AVERAGE_ZONE = "Average"
 EMPTY_T_CUT = 1e-20          # an area that won nothing in a simulated network has T below it (inference.jl)
 
 
-def expected_local_shares(data, theta_vec=None, radius_km=AMPLIFICATION_RADIUS_KM,
-                          levers=LOCAL_SHARE_LEVERS, hold_sector_mix=True):
+def expected_local_shares(data, theta_vec=None, radius_km=AMPLIFICATION_RADIUS_KM, hold_sector_mix=True):
     """
     Closed form of L_r = the share of buyer r's purchases from French suppliers landing within
     `radius_km`, at the parameter vector `theta_vec` (default: the estimate) and with the terms of
@@ -1474,7 +1260,7 @@ def expected_local_shares(data, theta_vec=None, radius_km=AMPLIFICATION_RADIUS_K
     downstream = _downstream_ze_index(data) - 1
     chi_s = np.asarray(data["best_params"], dtype=float).ravel()[1:1 + data["S"]]
 
-    numerator = np.zeros((1 + len(levers), downstream.size))
+    numerator = np.zeros((1 + len(LOCAL_SHARE_LEVERS), downstream.size))
     denominator = np.zeros_like(numerator)
     for s in range(data["S"]):
         cells = np.flatnonzero(data["CELL_MASK"][s])
@@ -1487,7 +1273,7 @@ def expected_local_shares(data, theta_vec=None, radius_km=AMPLIFICATION_RADIUS_K
                  "number of firms": estimate["kappa"] * estimate["log_n"][s, cells][:, None],
                  "distance": -theta * log_tau(estimate["alpha"], np.log(distance), knots)}
         PhiF_r = estimate["PhiF_sr"][s]
-        for k, removed in enumerate(((), *(LOCAL_SHARE_TERMS_REMOVED[lever] for lever in levers))):
+        for k, removed in enumerate(((), *LOCAL_SHARE_TERMS_REMOVED.values())):
             psi = np.exp(sum(term for name, term in terms.items() if name not in removed)
                          + np.zeros(distance.shape))
             Phi_domestic = psi.sum(axis=0)
@@ -1503,13 +1289,12 @@ def expected_local_shares(data, theta_vec=None, radius_km=AMPLIFICATION_RADIUS_K
     return numerator / denominator
 
 
-def local_share_lever_table(data, radius_km=AMPLIFICATION_RADIUS_KM, levers=LOCAL_SHARE_LEVERS,
-                            quantiles=(0.025, 0.975), hold_sector_mix=True):
+def local_share_lever_table(data, radius_km=AMPLIFICATION_RADIUS_KM, hold_sector_mix=True):
     """
     The effect of each lever on the expected local share, by downstream zone and on average (unweighted).
 
     One row per (lever, zone) and one per (lever, "Average"): `local` the estimated share with its interval
-    `local_lower`/`local_upper`, `change` the effect of removing the term, `lower`/`upper` the quantiles of
+    `local_lower`/`local_upper`, `change` the effect of removing the term, `lower`/`upper` the 2.5/97.5% quantiles of
     the SAME difference computed on every re-estimated simulated network of the inference step (`thetas` of world_inference_draws.npz),
     `worlds_mean` its mean (against `change`: the bias), `excludes_zero`. Shares in [0, 1]. Without the
     draws the interval columns are NaN. alpha > 0 in every re-estimate, so the interval of "No trade cost"
@@ -1518,31 +1303,31 @@ def local_share_lever_table(data, radius_km=AMPLIFICATION_RADIUS_KM, levers=LOCA
     def with_average(shares):                                   # (1 + n_levers, R_d + 1), average last
         return np.column_stack([shares, shares.mean(axis=1)])
 
-    settings = dict(radius_km=radius_km, levers=levers, hold_sector_mix=hold_sector_mix)
+    settings = dict(radius_km=radius_km, hold_sector_mix=hold_sector_mix)
     shares = with_average(expected_local_shares(data, **settings))
     world_inference = data.get("world_inference") or {}
     thetas = np.atleast_2d(world_inference["thetas"]) if "thetas" in world_inference else np.zeros((0, 0))
     if thetas.shape[0]:
         world_shares = np.stack([with_average(expected_local_shares(data, theta_vec, **settings)) for theta_vec in thetas])
         world_changes = world_shares[:, 1:] - world_shares[:, :1]                       # (B, lever, zone)
-        local_lower, local_upper = np.quantile(world_shares[:, 0], quantiles, axis=0)
-        lower, upper = np.quantile(world_changes, quantiles, axis=0)
+        local_lower, local_upper = np.quantile(world_shares[:, 0], (0.025, 0.975), axis=0)
+        lower, upper = np.quantile(world_changes, (0.025, 0.975), axis=0)
         worlds_mean = world_changes.mean(axis=0)
     else:
         local_lower = local_upper = np.full(shares.shape[1], np.nan)
-        lower = upper = worlds_mean = np.full((len(levers), shares.shape[1]), np.nan)
+        lower = upper = worlds_mean = np.full((len(LOCAL_SHARE_LEVERS), shares.shape[1]), np.nan)
 
     zones = [*map(str, zone_names(data, _downstream_ze_index(data))), AVERAGE_ZONE]
     table = pd.concat([pd.DataFrame({"lever": lever, "zone": zones, "local": shares[0],
                                      "local_lower": local_lower, "local_upper": local_upper,
                                      "change": shares[k + 1] - shares[0], "lower": lower[k], "upper": upper[k],
-                                     "worlds_mean": worlds_mean[k]}) for k, lever in enumerate(levers)])
+                                     "worlds_mean": worlds_mean[k]}) for k, lever in enumerate(LOCAL_SHARE_LEVERS)])
     table["excludes_zero"] = (table["lower"] > 0) | (table["upper"] < 0)
     table.attrs.update(radius_km=radius_km, n_worlds=thetas.shape[0], hold_sector_mix=hold_sector_mix)
     return table.set_index(["lever", "zone"])
 
 
-def plot_local_share_levers(tables, figsize=None, save_to=None):
+def plot_local_share_levers(tables, save_to=None):
     """
     One row per downstream zone, sorted by estimated local share, and one column per lever.
 
@@ -1552,14 +1337,15 @@ def plot_local_share_levers(tables, figsize=None, save_to=None):
     share, centred on its point estimate: it tells whether the counterfactual share leaves the range of the
     baseline, whereas the interval of the change (paired) tells whether the effect differs from zero. The last row of an industry is its average.
     """
-    levers = list(next(iter(tables.values())).index.get_level_values("lever").unique())
-    n_rows = [table.loc[levers[0]].shape[0] for table in tables.values()]
+    first_lever = LOCAL_SHARE_LEVERS[0]
+    n_rows = [table.loc[first_lever].shape[0] for table in tables.values()]
     fig_width, _ = get_figsize()
-    fig, axes = plt.subplots(len(tables), 1 + len(levers), sharex="col", squeeze=False,
-                             figsize=figsize or (fig_width, 1.0 + 0.17 * sum(n_rows)),
-                             gridspec_kw={"height_ratios": n_rows, "width_ratios": [1.0] + [1.15] * len(levers)})
+    fig, axes = plt.subplots(len(tables), 1 + len(LOCAL_SHARE_LEVERS), sharex="col", squeeze=False,
+                             figsize=(fig_width, 1.0 + 0.17 * sum(n_rows)),
+                             gridspec_kw={"height_ratios": n_rows,
+                                          "width_ratios": [1.0] + [1.15] * len(LOCAL_SHARE_LEVERS)})
     for row_axes, (industry_name, table) in zip(axes, tables.items()):
-        zones = table.loc[levers[0]].drop(index=AVERAGE_ZONE).sort_values("local").index
+        zones = table.loc[first_lever].drop(index=AVERAGE_ZONE).sort_values("local").index
         order, rows = [AVERAGE_ZONE, *zones], np.arange(len(zones) + 1)
         is_average = rows == 0
         for ax in row_axes:
@@ -1577,14 +1363,14 @@ def plot_local_share_levers(tables, figsize=None, save_to=None):
                     ax.scatter(values[shown], rows[shown], s=size, marker=marker, zorder=3,
                                facecolor=color if full else "white", edgecolor=color, linewidth=1.0)
 
-        baseline = table.loc[levers[0]].loc[order]
+        baseline = table.loc[first_lever].loc[order]
         row_axes[0].hlines(rows, 100 * baseline["local_lower"], 100 * baseline["local_upper"], color="black", linewidth=1.4, alpha=0.6)
         draw(row_axes[0], 100 * baseline["local"].to_numpy(), np.full(rows.size, True), "black")
         row_axes[0].set_yticks(rows, order, fontsize=fs(7.5))
         row_axes[0].get_yticklabels()[0].set_fontweight("bold")
         row_axes[0].tick_params(axis="y", length=0)
         row_axes[0].set_ylabel(industry_name, fontsize=fs(10))
-        for ax, lever in zip(row_axes[1:], levers):
+        for ax, lever in zip(row_axes[1:], LOCAL_SHARE_LEVERS):
             effect = table.loc[lever].loc[order]
             # the interval of the estimated share, as a deviation from its point: a change outside it puts the
             # counterfactual share outside the interval of the baseline
@@ -1596,7 +1382,7 @@ def plot_local_share_levers(tables, figsize=None, save_to=None):
     axes[0, 0].set_title(f"Estimated\nlocal share ({pct()})", fontsize=fs(9))
     axes[-1, 0].set_xlabel(pct(), fontsize=fs(9))
     axes[-1, 0].set_xlim(left=0.0)
-    for j, lever in enumerate(levers, start=1):
+    for j, lever in enumerate(LOCAL_SHARE_LEVERS, start=1):
         axes[0, j].set_title(LEVER_TITLES[lever], fontsize=fs(9), color=CF_COLORS[lever])
         axes[-1, j].set_xlabel("Change (pp)", fontsize=fs(9))
     for ax in axes[-1]:

@@ -70,8 +70,7 @@ def notebook_namespace():
             if not k.startswith("__"):
                 ns[k] = getattr(m, k)
     for name, value in (("THETA_DEFAULT", 1.789),      # the notebook Constants cell's
-                        ("NU_S_DEFAULT", 1.5),
-                        ("EMPIRICAL_MEAN_LOG_D", 5.8)):
+                        ("NU_S_DEFAULT", 1.5)):
         ns.setdefault(name, value)
     return ns
 
@@ -215,20 +214,12 @@ def gate_amplification():
     w_in = np.array([p.get_width() for p in inner])
     assert np.allclose(np.sort(w_out), np.sort(summ["share_within_200km"].to_numpy()))
     assert (w_in <= w_out + 1e-12).all(), "the nested radius must not exceed the wider one"
-    # `sort_by` names the column the rows are ordered on, and which one that should be
-    # is an editorial choice the default has gone back and forth on: sorting on the
-    # inner radius makes the staircase, sorting on the outer one separates a region that
-    # holds nothing within 100 km but a great deal in the 100-200 km ring. So the
-    # KWARG is gated, on both columns, rather than whichever the default happens to be.
-    for k, col in ((1, "share_within_100km"), (0, "share_within_200km")):
-        axs = NS["plot_local_share"](data, radii=(100, 200), summary=summ, sort_by=col)
-        w = np.array([p.get_width() for p in axs.containers[k]])
-        assert np.allclose(np.diff(w), np.abs(np.diff(w))), f"rows must be sorted on {col}"
-        NS["plt"].close(axs.figure)
+    # the rows are sorted on the smallest radius, so that the inner bars make a staircase
+    assert (np.diff(w_in) >= 0).all(), "rows must be sorted on share_within_100km"
     # the outer ring is blue, the headline radius keeps the section's colour
     assert tuple(np.round(outer[0].get_facecolor()[:3], 3)) == tuple(np.round(NS["sim_color"], 3))
     print("nested-radius bars: opaque, nested, 100 km on top of 200 km, outer ring blue")
-    NS["plot_local_share"](data, radius_km=100, summary=summ,
+    NS["plot_local_share"](data, radii=(100,), summary=summ,
                            save_to=str(out / "amp_local_single.png"))
     NS["plot_local_share_profile"](data, profile=prof, save_to=str(out / "amp_profile.png"))
 
@@ -261,13 +252,11 @@ def gate_amplification():
     # the reported set is exactly CF_REGIMES and nothing else
     assert set(amp.columns) == set(NS["CF_REGIMES"]), list(amp.columns)
 
-    # Both switches at once is the uniform 1/n draw. It is no longer a REPORTED regime —
-    # `CF_REGIMES` carries the two single switches — but it is still what pins the closed
-    # form exactly, so the gate asks for it explicitly rather than reading the reported
-    # set: with every cell modelled, each region must receive total/R to machine precision.
-    UNIFORM = {"Neither": dict(equalise_T=True, alpha=0.0)}
+    # Both switches at once is the uniform 1/n draw. It is not a REPORTED regime —
+    # `CF_REGIMES` carries the two single switches — but it is what pins the closed form
+    # exactly: with every cell modelled, each region must receive total/R to machine precision.
     assert "Neither" not in NS["CF_REGIMES"], "the uniform draw is not a reported regime"
-    nei = NS["counterfactual_frames"](data, regimes=UNIFORM, diffusion=diff)["Neither"]
+    nei = NS["counterfactual_diffusion_frame"](data, equalise_T=True, alpha=0.0, diffusion=diff)
     tot_cf = nei.groupby("ze2010_downstream")["upstream_sales"].transform("sum")
     assert np.allclose(nei["upstream_sales"] / tot_cf, 1.0 / R, atol=1e-12)
 
@@ -313,40 +302,17 @@ def gate_amplification():
     # reallocation at every radius, so a single radius can no longer flatter a regime
     assert "plot_counterfactual_local_share" not in _src, \
         "the retired per-region counterfactual figure is back in diffusion_lib"
-    NS["plot_counterfactual_profile"](data, frames=frames, diffusion=diff, mark=(100, 200),
-                                      radii=(50, 100, 200, 400),
-                                      save_to=str(out / "amp_cf_profile.png"))
-
-    # The distance figure is drawn as a PERCENTAGE deviation from the baseline regime,
-    # because in kilometres the whole counterfactual sits in the last sixth of the axis
-    # and the eye reads the level rather than the movement. Three things carry that:
-    # the baseline is dropped (it is exactly zero by construction, so it is the zero
-    # rule and not a series), the values ARE the percentage deviations, and the level
-    # is still on the figure as one kilometre annotation per row.
-    axp = NS["plot_counterfactual_distance"](data, detail=det, units="pct",
-                                             save_to=str(out / "amp_cf_dist_pct.png"))
-    wide_km = det["mean_upstream_distance"].unstack("regime")
-    drawn = {c.get_label() for c in axp.containers}
-    assert "Both forces" not in drawn, drawn
-    assert drawn <= set(wide_km.columns), drawn
-    n_rows = len(axp.get_yticklabels())
-    for lab in drawn:
-        want = 100.0 * (wide_km[lab] - wide_km["Both forces"]) / wide_km["Both forces"]
-        got = np.array([p.get_width() for p in
-                        axp.containers[[c.get_label() for c in axp.containers].index(lab)]])
-        assert np.allclose(np.sort(got), np.sort(want.to_numpy())), lab
-    kms = [t for t in axp.texts if t.get_text().endswith(" km")]
-    assert len(kms) == n_rows, (len(kms), n_rows)
-    assert any(np.isclose(l.get_xdata()[0], 0.0) for l in axp.lines) or \
-        any(np.isclose(getattr(l, "get_xdata", lambda: [np.nan])()[0], 0.0)
-            for l in axp.get_children() if hasattr(l, "get_xdata"))
-    # the kilometre figure is retained and does keep the honest zero origin
-    axk = NS["plot_counterfactual_distance"](data, detail=det, units="km", kind="bar",
-                                             save_to=str(out / "amp_cf_dist_km.png"))
-    assert axk.get_xlim()[0] == 0.0, axk.get_xlim()
-    assert "Both forces" in {c.get_label() for c in axk.containers}
-    print(f"counterfactual distance: {len(drawn)} regimes drawn as % of the baseline, "
-          f"{len(kms)} kilometre annotations, km variant keeps a zero origin")
+    # one line per regime: the median over the zones of the reallocated local shares. It
+    # carries no title: the figure goes into the paper under its own caption
+    axf = NS["plot_counterfactual_profile"](data, diffusion=diff, mark=(100, 200),
+                                            save_to=str(out / "amp_cf_profile.png"))
+    assert axf.get_title() == "" and axf.get_title(loc="right") == ""
+    curves = {line.get_label(): line for line in axf.lines if line.get_label() in frames}
+    assert set(curves) == set(frames), list(curves)
+    for lab, line in curves.items():
+        want = det.xs(lab, level="regime")[["share_within_100km", "share_within_200km"]].median()
+        assert np.allclose(line.get_ydata()[np.isin(line.get_xdata(), (100, 200))], want), lab
+    print("counterfactual profile: one line per regime, on the medians of the detail table")
 
     # the parquet's A129 is the model index 1..S; a file written with real CODES has to
     # map through `sector_names`, and anything else must be named rather than guessed
@@ -361,18 +327,11 @@ def gate_amplification():
     else:
         raise AssertionError("should have raised")
 
-    # a missing artefact must say what is missing, and a wrong column too
-    for kw, exc in ((dict(suppliers=None), FileNotFoundError),):
-        try:
-            NS["build_diffusion_frame"](dict(data, **kw))
-        except exc as e:
-            print("expected:", str(e)[:60], "...")
-        else:
-            raise AssertionError("should have raised")
+    # a missing artefact must say what is missing
     try:
-        NS["build_diffusion_frame"](data, value_col="nope")
-    except KeyError as e:
-        print("expected on a bad value column:", str(e)[:50], "...")
+        NS["build_diffusion_frame"](dict(data, suppliers=None))
+    except FileNotFoundError as e:
+        print("expected:", str(e)[:60], "...")
     else:
         raise AssertionError("should have raised")
 
@@ -405,14 +364,10 @@ def gate_amplification():
                            np.sort(summ["share_within_100km"].to_numpy()))
         assert (vals[0].norm.vmin, vals[0].norm.vmax) == (0.0, 1.0)     # the pin holds
         assert ax.get_xlim() == (-5, 10) and ax.get_ylim() == (42, 52)
-        # no zone is NAMED by default: the content is the shape of the colour field, and
-        # a name pinned to the brightest patch turns the pair into a ranking of places
+        # no zone is NAMED: the content is the shape of the colour field, and a name
+        # pinned to the brightest patch turns the pair into a ranking of places
         assert not ax.texts, [t.get_text() for t in ax.texts]
         NS["plt"].close(ax.figure)
-        named = NS["plot_local_share_map"](dict(data, france=geo), radius_km=100,
-                                           summary=summ, vlim=(0.0, 1.0), n_label=2)
-        assert len(named.texts) == 2, "n_label must still name that many when asked"
-        NS["plt"].close(named.figure)
         try:
             NS["plot_local_share_map"](data, radius_km=100, summary=summ)   # no geometry
         except FileNotFoundError as e:
@@ -463,11 +418,6 @@ def gate_amplification():
     gtot = gdiff.groupby("ze2010_downstream")["upstream_sales"].sum()
     assert np.allclose(gtot.to_numpy(), TOTAL_INPUT_SHARE), gtot
     assert len(gdiff) == R_d * R, len(gdiff)
-    # ... while the per-replication frame keeps them apart, each one whole
-    pdiff = NS["build_diffusion_frame"](gdata, per_replication=True)
-    assert len(pdiff) == B * R_d * R, (len(pdiff), B * R_d * R)
-    ptot = pdiff.groupby(["replication", "ze2010_downstream"])["upstream_sales"].sum()
-    assert np.allclose(ptot.to_numpy(), TOTAL_INPUT_SHARE), ptot
 
     # the counterfactual reallocates the sector spend read off the parquet, which pools
     # n_rep economies: unless that spend is averaged, every regime allocates n_rep euros
@@ -478,25 +428,18 @@ def gate_amplification():
     assert np.allclose(g_amp.to_numpy(), TOTAL_INPUT_SHARE, atol=1e-9), \
         g_amp.describe()
 
-    # neither counterfactual figure carries a title: both go into the paper under its own
-    # caption, and an in-panel "auto, mu_2, one force off" duplicates it in a smaller font
-    for fn, kw in (("plot_counterfactual_profile", dict(frames=frames, diffusion=diff)),):
-        axf = NS[fn](data, **kw)
-        assert axf.get_title() == "" and axf.get_title(loc="right") == "", (fn, axf.get_title(loc="right"))
-        NS["plt"].close(axf.figure)
-
     # --- the distribution of sourcing distance, regime by regime ----------------
     # The mean distance and the local share are two readings of the same reallocation,
     # so the gate is that the distribution is exactly the per-region column of the
     # counterfactual detail -- not a re-derivation that could drift from it -- and that
     # every regime reaches the figure as its own step curve with a median marker.
-    dd = NS["distance_distribution"](data, detail=det)
+    dd = NS["distance_distribution"](data, diffusion=diff)
     assert list(dd.columns) == list(det.index.get_level_values("regime").categories), dd.columns
     for lab in dd.columns:
         want = det.xs(lab, level="regime")["mean_upstream_distance"]
         assert np.allclose(dd[lab].to_numpy(), want.reindex(dd.index).to_numpy(),
                            equal_nan=True), lab
-    ax_dd = NS["plot_distance_distribution"](data, detail=det)
+    ax_dd = NS["plot_distance_distribution"](data, diffusion=diff)
     steps = [ln for ln in ax_dd.lines if ln.get_drawstyle() != "default"]
     marks = [ln for ln in ax_dd.lines if ln.get_marker() == "o"]
     assert len(steps) == len(dd.columns), (len(steps), len(dd.columns))
@@ -511,18 +454,15 @@ def gate_amplification():
 
 
     # --- d_r purged of the country's shape --------------------------------------
-    dn = NS["distance_normalisation"](data, detail=det, diffusion=diff, verbose=False)
+    dn = NS["distance_normalisation"](data, diffusion=diff)
     assert np.allclose(dn["mean_upstream_distance"] / dn["uniform_distance"],
                        dn["distance_ratio"], equal_nan=True)
-    # the uniform allocation IS the reference, so a regime equal to it ratios to one
-    dn_u = NS["distance_normalisation"](
-        data, regimes={"Neither": dict(alpha=0.0, equalise_T=True)},
-        diffusion=diff, verbose=False)
-    # `distance_normalisation` inherits the counterfactual detail's (buyer, regime)
-    # index, which is the opposite order to the incidence table's -- so the regime is
-    # selected with `xs`, and a `.loc` here would silently look up a buyer.
-    assert np.allclose(dn_u.xs("Neither", level="regime")["distance_ratio"], 1.0)
-    print("distance normalisation: ratio is d_r / d_r^uniform, and the benchmark is 1.0")
+    # every cell is modelled here, so the uniform allocation sends the euro of buyer r to
+    # the unweighted mean of the distances of the R cells to r
+    for lab in frames:
+        reference = dn.xs(lab, level="regime")["uniform_distance"]
+        assert np.allclose(reference.to_numpy(), D[:, reference.index.to_numpy() - 1].mean(axis=0)), lab
+    print("distance normalisation: ratio is d_r / d_r^uniform, the uniform one is the mean of the distances")
 
     print("\nALL OK")
 
@@ -585,10 +525,10 @@ def gate_io_benchmark():
     assert np.allclose(piv.loc[SECTORS, SECTORS].to_numpy(), dom.to_numpy(), atol=1e-4)
     print("read_io_table: comma decimals and the (supplying x using) orientation round-trip")
 
-    X = NS["io_flow_matrix"](data, kinds=("dom", "imp"))
-    assert np.allclose(X.loc[SECTORS, SECTORS].to_numpy(),
-                       (dom + imp).to_numpy(), atol=1e-3)
-    print("io_flow_matrix: dom + imp add")
+    for kind, planted in (("dom", dom), ("imp", imp)):
+        X = NS["io_flow_matrix"](data, kind)
+        assert np.allclose(X.loc[SECTORS, SECTORS].to_numpy(), planted.to_numpy(), atol=1e-3)
+    print("io_flow_matrix: the domestic and the imported blocks are read as planted")
 
     # --------------------------------------------------------- technical coefficients
     A = NS["io_technical_coefficients"](NS["io_flow_matrix"](data), 0.6)

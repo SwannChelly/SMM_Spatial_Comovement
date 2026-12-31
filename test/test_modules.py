@@ -52,10 +52,9 @@ from _fixture_tree import build as build_tree                         # noqa: E4
 TMP, KW = build_tree()
 
 # NOTHING under step3 but best_parameters_list and post_hoc_N_hat; no
-# best_simulated_moments, no Sigma_*, no jacobian_*, no suppliers.parquet.
+# best_simulated_moments, no inference, no sensitivity, no suppliers.parquet.
 data = utils.load_granular_data("test", mu=2, parts=("core", "geography"), **KW)
-for k in ("best_simulated_moments", "sensitivity", "Sigma_data", "Omega", "suppliers",
-          "se_empirical", "G_curve_sim"):
+for k in ("best_simulated_moments", "sensitivity", "world_inference", "moment_intervals", "suppliers"):
     assert data[k] is None, f"{k} was read although its part was not asked for"
 assert data["best_params"] is not None and data["post_hoc_N_hat"] is not None
 assert data["regional_wage"] is not None, "geography was asked for"
@@ -113,10 +112,9 @@ assert max(D_of.values()) - min(D_of.values()) > 1e-6, \
     ("the simulated regimes must move D_r -- holding it at the baseline is exactly what "
      "the two-route arrangement had to do", D_of)
 base_dl = regs["Both forces"][1]
-cf = {lab: diffusion_lib.counterfactual_amplification(base_dl, radii=(200,),
-                                                      regimes={lab: kw}, verbose=False)
-      for lab, kw in utils.CF_REGIMES.items()}
-D_fixed = {lab: float(v["amplification"].mean()) for lab, v in cf.items()}
+reallocated = diffusion_lib.counterfactual_amplification(base_dl, radii=(200,), verbose=False)
+D_fixed = reallocated.groupby("regime", observed=True)["amplification"].mean().to_dict()
+assert set(D_fixed) == set(utils.CF_REGIMES)
 assert max(D_fixed.values()) - min(D_fixed.values()) < 1e-9, \
     ("the closed-form reallocation holds the sector spend fixed, so D_r cannot move",
      D_fixed)
@@ -131,10 +129,10 @@ print(f"3 ok  every regime is built from theta+ with no parquet in the tree; D_r
 ECON = {lab: {**dl, "economy": e} for lab, (e, dl) in regs.items()}
 
 # --- 5. two defects the merged Test 6 surfaced, both latent ---------------------------
-# (a) `plot_local_share` defaulted `sort_by` to the literal "share_within_100km". The
+# (a) `plot_local_share` used to sort its rows on the literal "share_within_100km". The
 #     section's radii are a free parameter (`AMPLIFICATION_RADII`, documented as "any
 #     tuple works"), so any choice not containing 100 km raised a KeyError on a column
-#     the caller had never asked for. The default now derives from `radii`.
+#     the caller had never asked for. The rows are now sorted on the smallest radius.
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -157,7 +155,7 @@ b = utils.reporting_data("test", mu=2, parts=("core", "geography"), base=TMP,
                          n_rep=utils.ECONOMY_REPLICATIONS, verbose=False, **kw)
 assert len(utils._REPORTING_CACHE) == n_entries, "an explicit n_rep missed the cache"
 assert a["Both forces"] is b["Both forces"], "the same request returned two economies"
-print(f"5 ok  the local-share figure accepts any radii (the default sort key derives from "
+print(f"5 ok  the local-share figure accepts any radii (it is sorted on the smallest of "
       f"them), and `reporting_data` resolves n_rep before its cache key, so naming the "
       f"replication count explicitly hits the same solve ({n_entries} cache entry)")
 
@@ -174,7 +172,7 @@ xp6 = utils.extended_parameters(data6, verbose=False)
 geom = utils.sourcing_geometry(data6)
 assert (xp6["PhiF"] > 0).all()
 n6 = 4000
-econ6 = utils.simulate_economy(data6, xp6, n_rep=n6, seed=11, verbose=False)
+econ6 = utils.simulate_economy(data6, xp6, n_rep=n6, seed=11)
 utils.economy_identities(econ6, xp6, verbose=False)
 worst = 0.0
 for s, blk in econ6.items():
@@ -191,7 +189,7 @@ for kw in ({"equalise_T": True}, {"alpha": 0.0}):
         b = geom["by_sector"][s]
         assert np.array_equal(blk["f"], b["f"])
         assert np.allclose(blk["PhiF_r"] / (blk["phi_dom"] + blk["PhiF_r"]), b["f"], rtol=1e-12)
-    ecf = utils.simulate_economy(data6, xp6, n_rep=n6, seed=12, verbose=False, **kw)
+    ecf = utils.simulate_economy(data6, xp6, n_rep=n6, seed=12, **kw)
     utils.economy_identities(ecf, xp6, verbose=False)
     for s, blk in ecf.items():
         imp = (blk["winner"] == 0).astype(float)
@@ -221,7 +219,7 @@ print(f"6b ok  F_r: D_r = 1 + s_I(1 - F_r) closes economy by economy, the leak-f
 # --- 6c. the two channels of D_r --------------------------------------------------
 #   log(D_r - 1) = log s^I_r + log(1 - F_r): the deviations add up zone by zone, the
 #   variance shares sum to one, and the direct log(D_r - 1) agrees with the sum.
-channels = diffusion_lib.amplification_channels({**data6, "economy": econ6}, table=import_table, draws=import_draws)
+channels = diffusion_lib.amplification_channels({**data6, "economy": econ6})
 assert np.allclose(channels["dev_total"], channels["dev_cost_share"] + channels["dev_leakage"], rtol=0, atol=1e-12)
 assert abs(channels.attrs["share_cost_share"] + channels.attrs["share_leakage"] - 1.0) < 1e-10
 kept = import_draws[import_draws["F_r"] < 1.0 - 1e-12]
@@ -254,7 +252,7 @@ assert np.ptp(sector0["f"]) > 0.01, sector0["f"]                                
 xp6d = utils.extended_parameters(data6d, verbose=False)
 worst6d = 0.0
 for kw in ({}, {"equalise_T": True}):
-    econ6d = utils.simulate_economy(data6d, xp6d, n_rep=n6, seed=13, verbose=False,
+    econ6d = utils.simulate_economy(data6d, xp6d, n_rep=n6, seed=13,
                                     geometry=utils.sourcing_geometry(data6d, **kw))
     utils.economy_identities(econ6d, xp6d, verbose=False)
     for s, blk in econ6d.items():

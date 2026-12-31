@@ -97,54 +97,33 @@ def axes_height_inches(ax):
         return None
 
 
-def axes_width_inches(ax):
-    """Width of `ax`'s drawing area in inches, or None if it cannot be determined."""
-    try:
-        return float(ax.get_position().width) * float(ax.figure.get_size_inches()[0])
-    except Exception:
-        return None
-
-
-def name_axis_fontsize(ax, n_rows, axis="y", size_at_ref=None, min_size=5.0,
-                       fill=0.80):
+def name_axis_fontsize(ax, n_rows, size_at_ref=None):
     """
-    Font size for a categorical axis carrying `n_rows` NAMES -- commuting zones,
-    attraction areas, sectors.
+    Font size for a y-axis carrying `n_rows` NAMES -- commuting zones, attraction areas,
+    sectors.
 
     Such an axis cannot simply take the body size, and that is the whole reason this
     exists: a per-buyer figure stacks ~20 long names in a few inches, so at a 20pt body
     the labels overlap and swamp the marks they annotate. The size is therefore capped
-    by the room each row ACTUALLY has -- `fill` of the per-row budget in points, a label
+    by the room each row ACTUALLY has -- 80% of the per-row budget in points, a label
     needing about its own size plus leading to clear its neighbour -- and only then by
     the ceiling. With few rows the cap is slack and the axis reads at the ceiling; with
-    many it tapers. Never below `min_size`, where a name stops being worth drawing and
-    the caller should be dropping rows instead.
+    many it tapers. Never below 5 points, where a name stops being worth drawing.
 
     The ceiling is `fs(size_at_ref)` when the caller names a size, and otherwise the
-    CURRENT rcParams tick size for that axis -- which already tracks the body size. So
+    CURRENT rcParams tick size of the y-axis -- which already tracks the body size. So
     a figure that fixed no size keeps exactly the size it had, and only gains the cap.
     """
     if size_at_ref is None:
-        key = "ytick.labelsize" if axis == "y" else "xtick.labelsize"
-        size = float(mpl.font_manager.font_scalings.get(plt.rcParams[key],
-                                                       plt.rcParams[key])
-                     if isinstance(plt.rcParams[key], str) else plt.rcParams[key])
+        tick_size = plt.rcParams["ytick.labelsize"]
+        size = float(mpl.font_manager.font_scalings.get(tick_size, tick_size)
+                     if isinstance(tick_size, str) else tick_size)
     else:
         size = fs(size_at_ref)
-    axis_length_in = axes_height_inches(ax) if axis == "y" else axes_width_inches(ax)
-    n = int(n_rows or 0)
-    if axis_length_in is not None and n > 0:
-        size = min(size, fill * 72.0 * axis_length_in / n)
-    return max(float(min_size), float(size))
-
-
-def set_name_axis_fontsize(ax, n_rows, axis="y", size_at_ref=None, min_size=5.0,
-                           fill=0.80):
-    """`name_axis_fontsize`, applied to `ax`'s tick labels. Returns the size used."""
-    size = name_axis_fontsize(ax, n_rows, axis=axis, size_at_ref=size_at_ref,
-                              min_size=min_size, fill=fill)
-    ax.tick_params(axis=axis, labelsize=size)
-    return size
+    axis_height = axes_height_inches(ax)
+    if axis_height is not None and n_rows > 0:
+        size = min(size, 0.80 * 72.0 * axis_height / n_rows)
+    return max(5.0, float(size))
 
 
 def pct():
@@ -160,8 +139,8 @@ def pct():
     return r"\%" if plt.rcParams.get("text.usetex", False) else "%"
 
 
-def get_figsize(document_width_pt=document_width_pt, width_fraction=1.0, height_fraction=0.5):
-    """Figure size in inches from a LaTeX \\showthe\\columnwidth width in points."""
+def get_figsize(width_fraction=1.0, height_fraction=0.5):
+    """Figure size in inches, from the width of the LaTeX document (`document_width_pt`, in points)."""
     fig_width = document_width_pt * width_fraction / 72.27
     return [fig_width, fig_width * height_fraction]
 
@@ -195,7 +174,7 @@ def label_rows(ax, names):
     """One named row per commuting zone on the y-axis, the size capped by the room of a row."""
     ax.set_yticks(np.arange(len(names)))
     ax.set_yticklabels([str(name) for name in names])
-    set_name_axis_fontsize(ax, len(names))
+    ax.tick_params(axis="y", labelsize=name_axis_fontsize(ax, len(names)))
 
 
 def annotate_right_margin(ax, entries, header):
@@ -263,18 +242,10 @@ ECONOMY_REPLICATIONS = 1000
 # K = 0 is the targeted moment (block 6); everything above it is a free check on the
 # SHAPE of the supplier-count distribution (gate V8).
 COUNT_CURVE_K_MAX = 3
-COUNT_CURVE_K = tuple(range(COUNT_CURVE_K_MAX + 1))
 
 # Radii for the amplification section; the FIRST is the headline one, used by the
 # bar chart and the scatter. Any tuple works — (100,), (100, 200), (50, 100, 200)...
 AMPLIFICATION_RADII = (100, 200)
-
-# Mean of log Dist in the EMPIRICAL estimation sample of the spatial-comovement
-# regression (both industries). The reduced form is linear in the level of the exposure,
-# so its delta/gamma is a compressed reading of an elasticity and the compression depends
-# on this number — it is what puts the model's eta and the published delta/gamma on the
-# same scale. See the untargeted-moment section.
-EMPIRICAL_MEAN_LOG_D = 5.8
 
 
 # ============================================================================
@@ -335,31 +306,21 @@ INFINITE_REGIME = "Infinite varieties"
 CF_COLORS[INFINITE_REGIME] = (0.55, 0.45, 0.65)
 
 
-def plot_zone_rows(wide, names, x_label, kind="bar", zero_rule=False, log_scale=False, figsize=None):
+def plot_zone_rows(wide, names, x_label, zero_rule=False):
     """
     One row per downstream commuting zone (the rows of `wide`, named by `names`) and one
-    mark per regime (its columns): bars from the origin, or points joined by a rule. The
-    caller sets the x limits, the legend and the margin of the axes returned.
+    bar per regime (its columns). The caller sets the x limits, the legend and the margin
+    of the axes returned.
     """
     regimes, y = list(wide.columns), np.arange(len(wide))
-    # A row must hold a zone's NAME as well as its marks: 0.28 inch at least.
+    # A row must hold a zone's NAME as well as its bars: 0.28 inch at least.
     row_height = max(0.28, 0.085 * max(len(regimes), 1))
-    _, ax = plt.subplots(figsize=figsize or (9, max(3.5, row_height * len(wide))))
-    if kind == "bar":
-        height = 0.8 / max(len(regimes), 1)
-        for k, regime in enumerate(regimes):
-            offset = ((len(regimes) - 1) / 2 - k) * height
-            ax.barh(y + offset, wide[regime].to_numpy(), height=height, alpha=1.0,
-                    color=CF_COLORS.get(regime, toulouse_color), edgecolor="white", linewidth=0.4, label=regime)
-    else:
-        for row, values in enumerate(wide.to_numpy(dtype=float)):
-            if np.isfinite(values).any():
-                ax.plot([np.nanmin(values), np.nanmax(values)], [row, row], color="0.8", linewidth=1.0, zorder=1)
-        for regime in regimes:
-            ax.plot(wide[regime].to_numpy(), y, linestyle="none", marker="o", markersize=5,
-                    color=CF_COLORS.get(regime, toulouse_color), label=regime, zorder=2)
-    if log_scale:
-        ax.set_xscale("log")
+    _, ax = plt.subplots(figsize=(9, max(3.5, row_height * len(wide))))
+    height = 0.8 / max(len(regimes), 1)
+    for k, regime in enumerate(regimes):
+        offset = ((len(regimes) - 1) / 2 - k) * height
+        ax.barh(y + offset, wide[regime].to_numpy(), height=height, alpha=1.0,
+                color=CF_COLORS.get(regime, toulouse_color), edgecolor="white", linewidth=0.4, label=regime)
     if zero_rule:
         ax.axvline(0.0, color="0.35", linewidth=1.0, zorder=3)
     label_rows(ax, names)
@@ -386,29 +347,15 @@ MU_DIRS = {1: ("step1", "step2"), 2: ("step3", "step3")}
 MOMENT_BLOCKS = ("labor", "industry", "pi_r", "gamma_ls", "reg_coef", "G0")
 
 
-def reporting_folder(industry, base="..", profile_T=True, ca_level="aa",
-                     granular=True, relax_n_lo=True, optimizer="pso",
-                     kappa=True, regression="ppml"):
-    """Reproduce main.jl's output_folder naming exactly.
-
-    The current Julia code names its tree `reporting_<ind>_profiled_aa_gran_kappa[_nlo1][_ppml]_pso`:
-    `regression="ppml"` (Poisson on the number of suppliers, the main specification) or
-    "cloglog" (robustness, and every run before the Poisson one). `kappa=False`
-    rebuilds the pre-kappa name (`..._gran[_nlo1]_pso`), whose parameter and moment
-    layouts this loader no longer reads -- it is kept only so the error is a clear
-    layout mismatch rather than a missing folder.
-    """
-    name = f"reporting_{industry}"
-    name += "_profiled" if profile_T else ""
-    name += "_aa" if ca_level == "aa" else ""
-    name += "_gran" if granular else ""
-    name += "_kappa" if (kappa and granular) else ""
-    name += "_nlo1" if (relax_n_lo and granular) else ""
+def reporting_folder(industry, base="..", relax_n_lo=True, regression="ppml"):
+    """The run folder, named as main.jl names it:
+    `reporting_<ind>_profiled_aa_gran_kappa[_nlo1][_ppml]_pso`. `regression` is "ppml" (Poisson
+    on the number of suppliers, the main specification) or "cloglog" (robustness, and every
+    run before the Poisson one)."""
     if regression not in ("ppml", "cloglog"):
         raise ValueError(f"regression must be 'ppml' or 'cloglog', got {regression!r}")
-    name += "_ppml" if (regression == "ppml" and kappa and granular) else ""
-    name += f"_{optimizer}"
-    return Path(base) / name
+    return Path(base) / (f"reporting_{industry}_profiled_aa_gran_kappa" + ("_nlo1" if relax_n_lo else "")
+                         + ("_ppml" if regression == "ppml" else "") + "_pso")
 
 
 def _read_named_value(coefs, name):
@@ -596,9 +543,7 @@ FIRM_FILES = {
 }
 
 
-def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
-                       granular=True, relax_n_lo=True, optimizer="pso", K=-1,
-                       k_max=None, parts=None, kappa=True, regression="ppml"):
+def load_granular_data(industry, mu=2, base="..", relax_n_lo=True, parts=None, regression="ppml"):
     """
     Load everything the granular / attraction-area reporting needs.
 
@@ -607,8 +552,7 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     industry : str          "aero", "auto", ...
     mu       : 1 or 2       1 = step1 best parameters (mu_1), 2 = step3 best
                             parameters (mu_2, the efficient estimate).
-    K        : int          which stage column of best_simulated_moments to read
-                            (-1 = the last, i.e. the final stage of the step).
+    relax_n_lo : bool       whether the run dropped the lower bound on N_s (run.sh's flag).
     regression : str        "ppml" (Poisson on the number of suppliers) or "cloglog"
                             (robustness): which run tree, and which data target.
     parts    : iterable     which optional blocks to read. `None` (the default) reads
@@ -652,23 +596,18 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     `suppliers`, `empirical_moments`, `empirical_moments_dict`
     and `best_simulated_moments_dict` under the same names the old notebook used —
     plus the granular / attraction-area additions (`emp_gamma_aa`, `AA_ACTIVE`,
-    `CELL_MASK`, `aa_of_ze`, `aa_names`, `T_REF_AA`, `G_target`, `se_empirical`,
-    `se_simulated`, `granular_diagnostics`, ...). The gamma blocks are at the
+    `CELL_MASK`, `aa_of_ze`, `aa_names`, `T_REF_AA`, `G_target`,
+    `granular_diagnostics`, ...). The gamma blocks are at the
     ATTRACTION-AREA level and keyed `gamma_aa`, not `emp_gamma_ls`. `G_target` (block 6)
     is G_K.csv at K = 0: the share of French regions without a supplier.
     """
     if mu not in MU_DIRS:
         raise ValueError(f"mu must be 1 (step1) or 2 (step3), got {mu}")
     parts = resolve_parts(parts)
-    # Highest K kept from the count-curve inputs. Defaults to the notebook constant, so
-    # raising COUNT_CURVE_K_MAX in the Constants cell widens everything at once.
-    k_max = COUNT_CURVE_K_MAX if k_max is None else int(k_max)
     step_dir, inf_step = MU_DIRS[mu]
 
     input_folder = Path(base) / f"baseline_{industry}"
-    folder = reporting_folder(industry, base=base, profile_T=profile_T, ca_level=ca_level,
-                              granular=granular, relax_n_lo=relax_n_lo, optimizer=optimizer,
-                              kappa=kappa, regression=regression)
+    folder = reporting_folder(industry, base=base, relax_n_lo=relax_n_lo, regression=regression)
     if not folder.exists():
         found = sorted(file_path.name for file_path in Path(base).glob(f"reporting_{industry}_*") if file_path.is_dir())
         hint = ("existing trees for this industry: " + ", ".join(found)) if found else \
@@ -829,7 +768,7 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     sector_codes = None
     G_curve, G_curve_K, G_pmf = None, None, None
     gk_path = input_folder / "G_K.csv"
-    if granular and "counts" in parts:
+    if "counts" in parts:
         # G_K.csv is the data pipeline's `t_G` (Step 6 of the build): `G` is the share
         # of a sector's active cells with EXACTLY K suppliers (the pmf, summing to 1
         # over K), `G_cs` its cumulative sum when present. The K = 0 row is the
@@ -881,7 +820,9 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
                     raise ValueError(f"G_K.csv, A129={code}: G_cs is not the cumulative sum "
                                      f"of G (max gap {gap:.2e}) -- the pmf reading of G "
                                      "is then not the pipeline's.")
-        keep = [i for i, k in enumerate(G_curve_K) if k <= k_max]
+        # The curve is kept up to the notebook constant: raising COUNT_CURVE_K_MAX in the
+        # Constants cell widens every count figure and table at once.
+        keep = [i for i, k in enumerate(G_curve_K) if k <= COUNT_CURVE_K_MAX]
         G_curve_K = [G_curve_K[i] for i in keep]
         G_curve = G_curve[:, keep]
         # A (sector, K) row absent from G_K.csv is a K no cell has: share 0 (the
@@ -913,7 +854,7 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     # sector another sector's zero-supplier target — the count moment then reads as a
     # fit failure (or a suspiciously good fit) in the wrong sector, in Julia and here
     # alike. Compare the sets, not the counts.
-    if granular and sector_codes is not None and filter_N_upstream_df is not None:
+    if sector_codes is not None and filter_N_upstream_df is not None:
         count_curve_sectors = [str(a) for a in sector_codes]
         if count_curve_sectors != list(sector_names):
             raise ValueError(
@@ -936,7 +877,7 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
             if (CELL_MASK & ~has_n_ls).any():
                 print(f"[load] cells_ls.csv has no n_ls for {int((CELL_MASK & ~has_n_ls).sum())} "
                       "simulated cells; ln n_ls set to 0 there (Julia refuses such a tree).")
-    elif kappa:
+    else:
         print(f"[load] {cells_path} not found: T_ls = T_a n_ls^kappa cannot be gathered "
               "to cells, so the Ricardian geometry and the economy are unavailable.")
 
@@ -945,9 +886,8 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
                   agg_industry_share.astype(float),
                   emp_pi_r,
                   emp_gamma_T.ravel(),             # C-order on (S, n_Tcol) == Julia vec((T_COL_DIM, S))
-                  reg_coef.astype(float)]
-    if granular:
-        blocks_emp.append(G_target)
+                  reg_coef.astype(float),
+                  G_target]
     block_sizes = [b.size for b in blocks_emp]
     empirical_moments_full = np.concatenate(blocks_emp)
 
@@ -971,9 +911,7 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     # `run_reporting` to have run on this step, and used to fail here when it had not.
     best_simulated_moments = best_parameters_list = best_params = None
     emp_blocks = sim_blocks = stage_blocks = None
-    keys = ["agg_labor_share", "agg_industry_share", "emp_pi_r", "gamma_aa", "reg_coef"]
-    if granular:
-        keys.append("G0")
+    keys = ["agg_labor_share", "agg_industry_share", "emp_pi_r", "gamma_aa", "reg_coef", "G0"]
     if "moments" in parts:
         sim_path = step_folder / "best_simulated_moments.npy"
         if not sim_path.exists():
@@ -994,12 +932,12 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
         if best_simulated_moments.shape[0] != empirical_moments_full.size:
             raise ValueError(
                 f"simulated moment vector has {best_simulated_moments.shape[0]} rows but the "
-                f"empirical layout has {empirical_moments_full.size}. The run's "
-                "granular/ca_level flags and the ones passed here disagree.")
+                f"empirical layout has {empirical_moments_full.size}: the run was estimated "
+                "on other inputs than those of the baseline folder.")
 
         edges = np.cumsum(block_sizes)[:-1]
         emp_blocks = dict(zip(keys, np.split(empirical_moments_full, edges)))
-        sim_blocks = dict(zip(keys, np.split(best_simulated_moments[:, K], edges)))
+        sim_blocks = dict(zip(keys, np.split(best_simulated_moments[:, -1], edges)))      # the last stage
         # The gamma block is (S, n_Tcol): the areas, the global supplier, then the countries.
         # `foreign_share` is the sector's import share (sum of the foreign columns),
         # `gamma_foreign` (S, 1 + P) the foreign columns themselves.
@@ -1008,8 +946,7 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
             blocks["gamma_aa"], blocks["gamma_foreign"] = gamma_block[:, :n_AA], gamma_block[:, n_AA:]
             blocks["foreign_share"] = gamma_block[:, n_AA:].sum(axis=1)
 
-        # All stages, block by block, with the STAGE axis last — the layout
-        # analysis.ipynb's `best_simulated_moments_dict[key][..., K]` expects.
+        # All stages, block by block, with the STAGE axis last.
         stage_blocks = dict(zip(keys, np.split(best_simulated_moments, edges, axis=0)))
         gamma_block = stage_blocks["gamma_aa"].reshape(S, n_Tcol, -1)
         stage_blocks["gamma_aa"], stage_blocks["foreign_share"] = gamma_block[:, :n_AA], gamma_block[:, n_AA]
@@ -1019,7 +956,7 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     bp_path = step_folder / "best_parameters_list.npy"
     if bp_path.exists():
         best_parameters_list = np.load(bp_path)
-        best_params = best_parameters_list[:, K] if best_parameters_list.ndim > 1 \
+        best_params = best_parameters_list[:, -1] if best_parameters_list.ndim > 1 \
             else best_parameters_list
 
     # ------------------------------------------- inference: fake worlds -------
@@ -1104,9 +1041,8 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
                      "Industry shares": sector_share_labels,
                      "Downstream sales": [f"pi_r[{a}]" for a in aa_names[1:]],
                      "Regional sourcing shares": _source_labels("gamma", "f_foreign", "gamma_F"),
-                     "Extensive margin": [f"beta_d[{label}]" for label in reg_coef_labels[:-1]] + ["beta_kappa"]}
-    if granular:
-        moment_blocks["Zero-supplier share"] = [f"G0[{name}]" for name in sector_names]
+                     "Extensive margin": [f"beta_d[{label}]" for label in reg_coef_labels[:-1]] + ["beta_kappa"],
+                     "Zero-supplier share": [f"G0[{name}]" for name in sector_names]}
     param_blocks = {"chi_L": ["chi_L"],
                     "Industry shares": sector_share_labels,
                     "Productivity": [f"A[{a}]" for a in aa_names[1:]],
@@ -1128,7 +1064,7 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
 
     # ------------------------------------------------- granular diagnostics
     diag_path = inference_folder / "granular_diagnostics.npz"
-    granular_diag = read_npz(diag_path) if granular and diag_path.exists() else None
+    granular_diag = read_npz(diag_path) if diag_path.exists() else None
 
     # ------------------------------- optional artefacts (geography, panels) -----
     # Everything below is best-effort: it is what the DOWNSTREAM cells of the old
@@ -1161,11 +1097,10 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
 
     return {
         # identity / paths
-        "industry": industry, "mu": mu, "K": K, "parts": sorted(parts),
+        "industry": industry, "mu": mu, "parts": sorted(parts),
         "base": base,
         "input_folder": input_folder, "folder": folder,
         "step_dir": step_dir, "inference_step": inf_step,
-        "granular": granular, "ca_level": ca_level,
         # dimensions
         "S": S, "R": R, "n_AA": n_AA, "n_coef": n_coef, "coef_spec": coef_spec, "n_tau": n_tau,
         "sector_names": sector_names, "sector_codes": sector_codes, "aa_names": aa_names,
@@ -1205,8 +1140,7 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
         "best_parameters_list": best_parameters_list, "best_params": best_params,
         "empirical_moments_dict": emp_blocks,
         "simulated_moments_dict": sim_blocks,
-        # every stage, stage axis LAST — the analysis.ipynb layout
-        # (`best_simulated_moments_dict[key][..., K]`)
+        # every stage, stage axis LAST
         "best_simulated_moments_dict": stage_blocks,
         # geography / panels (None when the file is absent)
         "idf_ze": idf_ze, "france": france,
@@ -1224,11 +1158,6 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
         "world_residuals": world_residuals, "Omega_world": Omega_world,
         "W_world": W_world, "world_inference": world_inference,
         "moment_intervals": moment_intervals, "search_history": search_history,
-        # the pre-world inference objects, no longer written by the Julia code; kept as
-        # None so a function that tests for them degrades instead of raising
-        "Sigma_data": None, "Sigma_sim": None, "Omega": None, "W_step3": None,
-        "se_empirical": None, "se_simulated": None,
-        "G_curve_sim": None, "G_curve_sim_se": None, "G_curve_sim_K": None,
         "granular_diagnostics": granular_diag,
     }
 
@@ -1770,7 +1699,7 @@ def variety_counts(data):
     return None if n_hat is None else np.asarray(n_hat, dtype=float).ravel()
 
 
-def sector_spending(data, value_col="share"):
+def sector_spending(data):
     """Spending of each downstream zone on each sector in the economy at hand, a Series over
     (`ze2010_downstream`, `_s`), averaged over the realisations that `suppliers` pools."""
     suppliers = data.get("suppliers")
@@ -1779,7 +1708,7 @@ def sector_spending(data, value_col="share"):
             f"no suppliers.parquet under {data['folder']}/{data.get('step_dir','<step>')}/ "
             "— the sector split of a buyer's euro is read off the realised economy.")
     spend = (suppliers.assign(_s=_parquet_sector_index(data, suppliers))
-             .groupby(["ze2010_downstream", "_s"])[value_col].sum())
+             .groupby(["ze2010_downstream", "_s"])["share"].sum())
     if "replication" in suppliers.columns:
         spend = spend / float(suppliers["replication"].nunique())
     return spend
@@ -1848,7 +1777,7 @@ class Economy(dict):
     __slots__ = ("value", "meta")
 
 
-def extended_parameters(data, n_hat=None, theta=None, verbose=True):
+def extended_parameters(data, verbose=True):
     """
     `theta+`: the head the optimiser searched, the two blocks the model calibrates, and
     the calibration held fixed — read from the run rather than assumed.
@@ -1863,26 +1792,22 @@ def extended_parameters(data, n_hat=None, theta=None, verbose=True):
     estimate = unpack_estimated_T(data)     # T, gauge-fixed, plus alpha and theta; checks the layout
     best_params = np.asarray(data["best_params"], dtype=float).ravel()
     S, R_d = data["S"], len(data["aa_names"])
-    if theta is None:
-        # ONE route to theta, `model_theta`, which prefers `load_parameters.jl` — the
-        # value the economy on disk was solved at. A second reading here would be a
-        # second place for the notebook to drift from the estimator.
-        theta = model_theta(data, verbose=verbose)
-        julia_theta = _theta_from_julia(data.get("base"))
-        theta_source = "run" if _theta_of_run(data) is not None else ("load_parameters.jl" if julia_theta is not None and abs(julia_theta - theta) <= 1e-12
-               else ("stats.csv" if data.get("coefs") is not None
-                     and _read_named_value(data["coefs"], "theta") is not None
-                     else "THETA_DEFAULT"))
-    else:
-        theta_source = "caller"
+    # ONE route to theta, `model_theta`, which prefers `load_parameters.jl` — the
+    # value the economy on disk was solved at. A second reading here would be a
+    # second place for the notebook to drift from the estimator.
+    theta = model_theta(data, verbose=verbose)
+    julia_theta = _theta_from_julia(data.get("base"))
+    theta_source = "run" if _theta_of_run(data) is not None else ("load_parameters.jl" if julia_theta is not None and abs(julia_theta - theta) <= 1e-12
+           else ("stats.csv" if data.get("coefs") is not None
+                 and _read_named_value(data["coefs"], "theta") is not None
+                 else "THETA_DEFAULT"))
     if theta_source == "THETA_DEFAULT" and verbose:
         print(f"  [theta+] WARNING theta fell back to THETA_DEFAULT = {theta:g}: neither "
               "load_parameters.jl nor stats.csv was readable, so every "
               "theta*alpha-scaled object here rests on a notebook constant rather than "
               "on the value the economy was solved at.")
 
-    if n_hat is None:
-        n_hat = variety_counts(data)
+    n_hat = variety_counts(data)
     if n_hat is None:
         raise ValueError("no N_hat_s available — the variety count is what sets the size "
                          "of a realised economy, so it is part of theta+.")
@@ -1927,8 +1852,7 @@ def _good_order(data):
 
 
 def simulate_economy(data, theta_plus=None, *, alpha=None, equalise_T=False, kappa=None, n_rep=None,
-                     u_draws=None, u_foreign=None, seed=20260912, geometry=None, n_hat=None,
-                     buyers=None, verbose=False):
+                     u_draws=None, u_foreign=None, seed=20260912, geometry=None, buyers=None):
     """
     The realised finite-variety economy at `theta+`, by the forward map `solve_network`
     runs — the Ricardian block AND the value block, so `D_r`, `theta_rs`, `c_tilde_r` and
@@ -1998,9 +1922,7 @@ def simulate_economy(data, theta_plus=None, *, alpha=None, equalise_T=False, kap
     unchanged) plus the value block per (replication, buyer) and the cost shares.
     """
     if theta_plus is None:
-        theta_plus = extended_parameters(data, n_hat=n_hat, verbose=verbose)
-    elif n_hat is not None:                              # the caller's count replaces theta+'s
-        theta_plus = {**theta_plus, "N": np.asarray(n_hat).ravel().astype(int)}
+        theta_plus = extended_parameters(data, verbose=False)
     active_geometry = (sourcing_geometry(data, alpha=alpha, equalise_T=equalise_T,
                            **({} if kappa is None else {"kappa": kappa}))
          if geometry is None else geometry)
@@ -2205,7 +2127,7 @@ def simulate_economy(data, theta_plus=None, *, alpha=None, equalise_T=False, kap
     return economy
 
 
-def economy_identities(econ, theta_plus, tol=1e-12, verbose=True):
+def economy_identities(econ, theta_plus, verbose=True):
     """
     The identities the forward map satisfies exactly, as a check on the port rather than
     on the economy: each one fixes a different step, so a mismatch NAMES the step.
@@ -2257,7 +2179,7 @@ def economy_identities(econ, theta_plus, tol=1e-12, verbose=True):
                                     np.abs(value_block["theta_total_rs"].sum(axis=1) - 1.0).max()))
     gaps["D_r_from_shares"] = float(np.abs(value_block["D_r"] - (1.0 + domestic_share_sum)).max())
     gaps["D_total_split"] = float(np.abs(value_block["D_total_r"] - value_block["D_r"] - value_block["M_rs"].sum(axis=1)).max())
-    ok = all(v <= tol for v in gaps.values())
+    ok = all(v <= 1e-12 for v in gaps.values())
     if verbose:
         print("  [identities] " + "  ".join(f"{k} {v:.2e}" for k, v in gaps.items())
               + ("  -> ok" if ok else "  -> FAIL"))
@@ -2266,7 +2188,7 @@ def economy_identities(econ, theta_plus, tol=1e-12, verbose=True):
     return gaps
 
 
-def check_against_julia(data, theta_plus=None, econ=None, tol=1e-10, verbose=True):
+def check_against_julia(data, theta_plus=None, verbose=True):
     """
     The cross-language gate: rebuild the ESTIMATED economy here from `theta+` and Julia's
     own draws, then compare it with `suppliers.parquet` row by row.
@@ -2319,11 +2241,10 @@ def check_against_julia(data, theta_plus=None, econ=None, tol=1e-10, verbose=Tru
     if theta_plus is None:
         theta_plus = extended_parameters(data, verbose=verbose)
     n_rep = u_draws.shape[2]
-    if econ is None:
-        u_foreign = data.get("post_hoc_u_foreign")
-        u_foreign = None if u_foreign is None else [np.asarray(u_foreign, dtype=float)[:, :, b] for b in range(n_rep)]
-        econ = simulate_economy(data, theta_plus, u_draws=[u_draws[:, :, b] for b in range(n_rep)],
-                                u_foreign=u_foreign, n_rep=n_rep, verbose=verbose)
+    u_foreign = data.get("post_hoc_u_foreign")
+    u_foreign = None if u_foreign is None else [np.asarray(u_foreign, dtype=float)[:, :, b] for b in range(n_rep)]
+    econ = simulate_economy(data, theta_plus, u_draws=[u_draws[:, :, b] for b in range(n_rep)],
+                            u_foreign=u_foreign, n_rep=n_rep)
 
     sector = _parquet_sector_index(data, suppliers)
     replication = suppliers["replication"].to_numpy().astype(int)
@@ -2357,7 +2278,7 @@ def check_against_julia(data, theta_plus=None, econ=None, tol=1e-10, verbose=Tru
     comparison = pd.DataFrame(rows).set_index("sector")
     worst_w = int(np.nansum(comparison["winner_mismatch"])) + int(np.nansum(np.abs(comparison["missing_rows"])))
     worst_e = float(np.nanmax(comparison["max_rel_exp"]))
-    comparison.attrs["agrees"] = bool(worst_w == 0 and worst_e <= tol)
+    comparison.attrs["agrees"] = bool(worst_w == 0 and worst_e <= 1e-10)
     if verbose:
         print(f"  [julia] {int(comparison['rows'].sum())} linkages compared over {n_rep} "
               f"replications: {worst_w} winner mismatches, max relative gap on exp_val "
@@ -2367,7 +2288,7 @@ def check_against_julia(data, theta_plus=None, econ=None, tol=1e-10, verbose=Tru
     return comparison
 
 
-def economy_frame(econ, theta_plus, drop_zero=False):
+def economy_frame(econ, theta_plus):
     """
     The economy as a frame in `suppliers.parquet`'s own schema.
 
@@ -2385,8 +2306,7 @@ def economy_frame(econ, theta_plus, drop_zero=False):
     parquet. Julia drops rows whose `share` is exactly zero (a variety past `N_hat` carries weight
     zero there and would otherwise read as a supplier that supplies nothing). Here every
     row carries a positive share by construction, since the economy is drawn at `N_hat`
-    exactly, so `drop_zero` is off by default and is a convenience for comparing against
-    a parquet rather than a correction.
+    exactly.
     """
     rows = []
     mu = theta_plus["epsilon"] / (theta_plus["epsilon"] - 1.0)
@@ -2419,8 +2339,6 @@ def economy_frame(econ, theta_plus, drop_zero=False):
             "replication": np.repeat(replication + 1, n_buyers)}))
     frame = pd.concat(rows, ignore_index=True)
     frame = frame[frame["ze2010"] > 0].reset_index(drop=True)     # imported: no French linkage, no row
-    if drop_zero:
-        frame = frame[frame["share"] != 0.0].reset_index(drop=True)
     firm_key = frame[["replication", "ze2010", "A129", "variety"]].astype(int)
     frame["SIREN"] = pd.factorize(pd.MultiIndex.from_frame(firm_key))[0] + 1
     return frame[["SIREN", "A129", "ze2010", "ze2010_downstream", "share",
@@ -2444,9 +2362,7 @@ def simulated_data(data, econ, theta_plus):
 _REPORTING_CACHE = {}
 
 
-def reporting_data(industry, mu=2, parts=("core", "geography"), n_rep=None,
-                   seed=20260912, regimes=None, refresh=False, verbose=True,
-                   base="..", **kw):
+def reporting_data(industry, mu=2, parts=("core", "geography"), n_rep=None, verbose=True, base="..", **kw):
     """
     Load a run and simulate its economies: the ONE entry point a notebook run cell needs.
 
@@ -2457,9 +2373,9 @@ def reporting_data(industry, mu=2, parts=("core", "geography"), n_rep=None,
     exactly the code it reads the estimate through, and `suppliers.parquet` is not opened
     at all -- `parts` defaults to what the tests notebook needs and excludes `firm`.
 
-    The result is CACHED on the arguments. A notebook's sections each reload, and
-    re-solving three economies per section would dominate the run; `refresh=True` drops
-    the entry, which is what to do after editing `simulate_economy`.
+    The result is CACHED on the arguments: a notebook's sections each reload, and
+    re-solving three economies per section would dominate the run. Reloading `utils` (the
+    notebook's import cell) empties the cache.
 
     To compare against Julia's own realisation instead, load with `parts` including
     `"firm"` and call `check_against_julia`. That is the one thing the parquet is for.
@@ -2470,25 +2386,19 @@ def reporting_data(industry, mu=2, parts=("core", "geography"), n_rep=None,
     # heavily the regimes were drawn -- silently, since both are legitimate economies.
     if n_rep is None:
         n_rep = ECONOMY_REPLICATIONS
-    key = (industry, mu, tuple(sorted(resolve_parts(parts))), n_rep, seed, base,
-           tuple(sorted(kw.items())),
-           None if regimes is None else tuple(sorted(regimes)))
-    if refresh:
-        _REPORTING_CACHE.pop(key, None)
+    key = (industry, mu, tuple(sorted(resolve_parts(parts))), n_rep, base, tuple(sorted(kw.items())))
     if key not in _REPORTING_CACHE:
         data = load_granular_data(industry, mu=mu, parts=parts, base=base, **kw)
         theta_plus = extended_parameters(data, verbose=verbose)
-        regime_economies = economy_by_regime(data, theta_plus, regimes=regimes, n_rep=n_rep, seed=seed,
-                                 verbose=verbose)
+        regime_economies = economy_by_regime(data, theta_plus, n_rep=n_rep, verbose=verbose)
         _REPORTING_CACHE[key] = {regime: {**data_like, "economy": e, "theta_plus": theta_plus}
                                  for regime, (e, data_like) in regime_economies.items()}
     return _REPORTING_CACHE[key]
 
 
-def economy_by_regime(data, theta_plus=None, regimes=None, n_rep=None, seed=20260912,
-                      baseline="Both forces", verbose=True):
+def economy_by_regime(data, theta_plus, n_rep=None, verbose=True):
     """
-    Read `theta+` off the run and simulate EVERY economy from it — the estimated one and
+    Simulate EVERY economy of `CF_REGIMES` from `theta+` — the estimated one and
     the counterfactuals alike, by one map, with `N` held fixed throughout.
 
     This is the arrangement the post-hoc block is no longer needed for. `theta+` follows
@@ -2508,12 +2418,6 @@ def economy_by_regime(data, theta_plus=None, regimes=None, n_rep=None, seed=2026
     Returns `{regime: (economy, data_like)}` where `data_like` is `data` with the
     regime's own frame in place of the parquet.
     """
-    if theta_plus is None:
-        theta_plus = extended_parameters(data, verbose=verbose)
-    regimes_used = CF_REGIMES if regimes is None else regimes
-    if baseline not in regimes_used:
-        raise KeyError(f"baseline {baseline!r} not among {list(regimes_used)}.")
-
     if data.get("post_hoc_u") is not None and data.get("suppliers") is not None:
         try:
             agree = check_against_julia(data, theta_plus, verbose=verbose)
@@ -2529,8 +2433,8 @@ def economy_by_regime(data, theta_plus=None, regimes=None, n_rep=None, seed=2026
               "get that check; it is not needed for anything below.")
 
     economies = {}
-    for regime, kw in regimes_used.items():
-        e = simulate_economy(data, theta_plus, n_rep=n_rep, seed=seed, verbose=False, **kw)
+    for regime, regime_options in CF_REGIMES.items():
+        e = simulate_economy(data, theta_plus, n_rep=n_rep, **regime_options)
         economy_identities(e, theta_plus, verbose=False)
         economies[regime] = (e, simulated_data(data, e, theta_plus))
         if verbose:

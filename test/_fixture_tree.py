@@ -132,10 +132,4 @@ def build(seed=11, alpha=(0.4,), category_geometry=False, foreign_geography=Fals
     np.save(f"{run}/step3/best_parameters_list.npy", theta_hat[:, None])
     np.save(f"{run}/step3/post_hoc_N_hat.npy", np.array([4, 7, 5]))
 
-    KW = dict(base=TMP, regression="cloglog", profile_T=True, ca_level="aa", granular=True,
-              relax_n_lo=True, optimizer="pso")
-    return TMP, KW
-
-
-KW_TEMPLATE = dict(profile_T=True, ca_level="aa", granular=True,
-                   relax_n_lo=True, optimizer="pso")
+    return TMP, dict(base=TMP, regression="cloglog", relax_n_lo=True)
