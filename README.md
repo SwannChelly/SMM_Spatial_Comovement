@@ -33,12 +33,12 @@ SMM_Spatial_Comovement/
 ├── inference.jl         # fake worlds: W from Cov(β_world − β_sim), parametric-bootstrap inference
 │
 ├── utils.py, report_lib.py, diffusion_lib.py, granular_lib.py   # Python reporting
-├── model_report.ipynb, tests_counterfactuals.ipynb, gates.ipynb
-├── analysis.ipynb       # LEGACY notebook (continuum ZE model)
+├── model_report.ipynb, tests_counterfactuals.ipynb, tests_counterfactuals_local.ipynb, gates.ipynb
 │
 ├── test/                # Python gates for the reporting (Julia tests are in old_version/test/)
 ├── documentation/       # conceptual docs (written for the multi-specification code)
-├── old_version/         # the previous multi-specification Julia code, frozen
+├── old_version/         # the previous multi-specification Julia code, frozen; reporting_2026_12/: the
+│                        #   Python sections the paper does not use (frozen libraries, notebooks, gates)
 └── CLAUDE.md            # implementation reference, invariants, changelog
 ```
 
@@ -69,11 +69,13 @@ zero-supplier share with their 95% fake-world bands, two untargeted moments (the
 and the share of purchases by distance category), the parameters
 `(alpha, kappa, N_s)` with their fake-world intervals, and the fake-world weighting of
 block 5. It reads `step2/world_residuals.npz`, `step2/Omega_world.npy` and
-`<step>/inference_world/` (no data covariance), and the moment sensitivity of
-`<step>/sensitivity/`: one-parameter profiles in the form of Catherine et al.'s Figure
-D.1 and a common-random-numbers Jacobian over every parameter.
+`<step>/inference_world/` (no data covariance), the truth test and the identification
+profiles of `(alpha, kappa)` (`step3/sensitivity/identification_*.npz`).
 `tests_counterfactuals.ipynb` interrogates the model one test at a time and runs the
-counterfactuals. Set `MU = 1` or `MU = 2` in the Constants cell to read the step-1 or
+counterfactuals the paper uses (amplification, sourcing distance, concentration, local share).
+The one-parameter profiles, the Jacobian and the other counterfactual tests are archived in
+`old_version/reporting_2026_12/` with a frozen copy of the libraries they need (Julia still
+writes the profiles and the Jacobian). Set `MU = 1` or `MU = 2` in the Constants cell to read the step-1 or
 the step-3 estimate.
 
 Neither notebook holds a function definition. Everything they call is in `utils.py`,

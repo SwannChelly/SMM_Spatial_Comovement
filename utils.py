@@ -61,16 +61,6 @@ sim_color = (0.247, 0.404, 0.667)
 FONT_SIZE_REF = 15.0
 font_size = 15.0
 
-# The LaTeX preamble used when `usetex=True`. fontenc T1 is there for the per-buyer
-# figures, whose tick labels are French commuting-zone names: it gives real accented
-# glyphs rather than composed ones, and correct hyphenation for accented words. utf8
-# inputenc is a no-op on TeX Live 2018 and later, where it is already the default --
-# MEASURED: the amsmath-only preamble renders "Ile-De-France" and "Chateauroux" without
-# error on TeX Live 2023 -- and is kept only so an older installation still compiles.
-LATEX_PREAMBLE = (r"\usepackage[utf8]{inputenc}"
-                  r"\usepackage[T1]{fontenc}"
-                  r"\usepackage{amsmath}\usepackage{amssymb}")
-
 
 def _rc_from_base(size):
     """The rcParams the body size drives."""
@@ -158,31 +148,6 @@ def set_name_axis_fontsize(ax, n_rows, axis="y", size_at_ref=None, min_size=5.0,
     return size
 
 
-def set_paper_style(font_size=None, usetex=False, preamble=None, family="serif"):
-    """
-    Set the body font size, and optionally route text through LaTeX.
-
-    This is the one call a notebook makes; it rebinds the module-level `font_size`, so
-    every `fs(...)` in every library follows and the figure family stays internally
-    proportioned. `usetex` is OFF by default and is never enabled at import, because a
-    missing LaTeX installation would then fail every figure in the test gates rather
-    than in the notebook that asked for it.
-
-    Returns the rcParams the call applied, so a cell shows what it did.
-    """
-    # the parameter carries the module global's name -- which is the name to write at a
-    # call site -- so the rebinding goes through `globals()` rather than `global`.
-    if font_size is not None:
-        globals()["font_size"] = float(font_size)
-    rc_params = _rc_from_base(globals()["font_size"])
-    rc_params["font.family"] = family
-    rc_params["text.usetex"] = bool(usetex)
-    if usetex:
-        rc_params["text.latex.preamble"] = LATEX_PREAMBLE if preamble is None else preamble
-    plt.rcParams.update(rc_params)
-    return rc_params
-
-
 def pct():
     """
     A literal per-cent sign, escaped when text goes through LaTeX.
@@ -255,9 +220,6 @@ ECONOMY_REPLICATIONS = 1000
 #
 # K = 0 is the targeted moment (block 6); everything above it is a free check on the
 # SHAPE of the supplier-count distribution (gate V8).
-# Test 8 sweeps the similarity threshold rather than defending one value.
-PORTFOLIO_TAUS = (0.6, 0.7, 0.8)
-
 COUNT_CURVE_K_MAX = 3
 COUNT_CURVE_K = tuple(range(COUNT_CURVE_K_MAX + 1))
 
@@ -397,72 +359,18 @@ def _ze_key(x):
 
 
 SENS_KINDS = {1: "aggregate", 2: "alpha", 3: "kappa", 4: "T", 5: "N"}
-SENS_BLOCK_NAMES = {1: None, 2: "Trade cost", 3: "Density", 4: "Comparative advantage",
-                    5: "Variety count"}
 
 
-def _sens_aggregate_block(label):
-    return ("chi_L" if label == "chi_L" else
-            "Industry shares" if label.startswith("chi_s") else "Productivity")
-
-
-def load_sensitivity(sens_dir, moment_labels=None):
+def load_sensitivity(sens_dir):
     """
-    Read `<step>/sensitivity/` (sensitivity.jl).
+    Read the identification profiles of `<step>/sensitivity/` (sensitivity.jl).
 
-    Returns {"jacobian": {...} or None, "profiles": {label: {...}},
-    "identification": {label: {...}}, "report": str}.
-    The Jacobian entry carries `J`, `J_est`, `J_sd` (one draw set), `J_se = J_sd/sqrt(K)`
-    (the standard error of the reported mean, which is what the noise-to-signal mask
-    must compare with), the elasticities `J_elast = J * scale_j / m_i` with
-    `scale_j = theta_j` (alpha, T, head, N_s) or 1 for kappa (a semi-elasticity: kappa
-    is an exponent that can sit at zero), their SE, the labels, and the parameter
-    blocks in column order.
+    Returns {"identification": {label: {...}}, "dir": sens_dir}. The Jacobian and the
+    one-parameter profiles that sensitivity.jl also writes there are no longer read
+    (archived with their figures in old_version/reporting_2026_12/).
     """
     sens_dir = Path(sens_dir)
-    result = {"jacobian": None, "profiles": {}, "report": None, "dir": sens_dir}
-    jacobian_path = sens_dir / "jacobian.npz"
-    if jacobian_path.exists():
-        with np.load(jacobian_path) as archive:
-            jacobian = {k: archive[k] for k in archive.files}
-        jacobian["labels"] = [l for l in (sens_dir / "jacobian_param_labels.txt").read_text()
-                        .splitlines() if l.strip()]
-        jacobian["kind"] = np.rint(jacobian["kind"]).astype(int)
-        J, J_sd = np.atleast_2d(jacobian["J"]), np.atleast_2d(jacobian["J_sd"])
-        if moment_labels is not None:
-            rows = (sens_dir / "jacobian_moment_labels.txt").read_text().splitlines()
-            if J.shape[0] != len(rows) or rows != list(moment_labels):
-                raise ValueError(f"the moment rows of {jacobian_path} are not the layout rebuilt here: "
-                                 "the run was written with another order of the moment blocks, re-run it.")
-        K = max(int(np.ravel(jacobian["K"])[0]), 1)
-        jacobian["J_se"] = J_sd / np.sqrt(K)
-        scale = np.where(jacobian["kind"] == 3, 1.0, np.asarray(jacobian["theta"], float))
-        base_moments = np.asarray(jacobian["m_base"], float)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            elasticity_factor = scale[None, :] / np.where(np.abs(base_moments) > 1e-12, base_moments, np.nan)[:, None]
-        jacobian["J_elast"], jacobian["J_elast_se"] = J * elasticity_factor, jacobian["J_se"] * np.abs(elasticity_factor)
-        names = [SENS_BLOCK_NAMES[k] or _sens_aggregate_block(l)
-                 for k, l in zip(jacobian["kind"], jacobian["labels"])]
-        block_names, block_sizes = [], []
-        for name in names:
-            if block_names and block_names[-1] == name:
-                block_sizes[-1] += 1
-            else:
-                block_names.append(name); block_sizes.append(1)
-        jacobian["block_names"], jacobian["block_sizes"] = block_names, block_sizes
-        result["jacobian"] = jacobian
-    index_path = sens_dir / "profiles_index.txt"
-    if index_path.exists():
-        for line in index_path.read_text().splitlines():
-            if not line.strip():
-                continue
-            label, file_name = line.split("\t")
-            with np.load(sens_dir / file_name) as archive:
-                profile = {k: archive[k] for k in archive.files}
-            profile["targets"] = np.rint(profile["targets"]).astype(int) - 1      # 0-based
-            profile["kind"] = SENS_KINDS[int(np.ravel(profile["kind"])[0])]
-            profile["estimate"] = float(np.ravel(profile["estimate"])[0])
-            result["profiles"][label] = profile
+    result = {"dir": sens_dir}
     # The identification profiles (after Step 4): the same sweeps with the other elasticity at
     # the bounds of its Step-4 interval. `m_est` is (low, estimate, high) x grid x moments.
     result["identification"] = {}
@@ -478,8 +386,6 @@ def load_sensitivity(sens_dir, moment_labels=None):
             profile["other_kind"] = SENS_KINDS[int(np.ravel(profile["other_kind"])[0])]
             profile["estimate"] = float(np.ravel(profile["estimate"])[0])
             result["identification"][label] = profile
-    report_path = sens_dir / "profiles_report.txt"
-    result["report"] = report_path.read_text() if report_path.exists() else None
     return result
 
 
@@ -551,32 +457,13 @@ def _region_labels(data):
     return labels
 
 
-def ze_name_of_code(data):
-    """ZE code -> display name, for anything keyed on the code rather than the index."""
-    labels = _region_labels(data)
-    return dict(zip(labels["ze2010"], labels["ze2010_name"]))
-
-
-def aa_display_names(data):
-    """
-    Attraction-area display names, in AA column order.
-
-    Area `a` is anchored on the a-th downstream region, so its name is that commuting
-    zone's name — which is what a reader recognises, unlike the bare ZE code.
-    """
-    name_of_code = ze_name_of_code(data)
-    return [name_of_code.get(str(a), str(a)) for a in data["aa_names"]]
-
-
-PARTS_ALL = ("counts", "moments", "inference", "jacobian", "sensitivity", "geography",
-             "firm")
+PARTS_ALL = ("counts", "moments", "inference", "sensitivity", "geography", "firm")
 
 # Requesting a part pulls in what it is built from. `moments` needs the count target to
-# complete the empirical vector; `inference` and `jacobian` are read against the moment
+# complete the empirical vector; `inference` and `sensitivity` are read against the moment
 # layout, so both imply it.
 PART_IMPLIES = {"moments": ("counts",),
                 "inference": ("moments", "counts"),
-                "jacobian": ("moments", "counts"),
                 "sensitivity": ("moments", "counts")}
 
 
@@ -634,8 +521,8 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
                               inference  the FAKE-WORLD artefacts: step2/world_residuals.npz,
                                          Omega_world / W_world (block 5), and the
                                          parameter draws of <inf_step>/inference_world/
-                              jacobian   jacobian_all*.npy and its axes (no longer
-                                         written by the Julia code; None on a current tree)
+                              sensitivity the identification profiles of (alpha, kappa)
+                                         under <inf_step>/sensitivity/
                               geography  france.gpkg, regional wages
                               firm       suppliers.parquet and Julia's own draws --
                                          needed ONLY by `check_against_julia`, since the
@@ -1121,7 +1008,7 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
             search_history = {k: archive[k] for k in archive.files}
 
     # ----------------------------------------- moment and parameter labels ----
-    # Both axes of the Jacobian, rebuilt exactly as load_parameters.jl SECTION 13 does.
+    # The moment and parameter axes, rebuilt exactly as load_parameters.jl SECTION 13 does.
     #   rows    : the MASKED moment vector, six blocks;
     #   columns : the IDENTIFIED parameters, layout [chi_L | chi_s(S) | A(R_d) |
     #             T(active (s, AA or foreign), s-major) | alpha(N_TAU) | kappa], the order of the
@@ -1172,45 +1059,18 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     param_block_names = ["chi_L", "Industry shares", "Productivity",
                          "Comparative advantage", "Trade cost"]
 
-    # ------------------------------------------------------------- Jacobian ---
-    # Rows = the masked moments, columns = the parameters. The full free-parameter
-    # Jacobian is saved for diagnostics at both estimates, even under profile_T (where
-    # INFERENCE runs on the alpha-only profiled Jacobian instead).
-    #
-    # Under GRANULAR the Julia side appends the S VARIETY-COUNT columns dm/dN_s on the
-    # right (compute_jacobian's `append_N_s`): N_s is calibrated by the integer bisection
-    # exactly as T is calibrated by the Sinkhorn inversion, so both belong on the
-    # parameter axis. `<file>_n_s_columns.npy` records how many were appended; older
-    # trees have none, and the width settles it.
-    # The Jacobian and the one-parameter profiles are written by sensitivity.jl under
-    # <inf_step>/sensitivity/ (step2 at theta_hat_1, step3 at theta_hat_2):
-    #   jacobian.npz  J (mean over K independent draw sets), J_sd (sd of ONE draw set's
-    #                 derivative across those sets), J_est (estimation draws), m_base,
-    #                 theta (the column's parameter value), kind (1 head, 2 alpha,
-    #                 3 kappa, 4 T, 5 N_s), K, h.
-    #   profile_<p>.npz  one per swept parameter (see `load_sensitivity`).
-    # The Jacobian REPLACES the parameter axis rebuilt above: its columns are Julia's
-    # (head without the normalised-out entries, alpha, kappa, the identified T, N_s).
-    jacobian_entries = {k: None for k in ("J", "J_elast", "J_sd", "J_elast_sd",
-                             "jacobian_param_indices")}
-    n_N_cols = 0
-    J_est = sensitivity = None
+    # ------------------------------------------------ identification profiles ---
+    # Written by sensitivity.jl under <inf_step>/sensitivity/ after Step 4 (see
+    # `load_sensitivity`). Profiles computed at another estimate are ignored.
+    sensitivity = None
     sens_dir = folder / inf_step / "sensitivity"
-    if ("jacobian" in parts or "sensitivity" in parts) and sens_dir.exists():
-        sensitivity = load_sensitivity(sens_dir, moment_labels=moment_labels)
+    if "sensitivity" in parts and sens_dir.exists():
+        sensitivity = load_sensitivity(sens_dir)
         stale = [label for label, profile in sensitivity["identification"].items()
                  if best_params is not None and not np.allclose(profile["theta_hat"], np.ravel(best_params), rtol=1e-6)]
         if stale:
             print(f"[loader] the identification profiles of {sens_dir} were computed at another estimate: ignored.")
             sensitivity["identification"] = {}
-        jacobian = sensitivity.get("jacobian")
-        if jacobian is not None:
-            jacobian_entries.update(J=jacobian["J"], J_sd=jacobian["J_se"], J_elast=jacobian["J_elast"],
-                       J_elast_sd=jacobian["J_elast_se"])
-            J_est = jacobian["J_est"]
-            param_labels = list(jacobian["labels"])
-            param_block_names, param_block_sizes = jacobian["block_names"], jacobian["block_sizes"]
-            n_N_cols = int(np.sum(jacobian["kind"] == 5))
 
     # ------------------------------------------------- granular diagnostics
     granular_diag = None
@@ -1340,11 +1200,8 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
         "moment_block_names": moment_block_names,
         "param_labels": param_labels, "param_block_sizes": param_block_sizes,
         "param_block_names": param_block_names,
-        # Jacobian (None when the file is absent)
-        "J": jacobian_entries["J"], "J_elast": jacobian_entries["J_elast"], "J_sd": jacobian_entries["J_sd"],
-        "J_elast_sd": jacobian_entries["J_elast_sd"], "n_N_cols": n_N_cols, "J_est": J_est,
+        # identification profiles of (alpha, kappa) (None when not read)
         "sensitivity": sensitivity,
-        "jacobian_param_indices": jacobian_entries["jacobian_param_indices"],
         # inference: fake worlds (None when the step has not run)
         "world_residuals": world_residuals, "Omega_world": Omega_world,
         "W_world": W_world, "world_inference": world_inference,
@@ -1356,8 +1213,6 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
         "G_curve_sim": None, "G_curve_sim_se": None, "G_curve_sim_K": None,
         "granular_diagnostics": granular_diag,
     }
-
-
 
 
 # --- The Ricardian geometry: the estimated T and alpha, and the closed-form win
@@ -1731,8 +1586,6 @@ def tau_elasticity(alpha, log_d, knots=None):
     return alpha_vector[np.searchsorted(log_knots[1:alpha_vector.size], log_distance, side="left")]
 
 
-
-
 def sourcing_geometry(data, alpha=None, equalise_T=False, kappa=None):
     """
     The exact Ricardian win probabilities `rho[s][l, r]` and the pieces they are built
@@ -1845,7 +1698,6 @@ def sourcing_geometry(data, alpha=None, equalise_T=False, kappa=None):
 # ============================================================================
 
 
-
 def _parquet_sector_index(data, suppliers):
     """
     The model's 0-based sector index for every row of `suppliers.parquet`.
@@ -1885,52 +1737,6 @@ def _n_hat_from_diagnostics(data):
                     if k in archive.files:
                         return np.asarray(archive[k], dtype=float)
     return None
-
-
-# Varieties per sector in the baseline run (`run.sh --n_max=3000`).
-N_MAX_BASELINE = 3000
-
-
-def _draw_count_from_diagnostics(data):
-    """The run's simulated varieties per sector (`n_draw`, equal to `N_MAX` when it is set),
-    or None when the run does not record it."""
-    for step in (data.get("step_dir", "step3"), "step3", "step1"):
-        diagnostics_path = data["folder"] / step / "granular_diagnostics.npz"
-        if diagnostics_path.exists():
-            with np.load(diagnostics_path, allow_pickle=True) as archive:
-                if "n_draw" in archive.files:
-                    return int(np.asarray(archive["n_draw"]).ravel()[0])
-    return None
-
-
-# ============================================================================
-# Sector ordering and buyer weights
-# ============================================================================
-
-
-def _sectors_in_code_order(data):
-    """
-    Sector display names in A129-CODE order.
-
-    Every sector-indexed table and figure in this section is presented in this order, so
-    the reader compares the same row across figures instead of re-reading a legend that
-    has been resorted by whatever the figure happens to rank on.
-    """
-    return [n for _, n in sorted(zip(data["sector_names"], data["sector_names"]))]
-
-
-def _by_sector_code(df, data, level=None):
-    """Reindex a sector-indexed frame into A129-code order, dropping absent sectors."""
-    order = [s for s in _sectors_in_code_order(data)
-             if s in (df.index if level is None else df.index.get_level_values(level))]
-    return df.reindex(order) if level is None else df.reindex(order, level=level)
-
-
-def _buyer_weights(data):
-    """Downstream buyers weighted by their purchases (the empirical pi_r target)."""
-    weights = np.asarray(data["emp_pi_r"], dtype=float).ravel()
-    return weights / weights.sum()
-
 
 
 # ============================================================================
@@ -2427,7 +2233,6 @@ def economy_identities(econ, theta_plus, tol=1e-12, verbose=True):
     return gaps
 
 
-
 def check_against_julia(data, theta_plus=None, econ=None, tol=1e-10, verbose=True):
     """
     The cross-language gate: rebuild the ESTIMATED economy here from `theta+` and Julia's
@@ -2589,40 +2394,6 @@ def economy_frame(econ, theta_plus, drop_zero=False):
     return frame[["SIREN", "A129", "ze2010", "ze2010_downstream", "share",
                 "downstream_purchase", "intermediate_derivative", "productivity",
                 "sample_weight", "variety", "replication"]]
-
-
-def continuum_economy(data, theta_plus=None, n_var=None, n_rep=2, seed=20260913, **kw):
-    """
-    The continuum benchmark: the same economy with `n_var` varieties in EVERY sector
-    instead of its calibrated `N_hat_s`. By default `n_var` is the run's `N_MAX` (`n_draw`
-    of its diagnostics), or `N_MAX_BASELINE` when the run does not record it.
-
-    This replaces `suppliers_continuum.parquet`, which Julia wrote by solving the economy
-    on the estimation draws (`N_rho` per sector) with flat weights -- i.e. the Monte-Carlo
-    evaluation of the same limit. The ESTIMATOR is therefore unchanged; what changes is
-    that it no longer costs a Julia re-run.
-
-    Two things to hold in mind. `n_var` is a numerical knob, not a parameter: the limit is
-    approached at rate 1/n_var, so read the gap against a doubled `n_var` before quoting
-    it. And the cost is O(n_rep * n_var * cells * buyers) per sector, so `n_rep` defaults
-    low -- the continuum quantities carry far less sampling noise than the granular ones
-    they are the benchmark for, since granularity is exactly what averaging out.
-    """
-    if theta_plus is None:
-        theta_plus = extended_parameters(data, verbose=False)
-    if n_var is None:
-        n_var = _draw_count_from_diagnostics(data) or N_MAX_BASELINE
-    S = data["S"]
-    return simulate_economy(data, theta_plus, n_rep=n_rep, seed=seed,
-                            n_hat=np.full(S, int(n_var)), **kw)
-
-
-def continuum_data(data, theta_plus=None, n_var=None, n_rep=2, seed=20260913, **kw):
-    """`simulated_data` for the continuum economy (`N_MAX` varieties in every sector)."""
-    if theta_plus is None:
-        theta_plus = extended_parameters(data, verbose=False)
-    econ = continuum_economy(data, theta_plus, n_var=n_var, n_rep=n_rep, seed=seed, **kw)
-    return simulated_data(data, econ, theta_plus)
 
 
 def simulated_data(data, econ, theta_plus):

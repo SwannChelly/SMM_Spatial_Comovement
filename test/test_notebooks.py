@@ -136,9 +136,13 @@ assert "plot_counterfactual_local_share" not in run6, "the retired per-region ba
 _run6_code = "\n".join(l for l in run6.splitlines() if not l.lstrip().startswith("#"))
 assert "fixed_V" not in _run6_code, "the fixed_V band is drawn again"
 hdr = next(t for k, t in src_cells if k == "markdown" and t.startswith("# Amplification"))
-assert "**eight tests**" in hdr and "| 9 |" not in hdr, "the header still advertises nine"
+assert "| 9 |" not in hdr, "the header still advertises a test 9"
+# the archived tests are named in the header, and none of their headings is left
+assert "tests_counterfactuals_archived.ipynb" in hdr, "the header does not point to the archive"
+for archived in ("## Test 3 bis", "## Test 4 ", "## Test 5 —", "## Test 7", "## Test 8"):
+    assert not any(h.startswith(archived) for h in heads), f"{archived} is back in the notebook"
 print(f"2b ok  Test 9 is merged into Test 6: {len(heads)} test headings, both halves in "
-      "Test 6's markdown, both halves called by its run cell, and the header agrees")
+      "Test 6's markdown, both halves called by its run cell; the archived tests are gone")
 
 # --- 3. the wiring runs against a tree with no parquet -------------------------------
 TMP, KW = build_tree()

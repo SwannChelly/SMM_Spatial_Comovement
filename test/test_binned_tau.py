@@ -33,7 +33,6 @@ import matplotlib
 matplotlib.use("Agg")
 import utils                                                     # noqa: E402
 import granular_lib                                              # noqa: E402
-import report_lib                                                # noqa: E402
 from _fixture_tree import build                                  # noqa: E402
 
 rng = np.random.default_rng(3)
@@ -148,37 +147,13 @@ try:
           "every regime builds on the binned tree")
 
     # --- 7. identities under binned tau ---------------------------------------------
-    gK = utils.sourcing_geometry(dK)
-    with contextlib.redirect_stdout(io.StringIO()):
-        vd = granular_lib.ca_variance_decomposition(dK)
-    tot = vd["share_CA"] + vd["share_distance"] + vd["share_covariance"]
-    assert np.allclose(tot, 1.0), tot
-    # the distance pull is theta * log tau, which is theta*alpha*log d under the power law
-    for s, blk in gK["by_sector"].items():
-        if blk["cells"].size >= 2:
-            x = gK["theta"] * blk["log_tau"]
-            row = vd.loc[dK["sector_names"][s]]
-            w = utils._buyer_weights(dK)
-            assert np.isclose(row["sd_dist"], np.sqrt(np.var(x, axis=0) @ w))
-    with contextlib.redirect_stdout(io.StringIO()):
-        lev = granular_lib.ca_distance_leverage(dK, n_grid=801, regression=None)
-    rel = np.max(np.abs(lev["check_identity"])) / max(np.abs(lev["delta_km"]).max(), 1e-12)
-    assert rel < 1e-4, rel
+    # (the variance split and the leverage identity of the comparative-advantage tests
+    # are gated with them in old_version/reporting_2026_12/test/test_binned_tau.py)
     with contextlib.redirect_stdout(io.StringIO()):
         cd = granular_lib.concentration_derivatives(regs["Both forces"], verbose=True)
     assert cd.attrs["identity_residual"] < 1e-5, cd.attrs["identity_residual"]
-    print(f"7 ok  variance split sums to one with theta*log tau as the distance term; "
-          f"leverage path integral {rel:.1e}; dH/d(theta a_bar) vs central difference "
-          f"{cd.attrs['identity_residual']:.1e}")
-
-    # --- 8. the structural moment's pair elasticity -----------------------------------
-    import pandas as pd
-    ld = np.log(np.array([10.0, 20.0, 50.0, 300.0]))   # knots 12 / 34.6 / 70 / 160 km
-    panel = pd.DataFrame({"log_distance": ld})
-    assert np.allclose(report_lib._pair_tau_elasticity(dK, panel), (ALPHAS[0],) + ALPHAS)
-    assert np.allclose(report_lib._pair_tau_elasticity(d1, panel), A1)
-    print("8 ok  the structural derivative uses alpha_k at the pair's own distance "
-          f"({[ALPHAS[0]] + list(ALPHAS)} at 10/20/50/300 km), alpha under the power law")
+    print(f"7 ok  dH/d(theta a_bar) vs central difference "
+          f"{cd.attrs['identity_residual']:.1e} under binned tau")
 finally:
     for t in trees:
         shutil.rmtree(t, ignore_errors=True)

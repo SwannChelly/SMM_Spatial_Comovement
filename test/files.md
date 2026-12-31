@@ -2,7 +2,8 @@
 
 > **The Julia scripts described below moved to `old_version/test/`** with the rest of the
 > multi-specification code (2026-10-28 light rewrite); they run against `old_version/`.
-> The Python gates (`test_*.py`) stay here and test the reporting modules.
+> The Python gates (`test_*.py`) stay here and test the reporting modules. The gates of the
+> Python sections archived on 2026-12-31 are in `old_version/reporting_2026_12/test/`.
 
 Scripts that check the estimator is doing what it should. None of them is required
 for a production run — they are run by hand when you want to *validate* a result or
@@ -164,13 +165,13 @@ here; see `granular_validation.md`.
 
 ## `test_analysis_granular_sections.py`
 
-Gates the reporting sections, now in the four modules — the identification / sensitivity
-Jacobian (the variety-count columns and the noise-to-signal mask), the untargeted-moment
-PPML (`pyfixest.fepois`, gated against `statsmodels`' Poisson GLM with explicit dummies,
-plus the decomposition identity and the fixed-effect-absorbed distance profile), the
-within-sector
-comparative-advantage comparison, the amplification measures $D_r$ and $L_r(d)$, and the
-input-output / Leontief benchmark. No Julia and no real data: it writes
+Gates the reporting sections the paper uses — the amplification measures $D_r$ and
+$L_r(d)$, the counterfactual frames and the sourcing-distance figures, and the
+input-output / Leontief benchmark. (Since 2026-12-31 the gates of the archived sections —
+the sensitivity Jacobian, the untargeted-moment PPML, the comparative-advantage tests, the
+barycentre, the incidence and the granularity report — run against the frozen libraries in
+`old_version/reporting_2026_12/test/`, together with `test_alignment_covariance.py` and
+`test_portfolio_similarity.py`.) No Julia and no real data: it writes
 synthetic run trees with the exact file layout the loader expects, then executes **the
 notebook's own code cells** against them (located by content, not by index, so inserting
 a section above does not change what is tested). The notebook alternates DEFINITION cells
@@ -217,30 +218,6 @@ point, clipped at zero, with the asymmetry gated as an ORDERING (a radius where 
 must give a more right-skewed band than one where `p` is near one half) so it cannot pass by
 luck on one configuration, and `p x N_eff = local / V` — the count of effective varieties
 landing locally, which says whether a wide band is granular or merely a few events.
-
----
-
-## `test_alignment_covariance.py` — Test 3 bis, the alignment in kilometres
-
-Gate for `Cov_rho(log T, d)`, the rate the `Equal comparative advantage` counterfactual integrates. It
-exists because the section had none: `alignment_frame` was deleted with the
-comparative-advantage section while Test 3 bis kept calling it, so the cell raised
-`NameError` at run time with nothing to catch it. Gate 1 is that regression — the cell must
-define its own `alignment_frame` and `_buyer_weights`, and the helper must be byte-identical
-to Test 8's copy, since two copies are only safe while they agree.
-
-```bash
-python test/test_alignment_covariance.py
-```
-
-Needs `numpy`, `pandas`, `matplotlib` and `scipy`; no data, no Julia. Six gates. The
-covariance is reproduced from a RAW-moment route (`E[xd] - E[x]E[d]`), algebraically
-distinct from the centred form the code evaluates, so a sign or weighting slip cannot
-cancel out; `Cov(log d, d) > 0` everywhere (two increasing functions of the same variable —
-a check, not a finding); a planted ALIGNED geometry comes out negative at the median while
-an orthogonal one does not, with the per-buyer sign flip the aggregate hides left visible
-rather than asserted away; and the buyer aggregation is the spend-weighted mean of its
-sectors, refusing both a missing parquet and a parquet whose region index does not line up.
 
 ---
 

@@ -1046,9 +1046,9 @@ def run_checks(ns, ROOT, exp):
     check("N_supplier_s read", close(g["N_supplier_s"], exp["N_supplier_s"]))
 
     print("\n=== 12. labels: the Julia layout with kappa ===")
-    check("no Jacobian when the sensitivity part is not asked for",
+    check("no identification profiles when the sensitivity part is not asked for",
           ns["load_granular_data"]("test", mu=2, base=ROOT, regression="cloglog",
-                                   parts=("core", "moments", "inference"))["J"] is None)
+                                   parts=("core", "moments", "inference"))["sensitivity"] is None)
     check("moment blocks: labor, industry-1, pi_r-1, gamma free, [beta_d ; beta_kappa], G0",
           list(d2["moment_block_sizes"]) ==
           [1, S - 1, exp["n_AA"] - 1, exp["n_gamma_kept"], exp["n_coef"] + 1, S]
@@ -1078,51 +1078,9 @@ def run_checks(ns, ROOT, exp):
     ws = ns["world_weight_summary"](d2)
     check("world_weight_summary returns the block-5 table", ws is not None and len(ws) == exp["n_coef"] + 1)
 
-    print("\n=== 13. moment sensitivity: CRN Jacobian and profiles (sensitivity.jl) ===")
-    Jd, K_S = np.array(exp["sens_Jd"]), exp["sens_K"]
-    check("the Jacobian is read from step3/sensitivity and replaces the parameter axis",
-          d2["J"].shape == (exp["n_mom_kept"], len(exp["sens_labels"]))
-          and d2["param_labels"] == exp["sens_labels"])
-    check("parameter blocks in column order, kappa its own block",
-          d2["param_block_names"] == ["chi_L", "Industry shares", "Productivity",
-                                      "Comparative advantage", "Trade cost", "Density",
-                                      "Variety count"]
-          and list(d2["param_block_sizes"]) == [1, S - 1, exp["n_AA"] - 1,
-                                               exp["n_gamma_kept"], 1, 1, S]
-          and d2["n_N_cols"] == S)
-    check("J is the mean over the K draw sets, its SE = sd / sqrt(K)",
-          close(d2["J"], Jd.mean(0)) and close(d2["J_sd"], Jd.std(0, ddof=1) / np.sqrt(K_S)))
-    sc = np.where(np.array(exp["sens_kind"]) == 3, 1.0, np.array(exp["sens_theta"]))
-    check("elasticity = J * theta_j / m_i, kappa as a semi-elasticity",
-          close(d2["J_elast"], Jd.mean(0) * sc[None, :] / np.array(exp["sens_m"])[:, None]))
-    check("the estimation-draw Jacobian is kept beside the mean", close(d2["J_est"], Jd[0]))
-    pt = ns["sensitivity_profile_table"](d2)
-    check("profile table: one row per (parameter, target moment)",
-          len(pt) == exp["n_coef"] + 1
-          and set(pt.index.get_level_values(0)) == {"alpha", f"N_s[{d2['sector_names'][0]}]"})
-    check("a planted decreasing profile reads as monotone with a negative slope",
-          bool((pt.loc["alpha", "slope"] < 0).all() and (pt.loc["alpha", "monotone"] == 1).all()))
-    i_g0 = exp["n_mom_kept"] - S
-    band = ns["world_data_band"](d2, i_g0)
-    Gw = np.load(os.path.join(ROOT, "reporting_test_profiled_aa_gran_kappa_nlo1_pso", "step2",
-                              "world_residuals.npz"))["G_world"][:, 0]
-    check("the G0 data band is the 5/95% of the worlds' empty-cell share",
-          band is not None and close(band, np.quantile(Gw, [0.05, 0.95])))
-    check("no data band for a moment the worlds do not record (labor share)",
-          ns["world_data_band"](d2, 0) is None)
     outd = os.path.join(ROOT, "out")
-    axs = ns["plot_sensitivity_profiles"](d2, save_to=os.path.join(outd, "prof.pdf"))
-    a0 = axs["alpha"].ravel()[0]
-    check("one figure per parameter, one panel per target moment",
-          set(axs) == {"alpha", f"N_s[{d2['sector_names'][0]}]"}
-          and sum(a.get_visible() for a in axs["alpha"].ravel()) == exp["n_coef"])
-    check("each panel: the estimate as a vertical line, the data moment as a horizontal one",
-          any(len(l.get_xdata()) == 2 and np.allclose(l.get_xdata(), 0.3) for l in a0.lines)
-          and any(len(l.get_ydata()) == 2 and np.ptp(l.get_ydata()) == 0
-                  and np.allclose(l.get_xdata(), [0, 1]) for l in a0.lines))
-    check("profile figures written, one file per parameter",
-          os.path.exists(os.path.join(outd, "prof_alpha.pdf"))
-          and os.path.exists(os.path.join(outd, f"prof_N_s_{d2['sector_names'][0]}.pdf")))
+    # 13. (archived) the CRN Jacobian and the one-parameter profiles are gated in
+    # old_version/reporting_2026_12/test/test_analysis_granular.py
     print("\n=== 13b. identification profiles: alpha at three kappas and the reverse ===")
     it = ns["identification_profile_table"](d2)
     check("identification table: three rows per (elasticity, target moment)",
@@ -1149,14 +1107,6 @@ def run_checks(ns, ROOT, exp):
           and all(sum(len(l.get_xdata()) == 7 for l in ax.lines) == 3 for ax in ident_axes.values()))
     check("identification figures written",
           os.path.exists(os.path.join(outd, "ident_kappa_beta_kappa.pdf")))
-
-    for fn in ("plot_identification_map", "plot_channel_elasticities", "plot_jacobian_full"):
-        try:
-            ns[fn](d2, save_to=os.path.join(outd, f"{fn}.pdf"))
-            check(f"{fn} on the sensitivity Jacobian -> pdf",
-                  os.path.getsize(os.path.join(outd, f"{fn}.pdf")) > 0)
-        except Exception as e:
-            check(f"{fn} on the sensitivity Jacobian -> pdf", False, f"{type(e).__name__}: {e}")
 
     print("\n" + "=" * 60)
     print(f"{len(ok)} passed, {len(fail)} failed")

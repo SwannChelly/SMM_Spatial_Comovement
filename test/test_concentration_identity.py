@@ -150,16 +150,13 @@ assert add.iloc[0] > add.iloc[-1]
 print(f"4 ok  four cells add up; E[H] formula within {err:.3%}; "
       f"granular addition {add.to_numpy().round(3)} falls with N_s")
 
-chk = expected_network_check(data, verbose=False)
-assert (chk["corr"] > .95).all()
-print(f"5 ok  E[omega] vs rho: median TV {chk['tv'].median():.4f}")
+# 5. (archived) E[omega] against rho, `expected_network_check`: gated in
+# old_version/reporting_2026_12/test/test_concentration_identity.py
 
 zm = incidence_variance_map(data, verbose=False)
 assert abs(zm["share_of_M"].sum() - 1) < 1e-12
 print("6 ok  the zone attribution of M sums to one")
 
-tab = concentration_table(data, sector=sec, granular=gr, verbose=False)
-assert np.isnan(tab.loc["No trade cost", "gran_share_spec"])
 axes = plot_concentration_decomposition({"X": gr}, save_to="/tmp/x1.pdf")
 assert len(axes[0][0].patches) == 4 * len(gr)
 # The top band is three stacked things (twin ticks, twin label, title) plus a figure
