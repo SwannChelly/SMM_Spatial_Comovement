@@ -81,7 +81,9 @@ the step-3 estimate.
 Neither notebook holds a function definition. Everything they call is in `utils.py`,
 `report_lib.py`, `diffusion_lib.py` or `granular_lib.py`, so a section is edited in a
 file and the gates under `test/` import the same code rather than executing the
-notebook's JSON.
+notebook's JSON. What several figures share is defined once, in `utils.py`: `save_figure`,
+`legend_below_xaxis`, `plot_zone_rows` (one named row per commuting zone), `run_title`,
+`zone_names`, `sector_spending`.
 
 **Every economy is simulated in Python** from the extended parameter set
 `theta+ = (chi_L, chi_s, A, alpha, T, N)` — the estimated one and both

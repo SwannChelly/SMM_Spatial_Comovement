@@ -1,31 +1,25 @@
 """
-Comparative advantage, concentration and granularity -- part of the library behind
+Concentration, granularity and the local share -- part of the library behind
 `tests_counterfactuals.ipynb`.
 
-Comparative advantage against distance within a sector (tests 1-6), the alignment
-covariance in kilometres, the buyer's own portfolio of suppliers and its commonality
-decomposition, the supplier's portfolio of customers, and the local share read as a level
-against a granular dispersion.
+How concentrated a buyer's portfolio of suppliers is, how much of that concentration is
+common to all buyers, what the finite number of varieties adds to it, how many commuting
+zones a shock reaches, and the local share read as a level against a granular dispersion.
 """
 
-import os
 import re
 import math
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-import matplotlib as mpl
-import statsmodels.api as sm
 
 from utils import (
-    AMPLIFICATION_RADII, CF_COLORS, CF_REGIMES, INFINITE_REGIME, NU_S_DEFAULT, UNIFORM_REGIME, _downstream_ze_index,
-    _n_hat_from_diagnostics, _parquet_sector_index, _region_labels,
-    fs, model_theta,
-    name_axis_fontsize, pct, set_name_axis_fontsize, sim_color,
-    simulate_economy,
-    sourcing_geometry, toulouse_color,
+    AMPLIFICATION_RADII, CF_COLORS, CF_REGIMES, INFINITE_REGIME, NU_S_DEFAULT, UNIFORM_REGIME, _despine,
+    _downstream_ze_index, _parquet_sector_index, _region_labels, annotate_right_margin, buyer_positions, fs,
+    label_rows, model_theta, name_axis_fontsize, pct, plot_zone_rows, save_figure, sector_spending,
+    set_name_axis_fontsize, sim_color, simulate_economy, sourcing_geometry, toulouse_color, variety_counts,
+    zone_names,
 )
 
 
@@ -67,18 +61,25 @@ def _sector_spend(data, value_col="share"):
     `pi_rs` (who buys sector s), normalised across a ROW it is `theta_rs` (what buyer r
     buys). The identity uses the first; the aggregation to a buyer uses the second.
     """
-    suppliers = data.get("suppliers")
-    if suppliers is None:
-        raise FileNotFoundError(
-            f"no suppliers.parquet under {data['folder']}/{data.get('step_dir','<step>')}/ "
-            "— the sector split of a buyer's euro is read off the realised economy.")
-    spend = (suppliers.assign(_s=_parquet_sector_index(data, suppliers))
-             .groupby(["ze2010_downstream", "_s"])[value_col].sum())
-    if "replication" in suppliers.columns:
-        spend = spend / float(suppliers["replication"].nunique())
-    spend_table = spend.unstack("_s").reindex(columns=np.arange(data["S"])).fillna(0.0)
+    spend_table = (sector_spending(data, value_col).unstack("_s")
+                   .reindex(columns=np.arange(data["S"])).fillna(0.0))
     spend_table.columns.name = "sector"
     return spend_table
+
+
+def _spend_weighted_means(cells, keys, columns):
+    """Spend-weighted mean of each column by group of (sector, buyer) cells, with the
+    group's `spend`."""
+    totals = (cells[columns].mul(cells["spend"], axis=0).assign(spend=cells["spend"])
+              .groupby([cells[key] for key in keys], sort=False).sum())
+    return totals[columns].div(totals["spend"], axis=0).assign(spend=totals["spend"])
+
+
+def _with_uniform_benchmark(regimes=None):
+    """The regimes asked for (`CF_REGIMES` by default), then the uniform benchmark."""
+    wanted_regimes = dict(CF_REGIMES if regimes is None else regimes)
+    wanted_regimes.setdefault(UNIFORM_REGIME, dict(alpha=0.0, equalise_T=True))
+    return wanted_regimes
 
 
 def _reweight_buyer_spend(spend, buyer_weight):
@@ -139,6 +140,8 @@ def size_buyer_spend(spend, data):
     if missing:
         raise KeyError(f"buyers {missing[:5]} are not downstream regions of `emp_pi_r`.")
     return _reweight_buyer_spend(spend, buyer_size.reindex(spend.index).to_numpy())
+
+
 def _conc_identity(W, pi_r):
     """
     The identity on one sector's incidence matrix.
@@ -172,15 +175,8 @@ def structural_networks(data, alpha=None, equalise_T=False, buyers=None, kappa=N
     # still serves the two original regimes
     geometry = sourcing_geometry(data, alpha=alpha, equalise_T=equalise_T,
                              **({} if kappa is None else {"kappa": kappa}))
-    downstream = np.asarray(geometry["downstream"]).astype(int)
-    if buyers is None:
-        buyers = downstream
-    buyers = np.asarray(buyers).astype(int)
-    column_of_buyer = {int(z): j for j, z in enumerate(downstream)}
-    missing = [int(b) for b in buyers if int(b) not in column_of_buyer]
-    if missing:
-        raise KeyError(f"buyers {missing[:5]} are not downstream regions of the geometry.")
-    columns = np.array([column_of_buyer[int(b)] for b in buyers])
+    buyers = np.asarray(geometry["downstream"] if buyers is None else buyers).astype(int)
+    columns = buyer_positions(buyers, geometry["downstream"])
     networks = {}
     for s, sector_block in geometry["by_sector"].items():
         networks[s] = {"W": sector_block["rho"][:, columns].T, "cells": sector_block["cells"], "buyers": buyers,
@@ -219,14 +215,8 @@ def sector_concentration(data, regimes=CF_REGIMES, value_col="share", benchmark=
     """
     spend_frame = _sector_spend(data, value_col) if spend is None else spend
     buyers = np.asarray(spend_frame.index).astype(int)
-    wanted_regimes = dict(regimes)
-    if benchmark and UNIFORM_REGIME not in wanted_regimes:
-        wanted_regimes[UNIFORM_REGIME] = dict(alpha=0.0, equalise_T=True)
-
-    n_hat = data.get("post_hoc_N_hat")
-    if n_hat is None:
-        n_hat = _n_hat_from_diagnostics(data)
-    n_hat = None if n_hat is None else np.asarray(n_hat, dtype=float).ravel()
+    wanted_regimes = _with_uniform_benchmark(regimes) if benchmark else dict(regimes)
+    n_hat = variety_counts(data)
 
     rows, per_buyer = [], []
     for regime, kw in wanted_regimes.items():
@@ -251,7 +241,7 @@ def sector_concentration(data, regimes=CF_REGIMES, value_col="share", benchmark=
                 "h": h_r, "m": m_r, "spend": pi_s}))
     table = pd.DataFrame(rows).set_index(["regime", "sector"]).sort_index()
 
-    if benchmark and UNIFORM_REGIME in wanted_regimes:
+    if benchmark:
         uniform_n_eff = table.loc[UNIFORM_REGIME, "n_eff"]
         table["n_eff_ratio"] = table["n_eff"] / \
             uniform_n_eff.reindex(table.index.get_level_values("sector")).to_numpy()
@@ -275,18 +265,11 @@ def buyer_concentration(table, data=None, verbose=False):
     a sector where the common vector is itself concentrated can carry `m_rs > H_rs` —
     so it is a RANKING, not a share, and the appendix figure presents it as one.
     """
-    per_buyer = table.attrs["per_buyer"].copy()
-    per_buyer["_h"] = per_buyer["h"] * per_buyer["spend"]
-    per_buyer["_m"] = per_buyer["m"] * per_buyer["spend"]
-    by_buyer = per_buyer.groupby(["regime", "ze2010_downstream"], sort=False)[["_h", "_m", "spend"]].sum()
-    buyer_table = pd.DataFrame({"h": by_buyer["_h"] / by_buyer["spend"], "m": by_buyer["_m"] / by_buyer["spend"],
-                        "spend": by_buyer["spend"]})
+    buyer_table = _spend_weighted_means(table.attrs["per_buyer"], ["regime", "ze2010_downstream"], ["h", "m"])
     buyer_table["C"] = 1.0 - buyer_table["m"] / buyer_table["h"]
     buyer_table["n_eff"] = 1.0 / buyer_table["h"]
     if data is not None:
-        names = _region_labels(data).set_index("index")["ze2010_name"]
-        buyer_table["region"] = names.reindex(
-            buyer_table.index.get_level_values("ze2010_downstream")).to_numpy()
+        buyer_table["region"] = zone_names(data, buyer_table.index.get_level_values("ze2010_downstream"))
     if verbose:
         print(buyer_table.round(3).to_string())
     return buyer_table
@@ -321,8 +304,7 @@ def concentration_derivatives(data, value_col="share", spend=None, check=True,
     spend_frame = _sector_spend(data, value_col) if spend is None else spend
     buyers = np.asarray(spend_frame.index).astype(int)
     geometry = sourcing_geometry(data)
-    downstream = np.asarray(geometry["downstream"]).astype(int)
-    buyer_columns = np.array([int(np.flatnonzero(downstream == b)[0]) for b in buyers])
+    buyer_columns = buyer_positions(buyers, geometry["downstream"])
     theta, alpha_vector = geometry["theta"], geometry["alpha"]
     # The trade-cost dial: log tau is homogeneous of degree one in the alpha VECTOR, so
     # scaling every alpha_k by c gives psi = T exp(-(theta*c*a_bar) L) with
@@ -446,10 +428,8 @@ def variety_tail_index(data, nu_s=None, verbose=True):
     S = data["S"]
     nu_s_values = np.full(S, NU_S_DEFAULT if nu_s is None else nu_s, dtype=float) \
         if np.isscalar(nu_s) or nu_s is None else np.asarray(nu_s, dtype=float)
-    n_hat = data.get("post_hoc_N_hat")
-    if n_hat is None:
-        n_hat = _n_hat_from_diagnostics(data)
-    n_hat = np.full(S, np.nan) if n_hat is None else np.asarray(n_hat, float).ravel()
+    n_hat = variety_counts(data)
+    n_hat = np.full(S, np.nan) if n_hat is None else n_hat
     kappa = theta / (nu_s_values - 1.0)
     xi = np.array([_xi_of_kappa(k) for k in kappa])
     table = pd.DataFrame({"sector_name": [str(c) for c in data["sector_names"]],
@@ -484,7 +464,7 @@ def variety_panel(data, value_col="share"):
     if suppliers is None or "replication" not in suppliers.columns or "variety" not in suppliers.columns:
         raise ValueError("suppliers.parquet carries no `replication`/`variety` column "
                          "— the variety decomposition needs the finite-variety economy "
-                         "written by `write_post_hoc` (see `supplier_count_check`).")
+                         "written by `write_post_hoc`.")
     suppliers = suppliers.assign(_s=_parquet_sector_index(data, suppliers))
     panel = {}
     for s, sector_rows in suppliers.groupby("_s", sort=True):
@@ -506,6 +486,17 @@ def variety_panel(data, value_col="share"):
     return panel
 
 
+def _variety_herfindahl(sector_block):
+    """
+    `V_rs = E[sum_j v_jrs^2]` of one sector, buyer by buyer. The sum over varieties is
+    taken WITHIN a replication and averaged across replications, which is what the
+    expectation means: pooling the replications first would divide every weight by the
+    number of draws.
+    """
+    squared_shares = pd.DataFrame(np.nan_to_num(sector_block["v"]) ** 2)
+    return squared_shares.groupby(sector_block["replication"]).sum().to_numpy().mean(axis=0)
+
+
 def variety_concentration(data, value_col="share", panel=None, spend=None,
                           verbose=True):
     """
@@ -523,17 +514,11 @@ def variety_concentration(data, value_col="share", panel=None, spend=None,
     """
     panel_used = variety_panel(data, value_col) if panel is None else panel
     spend_frame = _sector_spend(data, value_col) if spend is None else spend
-    n_hat = data.get("post_hoc_N_hat")
-    if n_hat is None:
-        n_hat = _n_hat_from_diagnostics(data)
-    n_hat = None if n_hat is None else np.asarray(n_hat, float).ravel()
+    n_hat = variety_counts(data)
 
     rows = []
     for s, sector_block in panel_used.items():
-        variety_share, replication = sector_block["v"], sector_block["replication"]
-        # sum over the varieties of ONE replication, then average over replications
-        per_replication = pd.DataFrame(np.nan_to_num(variety_share) ** 2).groupby(replication).sum().to_numpy()
-        v_buyer = per_replication.mean(axis=0)                       # (buyer,)
+        v_buyer = _variety_herfindahl(sector_block)                  # (buyer,)
         pi_s = spend_frame.iloc[:, s].reindex(sector_block["buyers"]).fillna(0.0).to_numpy(dtype=float)
         pi_weights = pi_s / pi_s.sum() if pi_s.sum() > 0 else np.full(pi_s.size, np.nan)
         N_s = np.nan if n_hat is None or s >= n_hat.size else float(n_hat[s])
@@ -585,9 +570,26 @@ def simulate_granular_regime(data, alpha=None, equalise_T=False, kappa=None, n_r
     """
     spend_frame = _sector_spend(data, value_col) if spend is None else spend
     return simulate_economy(data, theta_plus, alpha=alpha, equalise_T=equalise_T, kappa=kappa,
-                            n_rep=n_rep,
-                            seed=seed, u_draws=u_draws, n_hat=n_hat,
+                            n_rep=n_rep, seed=seed, u_draws=u_draws, n_hat=n_hat,
                             buyers=np.asarray(spend_frame.index).astype(int), verbose=False)
+
+
+def _regime_panel(data, regime, regime_options, spend, value_col, panel, section, consequence):
+    """
+    The variety panel of one regime, or None, with a message, when it cannot be built.
+
+    Every regime comes from the SAME forward map, the estimated economy included: a
+    counterfactual is then not a different KIND of object from the baseline. A `panel`
+    handed in by the caller (read off Julia's parquet) still replaces the baseline's.
+    """
+    if panel is not None and not regime_options:
+        return panel
+    try:
+        return simulate_granular_regime(data, value_col=value_col, spend=spend, **regime_options)
+    except (ValueError, KeyError, FileNotFoundError) as error:
+        print(f"  [{section}] {regime}: no variety panel ({type(error).__name__}: {error}) — {consequence}.")
+        return None
+
 
 # --- P7: the BUYER-level object, and what each force does to it ----------------------
 #
@@ -621,17 +623,11 @@ def _V_by_buyer(panel, buyers):
 
     `variety_concentration` collapses this to one number per sector with the spend
     weights; the buyer-level decomposition cannot, since each buyer's `H_rs` carries
-    its own `V_rs`. The sum over varieties is taken WITHIN a replication and averaged
-    across replications, which is what `E[sum_j v^2]` means — pooling the replications
-    first would divide every weight by the number of draws.
+    its own `V_rs`.
     """
-    rows = {}
-    for s, sector_block in panel.items():
-        variety_share, replication = sector_block["v"], sector_block["replication"]
-        per_replication = pd.DataFrame(np.nan_to_num(variety_share) ** 2).groupby(replication).sum().to_numpy()
-        rows[int(s)] = pd.Series(per_replication.mean(axis=0),
-                                 index=np.asarray(sector_block["buyers"]).astype(int))
-    V_table = pd.DataFrame(rows).T
+    V_table = pd.DataFrame({int(s): pd.Series(_variety_herfindahl(sector_block),
+                                              index=np.asarray(sector_block["buyers"]).astype(int))
+                            for s, sector_block in panel.items()}).T
     V_table.index.name = "sector"
     return V_table.reindex(columns=np.asarray(buyers).astype(int))
 
@@ -667,27 +663,14 @@ def buyer_granular_concentration(data, regimes=None, value_col="share", spend=No
     """
     spend_frame = _sector_spend(data, value_col) if spend is None else spend
     buyers = np.asarray(spend_frame.index).astype(int)
-    wanted_regimes = dict(CF_REGIMES if regimes is None else regimes)
-    wanted_regimes.setdefault(UNIFORM_REGIME, dict(alpha=0.0, equalise_T=True))
-    names = _region_labels(data).set_index("index")["ze2010_name"]
+    wanted_regimes = _with_uniform_benchmark(regimes)
 
     blocks = []
-    for regime, kw in wanted_regimes.items():
-        networks = structural_networks(data, buyers=buyers, **kw)
-        try:
-            # Every regime comes from the SAME forward map, the estimated economy
-            # included: a counterfactual is then not a different KIND of object from the
-            # baseline. `panel=` still overrides the baseline, which is how a caller
-            # hands in a panel read off Julia's parquet.
-            if panel is not None and not kw:
-                variety_panel_used = panel
-            else:
-                variety_panel_used = simulate_granular_regime(data, value_col=value_col, spend=spend_frame, **kw)
-            V = _V_by_buyer(variety_panel_used, buyers)
-        except (ValueError, KeyError, FileNotFoundError) as e:
-            print(f"  [buyer granular] {regime}: no variety panel "
-                  f"({type(e).__name__}: {e}) — structural columns only.")
-            V = None
+    for regime, regime_options in wanted_regimes.items():
+        networks = structural_networks(data, buyers=buyers, **regime_options)
+        regime_panel = _regime_panel(data, regime, regime_options, spend_frame, value_col, panel,
+                                     "buyer granular", "structural columns only")
+        V = None if regime_panel is None else _V_by_buyer(regime_panel, buyers)
         for s, sector_block in networks["by_sector"].items():
             pi_s = spend_frame.iloc[:, s].to_numpy(dtype=float)
             if pi_s.sum() <= 0:
@@ -700,24 +683,17 @@ def buyer_granular_concentration(data, regimes=None, value_col="share", spend=No
                 "h_struct": H_gamma, "V": v_rs, "h": H_gamma + v_rs * (1.0 - H_gamma)}))
     by_cell_long = pd.concat(blocks, ignore_index=True)
 
+    keys = ["regime", "ze2010_downstream"]
+    table = _spend_weighted_means(by_cell_long, keys, ["h", "h_struct", "V"])
     # a sector whose V is missing must make the whole buyer row missing, not be
     # dropped: pandas sums NaN as zero, which would quietly reweight the input mix.
-    by_cell_long["_bad"] = by_cell_long["h"].isna().to_numpy() * by_cell_long["spend"].to_numpy()
-    for column in ("h", "h_struct", "V"):
-        by_cell_long["_" + column] = by_cell_long[column].to_numpy() * by_cell_long["spend"].to_numpy()
-    by_buyer = by_cell_long.groupby(["regime", "ze2010_downstream"], sort=False)[
-        ["_h", "_h_struct", "_V", "spend", "_bad"]].sum()
-    table = pd.DataFrame({"h": by_buyer["_h"] / by_buyer["spend"], "h_struct": by_buyer["_h_struct"] / by_buyer["spend"],
-                        "V": by_buyer["_V"] / by_buyer["spend"], "spend": by_buyer["spend"]})
-    table.loc[by_buyer["_bad"].to_numpy() > 0, ["h", "V"]] = np.nan
+    missing_cell = by_cell_long["h"].isna() & (by_cell_long["spend"] > 0)
+    incomplete = missing_cell.groupby([by_cell_long[key] for key in keys], sort=False).any()
+    table.loc[incomplete.to_numpy(), ["h", "V"]] = np.nan
 
     if include_infinite and "Both forces" in wanted_regimes:
-        infinite_rows = table.loc["Both forces"].copy()
-        infinite_rows["h"] = infinite_rows["h_struct"]
-        infinite_rows["V"] = 0.0
-        infinite_rows.index = pd.MultiIndex.from_product([[INFINITE_REGIME], infinite_rows.index],
-                                               names=table.index.names)
-        table = pd.concat([table, infinite_rows])
+        infinite_rows = table.loc[["Both forces"]].rename(index={"Both forces": INFINITE_REGIME}, level="regime")
+        table = pd.concat([table, infinite_rows.assign(h=infinite_rows["h_struct"], V=0.0)])
 
     table["gran"] = table["h"] - table["h_struct"]
     table["gran_share"] = table["gran"] / table["h"]
@@ -746,8 +722,7 @@ def buyer_granular_concentration(data, regimes=None, value_col="share", spend=No
     # the (sector, buyer) cells themselves, where `gran = V_s x (1 - H_rs)` is an
     # identity and nothing has been averaged yet — `granular_factor_decomposition`
     # reads WHICH of the two factors carries the product off exactly this frame.
-    table.attrs["by_cell"] = by_cell_long[["regime", "sector", "ze2010_downstream", "spend",
-                                 "h_struct", "V", "h", "slack", "gran"]].copy()
+    table.attrs["by_cell"] = by_cell_long
     by_sector_table = by_cell_long.groupby(["regime", "sector"], sort=False).apply(
         lambda group_rows: pd.Series({
             "V_s": np.average(group_rows["V"], weights=group_rows["spend"]) if group_rows["spend"].sum() > 0
@@ -760,9 +735,7 @@ def buyer_granular_concentration(data, regimes=None, value_col="share", spend=No
     table.attrs["by_sector"] = by_sector_table
     table["n_eff"] = 1.0 / table["h"]
     table["n_eff_struct"] = 1.0 / table["h_struct"]
-    table["region"] = names.reindex(
-        table.index.get_level_values("ze2010_downstream")).to_numpy()
-    table.index.names = ["regime", "ze2010_downstream"]
+    table["region"] = zone_names(data, table.index.get_level_values("ze2010_downstream"))
 
     min_gran = float(np.nanmin(table["gran"].to_numpy())) if table["gran"].notna().any() else 0.0
     if min_gran < -1e-10:
@@ -958,6 +931,30 @@ def report_granular_factors(table, regime="Both forces"):
           f"counterfactual here moves.")
     return by_sec
 
+def _by_regime(table, column, baseline, units, order=None, drop=()):
+    """
+    One row per buyer and one column per regime of a (regime, buyer) table, the buyers
+    sorted by the `baseline` regime (or in the `order` given): the levels, baseline first,
+    or the percentage deviations from it. Returns the frame, the names of the buyers and
+    the baseline levels.
+    """
+    wide = table[column].unstack("regime")
+    missing = [regime for regime in drop if regime not in wide.columns]
+    if missing:
+        raise KeyError(f"cannot drop {missing}: not among {list(wide.columns)}.")
+    wide = wide.drop(columns=list(drop))
+    if baseline not in wide.columns:
+        raise KeyError(f"baseline regime {baseline!r} not among {list(wide.columns)}.")
+    wide = wide.reindex(wide[baseline].sort_values().index if order is None else pd.Index(order))
+    names = table["region"].groupby(level="ze2010_downstream").first().reindex(wide.index)
+    base, others = wide[baseline].astype(float), wide.columns.drop(baseline)
+    if units == "pct":
+        wide = wide[others].apply(lambda level: 100.0 * (level.astype(float) - base) / base)
+    else:
+        wide = wide[[baseline, *others]]
+    return wide, names, base
+
+
 def plot_buyer_granular_concentration(table, baseline="Both forces", units="pct",
                                       order=None, annotate_level=True, figsize=None,
                                       save_to=None, xmin=None, xmax=None,
@@ -1002,93 +999,25 @@ def plot_buyer_granular_concentration(table, baseline="Both forces", units="pct"
         raise ValueError("logx applies to levels; a percentage deviation changes sign.")
     if quantity not in ("n_eff", "h"):
         raise ValueError(f"quantity must be 'n_eff' or 'h', got {quantity!r}.")
-    wide = table[quantity].unstack("regime")
-    missing = [regime_to_drop for regime_to_drop in drop if regime_to_drop not in wide.columns]
-    if missing:
-        raise KeyError(f"cannot drop {missing}: not among {list(wide.columns)}.")
-    wide = wide.drop(columns=list(drop))
-    names = table["region"].groupby(level="ze2010_downstream").first().reindex(wide.index)
-    if baseline not in wide.columns:
-        raise KeyError(f"baseline regime {baseline!r} not among {list(wide.columns)}.")
-    row_order = wide[baseline].sort_values().index if order is None else pd.Index(order)
-    wide = wide.reindex(row_order)
-    names = names.reindex(row_order)
-    labels = [column for column in wide.columns if column != baseline]
-
-    base = wide[baseline].astype(float)
-    if units == "pct":
-        wide = wide[labels].apply(lambda column: 100.0 * (column.astype(float) - base) / base)
+    wide, names, base = _by_regime(table, quantity, baseline, units, order=order, drop=drop)
+    if quantity == "h":
+        symbol, quantity_name = r"$\mathbb{E}_\Omega[H_r]$", "Concentration of the supplier portfolio"
     else:
-        wide = wide[[baseline] + labels]
-        labels = list(wide.columns)
-
-    # A ROW must hold a buyer's NAME as well as its marks, so the per-row height is the
-    # larger of the two demands. Sizing it off the mark count alone leaves ~12pt a row
-    # once a regime is dropped, which no name fits into; 0.28 in is the row height the
-    # other per-buyer figures use.
-    fig, ax = plt.subplots(
-        figsize=figsize or (9, max(3.5, max(0.28, 0.085 * max(len(labels), 1))
-                                   * len(wide))))
-    y = np.arange(len(wide))
-    height = 0.8 / max(len(labels), 1)
-    palette = dict(CF_COLORS)
-    palette.setdefault(INFINITE_REGIME, (0.55, 0.45, 0.65))
-    palette.setdefault(UNIFORM_REGIME, (0.72, 0.72, 0.72))
-    if kind == "bar":
-        for k, regime in enumerate(labels):
-            offset = ((len(labels) - 1) / 2 - k) * height
-            ax.barh(y + offset, wide[regime].to_numpy(), height=height, alpha=1.0,
-                    color=palette.get(regime, toulouse_color), edgecolor="white",
-                    linewidth=0.4, label=regime)
-    else:
-        for row_position, (_, buyer_row) in enumerate(wide.iterrows()):
-            row_values = buyer_row.to_numpy(dtype=float)
-            if np.isfinite(row_values).any():
-                ax.plot([np.nanmin(row_values), np.nanmax(row_values)], [row_position, row_position], color="0.8",
-                        linewidth=1.0, zorder=1)
-        for regime in labels:
-            ax.plot(wide[regime].to_numpy(), y, linestyle="none", marker="o",
-                    markersize=5, color=palette.get(regime, toulouse_color), label=regime,
-                    zorder=2)
-    if logx:
-        ax.set_xscale("log")
-    plotted_values = wide.to_numpy(dtype=float)
-    span = float(np.nanmax(plotted_values) - np.nanmin(plotted_values)) + 1e-9
-    if logx:
-        lo = float(np.nanmin(plotted_values)) / 1.15 if xmin is None else xmin
-        hi = float(np.nanmax(plotted_values)) * 1.15 if xmax is None else xmax
-    else:
-        lo = (min(0.0, float(np.nanmin(plotted_values))) - 0.03 * span) if xmin is None else xmin
-        hi = (float(np.nanmax(plotted_values)) + 0.05 * span) if xmax is None else xmax
-    if units == "pct":
-        ax.axvline(0.0, color="0.35", linewidth=1.0, zorder=3)
-    ax.set_yticks(y)
-    ax.set_yticklabels(names.astype(str))
-    set_name_axis_fontsize(ax, len(wide))
-    ax.set_ylim(-0.6, len(wide) - 0.4)
-    ax.set_xlim(lo, hi)
-    qsym = ("$\\mathbb{E}_\\Omega[H_r]$" if quantity == "h"
-            else "$1/\\mathbb{E}_\\Omega[H_r]$")
-    qname = ("Concentration of the supplier portfolio" if quantity == "h"
-             else "Effective number of supplier commuting zones")
-    ax.set_xlabel(f"Change in {qname.lower()} {qsym} ({pct()} of {baseline})"
-                  if units == "pct" else f"{qname} {qsym}")
-    ax.grid(alpha=0.2, axis="x")
+        symbol, quantity_name = r"$1/\mathbb{E}_\Omega[H_r]$", "Effective number of supplier commuting zones"
+    x_label = (f"Change in {quantity_name.lower()} {symbol} ({pct()} of {baseline})" if units == "pct"
+               else f"{quantity_name} {symbol}")
+    ax = plot_zone_rows(wide, names, x_label, kind=kind, zero_rule=units == "pct", log_scale=logx, figsize=figsize)
+    lowest, highest = np.nanmin(wide.to_numpy(dtype=float)), np.nanmax(wide.to_numpy(dtype=float))
+    span = highest - lowest + 1e-9
+    limits = ((lowest / 1.15, highest * 1.15) if logx
+              else (min(0.0, lowest) - 0.03 * span, highest + 0.05 * span))
+    ax.set_xlim(limits[0] if xmin is None else xmin, limits[1] if xmax is None else xmax)
     if units == "pct" and annotate_level:
-        # one entry per row, like the names on the left, so it takes the same cap
-        margin_size = name_axis_fontsize(ax, len(wide), size_at_ref=7.5)
-        for row_position, i in enumerate(wide.index):
-            ax.annotate(f"{base.loc[i]:.3f}" if quantity == "h"
-                        else f"{base.loc[i]:.1f}", xy=(1.005, row_position),
-                        xycoords=("axes fraction", "data"), va="center", ha="left",
-                        fontsize=margin_size, color="0.35", annotation_clip=False)
-        ax.annotate(f"{baseline}\n{qsym}", xy=(1.005, 1.005),
-                    xycoords="axes fraction", va="bottom", ha="left",
-                    fontsize=margin_size, color="0.35", annotation_clip=False)
+        annotate_right_margin(ax, [f"{level:.3f}" if quantity == "h" else f"{level:.1f}" for level in base],
+                              f"{baseline}\n{symbol}")
     ax.legend(frameon=False, fontsize=fs(8), loc="lower right")
-    fig.tight_layout()
-    if save_to:
-        fig.savefig(save_to, bbox_inches="tight")
+    ax.figure.tight_layout()
+    save_figure(ax.figure, save_to)
     return ax
 
 
@@ -1150,14 +1079,10 @@ def buyer_region_reach(data, regimes=None, value_col="share", spend=None, n_hat=
     """
     sector_spend = _sector_spend(data, value_col) if spend is None else spend
     buyers = np.asarray(sector_spend.index).astype(int)
-    want = dict(CF_REGIMES if regimes is None else regimes)
-    want.setdefault(UNIFORM_REGIME, dict(alpha=0.0, equalise_T=True))
-    names = _region_labels(data).set_index("index")["ze2010_name"]
+    want = _with_uniform_benchmark(regimes)
 
     if n_hat is None:
-        n_hat = data.get("post_hoc_N_hat")
-        if n_hat is None:
-            n_hat = _n_hat_from_diagnostics(data)
+        n_hat = variety_counts(data)
     if n_hat is None:
         raise ValueError("no N_hat_s available — the variety count is what turns a "
                          "sourcing share into a probability of being reached.")
@@ -1167,8 +1092,6 @@ def buyer_region_reach(data, regimes=None, value_col="share", spend=None, n_hat=
     for regime, regime_options in want.items():
         networks = structural_networks(data, buyers=buyers, **regime_options)
         # log of the probability that a zone wins NOTHING, accumulated over sectors
-        logfail = {}            # regime -> (buyer x zone) log prob of no win
-        support = {}
         n_zone = int(np.max([sector_block["cells"].max() for sector_block in networks["by_sector"].values()])) + 1
         log_no_win = np.zeros((buyers.size, n_zone))
         reachable = np.zeros((buyers.size, n_zone), dtype=bool)
@@ -1203,14 +1126,11 @@ def buyer_region_reach(data, regimes=None, value_col="share", spend=None, n_hat=
 
     reach_table = pd.concat(rows, ignore_index=True)
     if include_infinite and "Both forces" in want:
-        infinite_rows = reach_table[reach_table["regime"] == "Both forces"].copy()
-        infinite_rows["regime"] = INFINITE_REGIME
-        infinite_rows["reach"] = infinite_rows["support"]
-        infinite_rows["reach_share"] = 1.0
-        reach_table = pd.concat([reach_table, infinite_rows], ignore_index=True)
+        infinite_rows = reach_table[reach_table["regime"] == "Both forces"]
+        reach_table = pd.concat([reach_table, infinite_rows.assign(
+            regime=INFINITE_REGIME, reach=infinite_rows["support"], reach_share=1.0)], ignore_index=True)
     reach_table = reach_table.set_index(["regime", "ze2010_downstream"])
-    reach_table["region"] = names.reindex(
-        reach_table.index.get_level_values("ze2010_downstream")).to_numpy()
+    reach_table["region"] = zone_names(data, reach_table.index.get_level_values("ze2010_downstream"))
     reach_table.attrs["by_sector"] = pd.concat(sector_rows, ignore_index=True)
 
     excess_reach = reach_table["reach"] - reach_table["support"]
@@ -1244,69 +1164,21 @@ def plot_buyer_region_reach(table, baseline="Both forces", units="level", order=
     """
     if units not in ("level", "pct"):
         raise ValueError(f"units must be 'level' or 'pct', got {units!r}.")
-    wide = table["reach"].unstack("regime")
-    names = table["region"].groupby(level="ze2010_downstream").first().reindex(wide.index)
-    if baseline not in wide.columns:
-        raise KeyError(f"baseline regime {baseline!r} not among {list(wide.columns)}.")
-    row_order = wide[baseline].sort_values().index if order is None else pd.Index(order)
-    wide, names = wide.reindex(row_order), names.reindex(row_order)
-    base = wide[baseline].astype(float)
-    labels = [column for column in wide.columns if column != baseline]
-    if units == "pct":
-        wide = wide[labels].apply(lambda column: 100.0 * (column.astype(float) - base) / base)
-    else:
-        labels = [baseline] + labels
-        wide = wide[labels]
-
-    # A ROW must hold a buyer's NAME as well as its marks, so the per-row height is the
-    # larger of the two demands. Sizing it off the mark count alone leaves ~12pt a row
-    # once a regime is dropped, which no name fits into; 0.28 in is the row height the
-    # other per-buyer figures use.
-    fig, ax = plt.subplots(
-        figsize=figsize or (9, max(3.5, max(0.28, 0.085 * max(len(labels), 1))
-                                   * len(wide))))
-    y = np.arange(len(wide))
-    palette = dict(CF_COLORS)
-    palette.setdefault(INFINITE_REGIME, (0.55, 0.45, 0.65))
-    palette.setdefault(UNIFORM_REGIME, (0.72, 0.72, 0.72))
-    height = 0.8 / max(len(labels), 1)
-    for k, regime in enumerate(labels):
-        offset = ((len(labels) - 1) / 2 - k) * height
-        ax.barh(y + offset, wide[regime].to_numpy(), height=height, alpha=1.0,
-                color=palette.get(regime, toulouse_color), edgecolor="white",
-                linewidth=0.4, label=regime)
-    plotted_values = wide.to_numpy(dtype=float)
-    span = float(np.nanmax(plotted_values) - np.nanmin(plotted_values)) + 1e-9
-    lo = (0.0 if units == "level" else min(0.0, float(np.nanmin(plotted_values))) - 0.03 * span) \
-        if xmin is None else xmin
-    hi = (float(np.nanmax(plotted_values)) + 0.05 * span) if xmax is None else xmax
-    if units == "pct":
-        ax.axvline(0.0, color="0.35", linewidth=1.0, zorder=3)
-    ax.set_yticks(y)
-    ax.set_yticklabels(names.astype(str))
-    set_name_axis_fontsize(ax, len(wide))
-    ax.set_ylim(-0.6, len(wide) - 0.4)
-    ax.set_xlim(lo, hi)
-    ax.set_xlabel("Number of upstream commuting zones supplying the buyer"
-                  if units == "level" else
-                  f"Change in the number of upstream commuting zones "
-                  f"({pct()} of {baseline})")
-    ax.grid(alpha=0.2, axis="x")
+    wide, names, _ = _by_regime(table, "reach", baseline, units, order=order)
+    x_label = ("Number of upstream commuting zones supplying the buyer" if units == "level"
+               else f"Change in the number of upstream commuting zones ({pct()} of {baseline})")
+    ax = plot_zone_rows(wide, names, x_label, zero_rule=units == "pct", figsize=figsize)
+    lowest, highest = np.nanmin(wide.to_numpy(dtype=float)), np.nanmax(wide.to_numpy(dtype=float))
+    span = highest - lowest + 1e-9
+    if xmin is None:
+        xmin = 0.0 if units == "level" else min(0.0, lowest) - 0.03 * span
+    ax.set_xlim(xmin, highest + 0.05 * span if xmax is None else xmax)
     if annotate_level and "support" in table.columns:
         support = table["support"].groupby(level="ze2010_downstream").max().reindex(wide.index)
-        # one entry per row, like the names on the left, so it takes the same cap
-        margin_size = name_axis_fontsize(ax, len(wide), size_at_ref=7.5)
-        for row_position, i in enumerate(wide.index):
-            ax.annotate(f"{support.loc[i]:.0f}", xy=(1.005, row_position),
-                        xycoords=("axes fraction", "data"), va="center", ha="left",
-                        fontsize=margin_size, color="0.35", annotation_clip=False)
-        ax.annotate("Reachable\nzones", xy=(1.005, 1.005), xycoords="axes fraction",
-                    va="bottom", ha="left", fontsize=margin_size, color="0.35",
-                    annotation_clip=False)
+        annotate_right_margin(ax, [f"{count:.0f}" for count in support], "Reachable\nzones")
     ax.legend(frameon=False, fontsize=fs(8), loc="lower right")
-    fig.tight_layout()
-    if save_to:
-        fig.savefig(save_to, bbox_inches="tight")
+    ax.figure.tight_layout()
+    save_figure(ax.figure, save_to)
     return ax
 
 
@@ -1353,9 +1225,8 @@ def plot_buyer_region_reach(table, baseline="Both forces", units="level", order=
 #   "STRUCTURAL" MEANS THE EXPECTED NETWORK, NOT THE EK PROBABILITIES. `rho` is the
 #   probability a cell WINS a variety; `omega` is the share of the EURO it collects, and
 #   under CES a cheaper winner takes a larger value share, so the two differ by a cross
-#   term. They are close in practice and `expected_network_check` measures the gap
-#   rather than asserting it — but the object the identity is about is `E[omega]`.
-#
+#   term. They are close in practice, but the object the identity is about is `E[omega]`.
+
 def concentration_summary(table, verbose=True):
     """
     The sector table reduced to one row per regime, aggregated to the BUYER with each
@@ -1366,11 +1237,7 @@ def concentration_summary(table, verbose=True):
     (sector x buyer) cells — never a median, or the identity stops adding up. The
     columns repeat the sector ones and carry the same reading.
     """
-    per_buyer = table.attrs["per_buyer"].copy()
-    per_buyer["_h"] = per_buyer["h"] * per_buyer["spend"]
-    per_buyer["_m"] = per_buyer["m"] * per_buyer["spend"]
-    regime_sums = per_buyer.groupby("regime", sort=False)[["_h", "_m", "spend"]].sum()
-    summary_table = pd.DataFrame({"h_bar": regime_sums["_h"] / regime_sums["spend"], "m": regime_sums["_m"] / regime_sums["spend"]})
+    summary_table = _spend_weighted_means(table.attrs["per_buyer"], ["regime"], ["h", "m"]).rename(columns={"h": "h_bar"})
     summary_table["h_common"] = summary_table["h_bar"] - summary_table["m"]
     summary_table["C"] = 1.0 - summary_table["m"] / summary_table["h_bar"]
     summary_table["n_eff"] = 1.0 / summary_table["h_bar"]
@@ -1460,10 +1327,7 @@ def granularity_concentration(data, value_col="share", spend=None, structural=No
     sector_spend = _sector_spend(data, value_col) if spend is None else spend
     realised = realised_sector_incidence(data, value_col)
     networks = structural_networks(data, buyers=np.asarray(sector_spend.index).astype(int))
-    n_hat = data.get("post_hoc_N_hat")
-    if n_hat is None:
-        n_hat = _n_hat_from_diagnostics(data)
-    n_hat = None if n_hat is None else np.asarray(n_hat, dtype=float).ravel()
+    n_hat = variety_counts(data)
 
     rows = []
     for s, realised_block in realised["by_sector"].items():
@@ -1474,9 +1338,8 @@ def granularity_concentration(data, value_col="share", spend=None, structural=No
         spend_weight = sector_spend_column.reindex(realised_block["buyers"]).fillna(0.0).to_numpy(dtype=float)
         if spend_weight.sum() <= 0:
             continue
-        buyer_column = {int(b): i for i, b in enumerate(structural_block["buyers"])}
-        take = [buyer_column[int(b)] for b in realised_block["buyers"] if int(b) in buyer_column]
-        if len(take) != realised_block["W"].shape[1]:
+        take = pd.Index(structural_block["buyers"]).get_indexer(realised_block["buyers"])
+        if (take < 0).any():
             continue
         h_struct, h_common_struct, m_struct, _, _, _ = _conc_identity(structural_block["W"][take], spend_weight)
         h_real = h_common_real = m_real = 0.0
@@ -1603,9 +1466,8 @@ def cosourcing(data, value_col="share", panel=None, spend=None, structural=None,
         if structural_block is None:
             continue
         buyers = panel_block["buyers"]
-        buyer_column = {int(b): i for i, b in enumerate(structural_block["buyers"])}
-        take = [buyer_column[int(b)] for b in buyers if int(b) in buyer_column]
-        if len(take) != buyers.size:
+        take = pd.Index(structural_block["buyers"]).get_indexer(buyers)
+        if (take < 0).any():
             continue
         gamma_rs = structural_block["W"][take]                                  # (buyer, cell) structural
         G = gamma_rs @ gamma_rs.T
@@ -1763,8 +1625,7 @@ def granular_table(data, regimes=None, value_col="share", spend=None, verbose=Tr
     agreement this table used to display cannot be read off it any more.
     """
     sector_spend = _sector_spend(data, value_col) if spend is None else spend
-    want = dict(CF_REGIMES if regimes is None else regimes)
-    want.setdefault(UNIFORM_REGIME, dict(alpha=0.0, equalise_T=True))
+    want = _with_uniform_benchmark(regimes)
     sector_table = sector_concentration(data, regimes=want, value_col=value_col, spend=sector_spend,
                                benchmark=True, verbose=False)
     summary_table = concentration_summary(sector_table, verbose=False)
@@ -1854,8 +1715,7 @@ def plot_concentration_decomposition(tables, variety=None, figsize=None,
         ax.set_xlim(0, 1)
         ax.set_xlabel(r"Share of $E[\bar H_s]$")
         ax.grid(alpha=0.2, axis="x")
-        for side in ("top", "right"):
-            ax.spines[side].set_visible(False)
+        _despine(ax)
 
         variety_table = None if variety is None else (variety.get(label)
                                            if isinstance(variety, dict) else None)
@@ -1891,9 +1751,7 @@ def plot_concentration_decomposition(tables, variety=None, figsize=None,
     fig.legend(handles, legend_labels, frameon=False, fontsize=fs(8), ncol=min(len(handles), 3 * n),
                loc="lower center", bbox_to_anchor=(0.5, 1.0), borderaxespad=0.0,
                columnspacing=1.6, handlelength=1.4)
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, bbox_inches="tight")
+    save_figure(fig, save_to)
     return axes
 
 
@@ -1929,13 +1787,10 @@ def plot_buyer_concentration(tables, regime="Both forces", sort_by="n_eff",
             ax.set_xlabel(x_label)
             ax.set_ylim(-0.6, len(buyer_table) - 0.4)
             ax.grid(alpha=0.2, axis="x")
-            for side in ("top", "right"):
-                ax.spines[side].set_visible(False)
+            _despine(ax)
         axes[0][2 * k].set_title(label, fontsize=fs(10), loc="left")
     fig.tight_layout()
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, bbox_inches="tight")
+    save_figure(fig, save_to)
     return axes
 
 
@@ -2006,11 +1861,6 @@ def concentration_report(data, value_col="share", industry="", out_folder=None,
 
 
 # ============================================================================
-# The supplier's portfolio of customers
-# ============================================================================
-
-
-# ============================================================================
 # The local share: a geographic level against a granular dispersion
 # ============================================================================
 
@@ -2076,12 +1926,7 @@ def _realised_local(panel_block, mask, cells, buyers):
     from `gamma`. This is the route that shares no algebra with the closed form above,
     which is what makes the two comparable.
     """
-    pan_buyers = np.asarray(panel_block["buyers"]).astype(int)
-    missing_buyers = [int(b) for b in buyers if b not in set(pan_buyers.tolist())]
-    if missing_buyers:
-        raise KeyError(f"buyers {missing_buyers[:5]} are absent from the variety panel.")
-    buyer_column = np.array([int(np.flatnonzero(pan_buyers == b)[0]) for b in buyers])
-
+    buyer_column = buyer_positions(buyers, panel_block["buyers"])
     winners = np.asarray(panel_block["winner"], dtype=float)[:, buyer_column]
     v_values = np.nan_to_num(np.asarray(panel_block["v"], dtype=float))[:, buyer_column]
     cells = np.asarray(cells).astype(int)
@@ -2158,32 +2003,14 @@ def local_share_dispersion(data, regimes=None, value_col="share", spend=None,
     want = dict(CF_REGIMES if regimes is None else regimes)
     if baseline not in want:
         raise KeyError(f"baseline {baseline!r} is not among {list(want)}.")
-    names = _region_labels(data).set_index("index")["ze2010_name"]
-
-    # every panel first, so the aggregation below reads them rather than interleaving
-    # simulation with it
-    panels, V_by_regime = {}, {}
-    for regime, regime_options in want.items():
-        try:
-            # Every regime comes from the SAME forward map, the estimated economy
-            # included: a counterfactual is then not a different KIND of object from the
-            # baseline. `panel=` still overrides the baseline, which is how a caller
-            # hands in a panel read off Julia's parquet.
-            if panel is not None and not regime_options:
-                regime_panel = panel
-            else:
-                regime_panel = simulate_granular_regime(data, value_col=value_col, spend=sector_spend, **regime_options)
-        except (ValueError, KeyError, FileNotFoundError) as error:
-            print(f"  [local share] {regime}: no variety panel "
-                  f"({type(error).__name__}: {error}) — the level only.")
-            regime_panel = None
-        panels[regime], V_by_regime[regime] = regime_panel, (None if regime_panel is None else _V_by_buyer(regime_panel, buyers))
 
     n_buyers = buyers.size
     blocks, by_sector = [], []
     for regime, regime_options in want.items():
         networks = structural_networks(data, buyers=buyers, **regime_options)
-        regime_panel, V = panels[regime], V_by_regime[regime]
+        regime_panel = _regime_panel(data, regime, regime_options, sector_spend, value_col, panel,
+                                     "local share", "the level only")
+        V = None if regime_panel is None else _V_by_buyer(regime_panel, buyers)
         local_level = np.zeros(n_buyers)
         V_r = np.zeros(n_buyers)
         parts, dropped = [], []
@@ -2225,26 +2052,18 @@ def local_share_dispersion(data, regimes=None, value_col="share", spend=None,
             for part in parts[1:]:
                 common_replications = common_replications.intersection(part.index)
             drawn_local = sum(part.reindex(index=common_replications) for part in parts)
-            q10_s, q90_s = drawn_local.quantile(0.10), drawn_local.quantile(0.90)
+            q10, q90 = drawn_local.quantile(0.10), drawn_local.quantile(0.90)
             # the share of realisations the band actually holds. On a lattice the 10-90
             # interval contains AT LEAST 80% and can hold all of it, so this is what
             # separates "8 realisations in 10" from an artefact of the variety count.
-            coverage_s = (drawn_local.ge(q10_s, axis=1) & drawn_local.le(q90_s, axis=1)).mean(axis=0)
-            sd_draws = drawn_local.std(axis=0, ddof=1).reindex(buyers).to_numpy()
-            mean_draws = drawn_local.mean(axis=0).reindex(buyers).to_numpy()
-            q10 = q10_s.reindex(buyers).to_numpy()
-            q90 = q90_s.reindex(buyers).to_numpy()
-            coverage = coverage_s.reindex(buyers).to_numpy()
-            n_draws = float(len(common_replications))
+            coverage = (drawn_local.ge(q10, axis=1) & drawn_local.le(q90, axis=1)).mean(axis=0)
+            draws = {"q10": q10, "q90": q90, "coverage": coverage, "sd_draws": drawn_local.std(axis=0, ddof=1),
+                     "local_draws": drawn_local.mean(axis=0), "n_draws": float(len(common_replications))}
         else:
-            sd_draws = mean_draws = q10 = q90 = coverage = np.full(n_buyers, np.nan)
-            n_draws = np.nan
+            draws = dict.fromkeys(("q10", "q90", "coverage", "sd_draws", "local_draws", "n_draws"), np.nan)
 
-        blocks.append(pd.DataFrame({
-            "regime": regime, "ze2010_downstream": buyers, "local": local_level,
-            "q10": q10, "q90": q90, "coverage": coverage,
-            "sd_draws": sd_draws, "local_draws": mean_draws, "n_draws": n_draws, "V": V_r,
-            "spend": buyer_total.reindex(buyers).to_numpy()}))
+        blocks.append(pd.DataFrame({"regime": regime, "ze2010_downstream": buyers, "local": local_level, **draws,
+                                    "V": V_r, "spend": buyer_total}, index=buyers))
 
     local_table = pd.concat(blocks, ignore_index=True).set_index(["regime", "ze2010_downstream"])
     local_table["width"] = local_table["q90"] - local_table["q10"]
@@ -2257,8 +2076,7 @@ def local_share_dispersion(data, regimes=None, value_col="share", spend=None,
     # check that the panel and the structural network describe the same regime.
     standard_error = local_table["sd_draws"] / np.sqrt(local_table["n_draws"])
     local_table["z"] = (local_table["local_draws"] - local_table["local"]) / standard_error.where(standard_error > 0)
-    local_table["region"] = names.reindex(
-        local_table.index.get_level_values("ze2010_downstream")).to_numpy()
+    local_table["region"] = zone_names(data, local_table.index.get_level_values("ze2010_downstream"))
     by_sector_table = pd.concat(by_sector, ignore_index=True)
     by_sector_table["sector_name"] = [str(data["sector_names"][int(s)]) for s in by_sector_table["sector"]]
     local_table.attrs["by_sector"] = by_sector_table
@@ -2474,170 +2292,115 @@ def plot_local_share_dispersion(table, baseline=None, regimes=None, order=None,
         raise ValueError(f"layout must be 'panels', 'overlay' or 'pair', got {layout!r}.")
     if layout == "pair" and orientation != "h":
         raise ValueError("layout='pair' is drawn with buyers on the y axis (orientation='h').")
+    horizontal = orientation == "h"
     baseline_regime = table.attrs.get("baseline", "Both forces") if baseline is None else baseline
 
-    keep = _regime_order(table, baseline_regime)
-    local_point = table["local"].unstack("regime")[keep]
-    q10_table = table["q10"].unstack("regime")[keep]
-    q90_table = table["q90"].unstack("regime")[keep]
-    if regimes is not None:
-        columns_kept = list(regimes)
-        if baseline_regime not in columns_kept:
-            raise KeyError(f"baseline {baseline_regime!r} not among {columns_kept}.")
-        local_point, q10_table, q90_table = local_point[columns_kept], q10_table[columns_kept], q90_table[columns_kept]
+    labels = _regime_order(table, baseline_regime) if regimes is None else list(regimes)
+    if baseline_regime not in labels:
+        raise KeyError(f"baseline {baseline_regime!r} not among {labels}.")
+    local_point, q10_table, q90_table = (table[column].unstack("regime")[labels] for column in ("local", "q10", "q90"))
     row_order = local_point[baseline_regime].sort_values().index if order is None else pd.Index(order)
-    local_point, q10_table, q90_table = local_point.reindex(row_order), q10_table.reindex(row_order), q90_table.reindex(row_order)
-    names = (table["region"].groupby(level="ze2010_downstream").first()
-             .reindex(row_order).astype(str))
-    labels = list(local_point.columns)
+    local_point, q10_table, q90_table = (wide.reindex(row_order) for wide in (local_point, q10_table, q90_table))
+    names = table["region"].groupby(level="ze2010_downstream").first().reindex(row_order).astype(str)
 
     n_buyers, n_regimes = len(row_order), len(labels)
     row_position = np.arange(n_buyers)
-    # the band is drawn about the POINT, which is the expectation; a skewed law can put
-    # a quantile on the far fside of it, so the arm is clipped at zero rather than handed
-    # to matplotlib as a negative length.
-    def _arms(regime):
-        point = local_point[regime].to_numpy(dtype=float)
-        return point, np.vstack([np.maximum(point - q10_table[regime].to_numpy(dtype=float), 0.0),
-                             np.maximum(q90_table[regime].to_numpy(dtype=float) - point, 0.0)])
-
+    baseline_point = local_point[baseline_regime].to_numpy(dtype=float)
     radius = table.attrs.get("radius_km")
     value_label = ("Local share of the upstream response — own zone" if radius is None
-             else f"Local share of the upstream response — within {radius:g} km")
+                   else f"Local share of the upstream response — within {radius:g} km")
     hi_max = float(np.nanmax(q90_table.to_numpy(dtype=float)))
-    x_window = (0.0, hi_max * 1.05 if np.isfinite(hi_max) and hi_max > 0 else 1.0)
+    window = (0.0, hi_max * 1.05 if np.isfinite(hi_max) and hi_max > 0 else 1.0)
 
-    def _dress(ax, first, name_zone=True):
-        # `first` governs whether the buyer names are shown, and they are hidden with
-        # `tick_params` rather than by setting empty tick LABELS: an overlay-style shared
-        # axis would carry a formatter set on one axes to the whole group. Under
-        # `"panels"` every figure is independent and names its own buyers.
-        if orientation == "h":
-            ax.set_yticks(row_position); ax.set_yticklabels(names)
-            set_name_axis_fontsize(ax, n_buyers)
-            ax.tick_params(axis="y", labelleft=first)
-            ax.set_ylim(-0.6, n_buyers - 0.4); ax.set_xlim(*x_window)
-            ax.grid(alpha=0.2, axis="x")
-        else:
-            ax.set_xticks(row_position); ax.set_xticklabels(names, rotation=90)
-            set_name_axis_fontsize(ax, n_buyers, axis="x")
-            ax.tick_params(axis="x", labelbottom=first)
-            ax.set_xlim(-0.6, n_buyers - 0.4); ax.set_ylim(*x_window)
-            ax.grid(alpha=0.2, axis="y")
-
-    def _draw(ax, regime, ghost):
+    def _mark(ax, regime, rows, **style):
+        # The band is drawn about the POINT, which is the expectation; a skewed law can put
+        # a quantile on the far side of it, so the arm is clipped at zero rather than handed
+        # to matplotlib as a negative length.
+        point = local_point[regime].to_numpy(dtype=float)
+        arms = np.vstack([np.maximum(point - q10_table[regime].to_numpy(dtype=float), 0.0),
+                          np.maximum(q90_table[regime].to_numpy(dtype=float) - point, 0.0)])
+        coordinates = dict(x=point, y=rows, xerr=arms) if horizontal else dict(x=rows, y=point, yerr=arms)
         colour = CF_COLORS.get(regime, toulouse_color)
-        if ghost is not None:
-            baseline_point = local_point[ghost].to_numpy(dtype=float)
-            if orientation == "h":
-                ax.plot(baseline_point, row_position, "o", mfc="none", mec="0.6", ms=4.0, lw=0,
-                        zorder=1, label=ghost)
-            else:
-                ax.plot(row_position, baseline_point, "o", mfc="none", mec="0.6", ms=4.0, lw=0,
-                        zorder=1, label=ghost)
-        point, arms = _arms(regime)
-        errorbar_options = dict(fmt="o", markersize=4.0, color=colour, ecolor=colour, elinewidth=1.2,
-                  capsize=0.0, linestyle="none", zorder=3, label=regime)
-        if orientation == "h":
-            ax.errorbar(point, row_position, xerr=arms, **errorbar_options)
+        ax.errorbar(**coordinates, fmt="o", color=colour, ecolor=colour, linestyle="none", label=regime, **style)
+
+    def _dress(ax):
+        # Every figure names its own buyers and shares the window of the local shares.
+        if horizontal:
+            label_rows(ax, names)
+            ax.set_ylim(-0.6, n_buyers - 0.4)
+            ax.set_xlim(*window)
         else:
-            ax.errorbar(row_position, point, yerr=arms, **errorbar_options)
+            ax.set_xticks(row_position)
+            ax.set_xticklabels(names, rotation=90)
+            set_name_axis_fontsize(ax, n_buyers, axis="x")
+            ax.set_xlim(-0.6, n_buyers - 0.4)
+            ax.set_ylim(*window)
+        ax.grid(alpha=0.2, axis="x" if horizontal else "y")
+
+    single_style = dict(markersize=4.0, elinewidth=1.2, capsize=0.0, zorder=3)
 
     if layout == "overlay":
         row_step = 0.8 / max(n_regimes, 1)
         if figsize is None:
-            figsize = (9, max(3.5, 0.10 * n_regimes * n_buyers)) if orientation == "h" \
-                else (max(7.0, 0.55 * n_buyers), 5.0)
+            figsize = (9, max(3.5, 0.10 * n_regimes * n_buyers)) if horizontal else (max(7.0, 0.55 * n_buyers), 5.0)
         fig, ax = plt.subplots(figsize=figsize)
         for j, regime in enumerate(labels):
             offset = ((n_regimes - 1) / 2 - j) * row_step
-            colour = CF_COLORS.get(regime, toulouse_color)
-            point, arms = _arms(regime)
-            errorbar_options = dict(fmt="o", markersize=4.5, color=colour, ecolor=colour, elinewidth=1.4,
-                      capsize=2.5, linestyle="none", label=regime)
-            if orientation == "h":
-                ax.errorbar(point, row_position + offset, xerr=arms, **errorbar_options)
-            else:
-                ax.errorbar(row_position + offset, point, yerr=arms, **errorbar_options)
-        _dress(ax, True)
-        (ax.set_xlabel if orientation == "h" else ax.set_ylabel)(value_label)
+            _mark(ax, regime, row_position + offset, markersize=4.5, elinewidth=1.4, capsize=2.5)
+        _dress(ax)
+        (ax.set_xlabel if horizontal else ax.set_ylabel)(value_label)
         ax.legend(frameon=False, fontsize=fs(8), loc="best")
         fig.tight_layout()
-        if save_to:
-            fig.savefig(save_to, bbox_inches="tight")
+        save_figure(fig, save_to)
         return ax
 
     if layout == "pair":
-        stem, extension = os.path.splitext(save_to) if save_to else (None, ".pdf")
-        extension = extension or ".pdf"
-        counterfactuals = [candidate for candidate in labels if candidate != baseline_regime]
-        n_counterfactuals = len(counterfactuals)
-        baseline_height = max(3.5, 0.22 * n_buyers)
-        figure_width = 5.6 if figsize is None else figsize[0]
-        axes_pair = {}
-
-        def _save(fig, file_tag):
-            if stem:
-                path = f"{stem}_{file_tag}{extension}"
-                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-                fig.savefig(path, bbox_inches="tight")
-
         # (1) the estimated economy alone
-        fig, ax = plt.subplots(figsize=(figure_width, baseline_height))
-        _draw(ax, baseline_regime, None)
-        _dress(ax, True)
+        figure_width = 5.6 if figsize is None else figsize[0]
+        fig, baseline_ax = plt.subplots(figsize=(figure_width, max(3.5, 0.22 * n_buyers)))
+        _mark(baseline_ax, baseline_regime, row_position, **single_style)
+        _dress(baseline_ax)
         fig.tight_layout()
-        _save(fig, "baseline")
-        axes_pair["baseline"] = ax
+        save_figure(fig, save_to, suffix="baseline")
 
         # (2) the counterfactuals, one sub-row each, the baseline ring on every sub-row.
         # The first regime is drawn at the TOP of the row, as in the legend.
+        counterfactuals = [regime for regime in labels if regime != baseline_regime]
+        n_counterfactuals = len(counterfactuals)
         row_step = 0.78 / max(n_counterfactuals, 1)
-        offsets = {regime: ((n_counterfactuals - 1) / 2 - j) * row_step for j, regime in enumerate(counterfactuals)}
         fig, ax = plt.subplots(figsize=(figure_width, max(4.0, 0.12 * n_buyers * (n_counterfactuals + 1))))
         for i in range(0, n_buyers, 2):
             ax.axhspan(i - 0.5, i + 0.5, color="0.94", lw=0, zorder=0)
-        baseline_point = local_point[baseline_regime].to_numpy(dtype=float)
         for j, regime in enumerate(counterfactuals):
-            y = row_position + offsets[regime]
-            ax.plot(baseline_point, y, "o", mfc="none", mec="black", mew=0.8, ms=3.6, lw=0, zorder=4,
+            rows = row_position + ((n_counterfactuals - 1) / 2 - j) * row_step
+            ax.plot(baseline_point, rows, "o", mfc="none", mec="black", mew=0.8, ms=3.6, lw=0, zorder=4,
                     label=f"{baseline_regime} (estimate)" if j == 0 else None)
-            colour = CF_COLORS.get(regime, toulouse_color)
-            point, arms = _arms(regime)
-            ax.errorbar(point, y, xerr=arms, fmt="o", markersize=3.4, color=colour, ecolor=colour,
-                        elinewidth=1.0, capsize=0.0, linestyle="none", zorder=3, label=regime)
-        _dress(ax, True)
+            _mark(ax, regime, rows, markersize=3.4, elinewidth=1.0, capsize=0.0, zorder=3)
+        _dress(ax)
         ax.set_ylim(-0.5, n_buyers - 0.5)
         ax.grid(False, axis="y")
         ax.legend(frameon=False, fontsize=fs(8), loc="lower center",
                   bbox_to_anchor=(0.5, 1.0), ncol=2, handletextpad=0.3, columnspacing=1.2)
         fig.tight_layout()
-        _save(fig, "counterfactuals")
-        axes_pair["counterfactuals"] = ax
-        return axes_pair
+        save_figure(fig, save_to, suffix="counterfactuals")
+        return {"baseline": baseline_ax, "counterfactuals": ax}
 
     # One INDEPENDENT figure per regime. `figsize` is now the size of ONE of them, and
-    # the window `lim` is shared by construction rather than by `sharex`, which is what
-    # keeps three separate files comparable.
+    # the common window is what keeps separate files comparable.
     if figsize is None:
-        figsize = (4.8, max(3.5, 0.22 * n_buyers)) if orientation == "h" \
-            else (max(7.0, 0.55 * n_buyers), 3.4)
-    stem, extension = os.path.splitext(save_to) if save_to else (None, ".pdf")
+        figsize = (4.8, max(3.5, 0.22 * n_buyers)) if horizontal else (max(7.0, 0.55 * n_buyers), 3.4)
     axes = {}
     for regime in labels:
         fig, ax = plt.subplots(figsize=figsize)
-        _draw(ax, regime, None if regime == baseline_regime else baseline_regime)
-        # every figure names its own buyers (there is no leftmost panel to lean on) and
-        # NONE of them names the x axis -- the quantity belongs in the caption.
-        _dress(ax, True, name_zone=(orientation == "h"))
-        if orientation == "v":
+        if regime != baseline_regime:
+            ghost = (baseline_point, row_position) if horizontal else (row_position, baseline_point)
+            ax.plot(*ghost, "o", mfc="none", mec="0.6", ms=4.0, lw=0, zorder=1, label=baseline_regime)
+        _mark(ax, regime, row_position, **single_style)
+        _dress(ax)
+        # The quantity on the x axis is left to the caption, which has to state it anyway.
+        if not horizontal:
             ax.set_ylabel(value_label)
-
         fig.tight_layout()
-        if stem:
-            slug = re.sub(r"[^a-z0-9]+", "_", str(regime).lower()).strip("_")
-            path = f"{stem}_{slug}{extension or '.pdf'}"
-            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            fig.savefig(path, bbox_inches="tight")
+        save_figure(fig, save_to, suffix=re.sub(r"[^a-z0-9]+", "_", str(regime).lower()).strip("_"))
         axes[regime] = ax
     return axes

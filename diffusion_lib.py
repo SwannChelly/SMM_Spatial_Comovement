@@ -2,9 +2,9 @@
 Amplification and the spatial diffusion of a downstream shock -- part of the library
 behind `tests_counterfactuals.ipynb`.
 
-The amplification coefficient D_r - 1, the local share L_r(d) and its map, the
-counterfactual regimes, the sourcing barycentre, where the response LANDS (the incidence
-vector, its concentration and its commonality), and the input-output benchmark for it.
+The amplification coefficient D_r - 1 and its two channels, the import share of the
+intermediate bill, the local share L_r(d) and its map, the same objects under the
+counterfactual regimes, the input-output benchmark, and the levers of the local share.
 
 Convention: the AMPLIFICATION COEFFICIENT is `D_r - 1 = sum_l X_lr`, the upstream sales
 in FRENCH cells that one euro of final demand in region r generates -- the euro itself
@@ -13,29 +13,19 @@ excluded. `D_r` (domestic, the euro included) stays the name of the model object
 and `amplification_total` is the whole intermediate bill `D_total_r - 1`.
 """
 
-import os
-import math
 import unicodedata
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-import matplotlib as mpl
 import matplotlib.patheffects as pe
-import statsmodels.api as sm
-
-try:
-    import geopandas as gpd
-except Exception:            # maps are optional
-    gpd = None
 
 from utils import (
-    AMPLIFICATION_RADII, CF_COLORS, CF_REGIMES, NU_ACROSS_DEFAULT, UNIFORM_REGIME,
-    _as_ze_string, _despine, _downstream_ze_index, _parquet_sector_index,
-    _region_labels, fs, get_figsize, log_tau, name_axis_fontsize, pct, reference_color,
-    set_name_axis_fontsize,
-    sim_color, sourcing_geometry, tau_log_knots, toulouse_color, unpack_estimated_T,
+    CF_COLORS, CF_REGIMES, NU_ACROSS_DEFAULT, _as_ze_string, _despine, _downstream_ze_index, _region_labels,
+    annotate_right_margin, fs, get_figsize, label_rows, legend_below_xaxis, log_tau, pct, plot_zone_rows,
+    reference_color, run_title, save_figure, sector_spending, sim_color, sourcing_geometry, tau_log_knots,
+    toulouse_color, unpack_estimated_T, zone_names,
 )
 
 
@@ -133,6 +123,12 @@ def build_diffusion_frame(data, value_col="share", per_replication=False):
     return df
 
 
+def _sales_within(diffusion, radius, zones):
+    """Upstream sales that a shock to each of `zones` generates within `radius` km of it."""
+    near = diffusion.loc[diffusion["distance"] <= radius].groupby("ze2010_downstream")["upstream_sales"].sum()
+    return near.reindex(zones).fillna(0.0)
+
+
 def amplification_summary(data, radii=(AMPLIFICATION_RADIUS_KM,), value_col="share",
                           diffusion=None):
     """
@@ -154,9 +150,8 @@ def amplification_summary(data, radii=(AMPLIFICATION_RADIUS_KM,), value_col="sha
                                     .groupby(df["ze2010_downstream"]).sum() / upstream_total.replace(0, np.nan),
     })
     for radius in radii:
-        near = df.loc[df["distance"] <= radius].groupby("ze2010_downstream")["upstream_sales"].sum()
-        summary[f"share_within_{int(radius)}km"] = (near.reindex(summary.index).fillna(0.0)
-                                           / upstream_total.replace(0, np.nan))
+        summary[f"share_within_{int(radius)}km"] = (_sales_within(df, radius, summary.index)
+                                                    / upstream_total.replace(0, np.nan))
     summary.attrs["value_col"] = value_col
     summary.attrs["radii"] = tuple(radii)
     return summary.sort_values("amplification", ascending=False)
@@ -174,8 +169,7 @@ def local_share_profile(data, radii=(25, 50, 75, 100, 150, 200, 300, 500),
     upstream_total = df.groupby("ze2010_downstream")["upstream_sales"].sum()
     rows = []
     for radius in radii:
-        near = (df.loc[df["distance"] <= radius].groupby("ze2010_downstream")["upstream_sales"]
-                  .sum().reindex(upstream_total.index).fillna(0.0))
+        near = _sales_within(df, radius, upstream_total.index)
         local_share = (near / upstream_total.replace(0, np.nan)).dropna()
         rows.append({"radius_km": radius, "mean": local_share.mean(), "median": local_share.median(),
                      "p25": local_share.quantile(0.25), "p75": local_share.quantile(0.75),
@@ -196,59 +190,26 @@ def counterfactual_diffusion_frame(data, alpha=None, equalise_T=False,
                                    value_col="share", diffusion=None, verbose=True):
     """
     ONE CHANNEL of a counterfactual, not the counterfactual: the upstream euros
-    REALLOCATED across cells at a FIXED upstream spend.
-
-    Read `amplification_decomposition` for the full answer. This function holds the
-    spending shares where the estimated economy put them and moves only the within-sector
-    geography, so
+    REALLOCATED across cells at a FIXED upstream spend,
 
         X_{lr} = sum_s spend_{sr} * rho^{regime}_{lrs},
 
     with `spend` read off the economy and rho from `sourcing_geometry`. Since
     sum_l rho = 1 for every (sector, buyer), the total upstream sales of a shocked region
     -- hence $D_r$ -- come out IDENTICAL under every regime here. That is a property of
-    what this function holds fixed, NOT a property of the model.
+    what this function holds fixed, NOT a property of the model: the note above
+    `_regime_profile` says how the spending responds in the re-solved economy.
 
-    An earlier version of this docstring argued the opposite: that
-    $D_r = 1 + (1-\\chi_L)(P_r/c_r)^{1-\\lambda}(1 - m_r)$ carries no comparative-advantage
-    parameter, so `T` and `alpha` could not move it. They do not appear in that
-    expression, but they decide which cell wins each variety and at what delivered cost,
-    so they set $P_{sr}$ and hence $P_r$. With `lambda < 1` labour and intermediates are
-    COMPLEMENTS, so a higher input price index raises the intermediate expenditure share:
-    equalising comparative advantage makes sourcing less efficient, $P_r$ rises, and the
-    buyer spends MORE of its euro upstream. Switching distance off runs the other way.
-    That response is part of how comparative advantage governs amplification and must not
-    be assumed away; it is channel (a) of `amplification_decomposition`, which this
-    function is channel (c) of.
-
-    And "Both forces" is the closed-form EXPECTATION of the allocation, whereas the
-    parquet is one realised finite-variety draw of it: the closed form spreads mass over
-    every modelled cell, the realisation concentrates it on the varieties that happened
-    to win. The two therefore differ, and the gap is simulation noise plus that
-    granularity — `counterfactual_amplification` prints it rather than hiding it, and
-    "Both forces" (not the realised frame) is the right baseline to read the other three
-    regimes against.
+    "Both forces" is here the closed-form EXPECTATION of the allocation, spread over every
+    modelled cell, whereas the parquet is a finite-variety draw concentrated on the cells
+    that won. It, and not the realised frame, is the baseline of the other regimes.
     """
     base = (build_diffusion_frame(data, value_col) if diffusion is None
             else diffusion).copy()
-    suppliers = data.get("suppliers")
-    if suppliers is None:
-        raise FileNotFoundError(
-            f"no suppliers.parquet under {data['folder']}/{data.get('step_dir','<step>')}/ "
-            "— the counterfactual needs the realised sector-level spending.")
-
     geometry = sourcing_geometry(data, alpha=alpha, equalise_T=equalise_T)
     col_of_rd = {int(zone): buyer_column for buyer_column, zone in enumerate(geometry["downstream"])}
-    spend = (suppliers.assign(_s=_parquet_sector_index(data, suppliers))
-                .groupby(["ze2010_downstream", "_s"])[value_col].sum())
-    # `sup` pools `n_rep` realisations of the finite-variety economy, so the sector spend
-    # is AVERAGED over them, exactly as `build_diffusion_frame` averages the euros it
-    # reallocates. Without this every regime would allocate `n_rep` euros where the base
-    # frame allocates one and $D_r$ — linear in those euros — would come out `n_rep`
-    # times too large. $L_r(d)$ is a ratio within a regime and would not have shown it,
-    # which is why the division is here rather than left to the reader.
-    if "replication" in suppliers.columns:
-        spend = spend / float(suppliers["replication"].nunique())
+    # Averaged over the realisations, as the euros of the base frame are: `D_r` is linear in them.
+    spend = sector_spending(data, value_col)
 
     R = data["R"]
     X_lr = np.zeros((R, R))                      # [upstream region, shocked region], 0-based
@@ -290,9 +251,9 @@ def simulated_frames(economies, value_col="share"):
 
     A drop-in replacement for `counterfactual_frames` wherever the full response is
     wanted rather than the geography channel alone: every consumer that takes `frames=`
-    (`counterfactual_amplification`, `incidence_concentration_overlap`, the figures) then
-    reads an economy in which the intermediate expenditure share and the sector mix have
-    responded, not one in which they were pinned at the estimate.
+    (`counterfactual_amplification`, the figures) then reads an economy in which the
+    intermediate expenditure share and the sector mix have responded, not one in which
+    they were pinned at the estimate.
     """
     economies = {regime: ({**entry[1], "economy": entry[0]} if isinstance(entry, tuple) else entry)
                  for regime, entry in economies.items()}
@@ -325,11 +286,10 @@ def counterfactual_amplification(data, regimes=CF_REGIMES, radii=None, value_col
     if verbose:
         amplification = detail["amplification"].unstack("regime")
         spread = float((amplification[list(frames)].max(axis=1) - amplification[list(frames)].min(axis=1)).max())
-        headline_column = f"share_within_{int(radii[0])}km"
         if spread < 1e-9:
             print(f"  [counterfactual] D_r - 1 is identical across regimes to {spread:.2e} "
                   "-- because these frames hold the upstream spend fixed, not because "
-                  "the model says so; see `amplification_decomposition`")
+                  "the model says so")
         else:
             print(f"  [counterfactual] D_r - 1 RANGES {spread:.4f} across regimes: these "
                   "frames come from re-solved economies, so the intermediate "
@@ -340,21 +300,14 @@ def counterfactual_amplification(data, regimes=CF_REGIMES, radii=None, value_col
 # --- The counterfactual, with the SPENDING SHARES allowed to respond -----------------
 #
 # `counterfactual_diffusion_frame` above holds the upstream spending fixed and reallocates
-# it. Its docstring used to argue that this was not an approximation -- that
-# `D_r = 1 + (1-chi_L)(P_r/c_r)^{1-lambda}` carries no comparative-advantage parameter,
-# so `T` and `alpha` cannot move it. That is wrong, and the error matters for the section's
-# own question. (With imports the domestic coefficient is
-# `1 + (1-chi_L)(P_r/c_r)^{1-lambda} (1 - m_r)`, see the top of this module.)
-# `T` and `alpha` do not appear in that expression, but they decide WHICH
-# cell wins each variety and at what delivered cost, so they set `P_sr`, hence `P_r`. With
-# `lambda < 1` labour and intermediates are COMPLEMENTS, so a higher input price index
-# RAISES the intermediate expenditure share: equalising comparative advantage makes
-# sourcing less efficient, `P_r` rises, and the buyer spends MORE of its euro upstream, not
-# the same amount redistributed. Switching distance off runs the other way.
-#
-# So the amplification counterfactual has to come from the re-solved economy, which is what
-# `simulate_economy` gives. The fixed-spend reallocation is kept, demoted to what it
-# actually is: one CHANNEL of the answer, not the answer.
+# it. `T` and `alpha` do not appear in `D_r = 1 + (1-chi_L)(P_r/c_r)^{1-lambda} (1 - m_r)`,
+# but they decide WHICH cell wins each variety and at what delivered cost, so they set
+# `P_sr`, hence `P_r`. With `lambda < 1` labour and intermediates are COMPLEMENTS, so a
+# higher input price index RAISES the intermediate expenditure share: equalising
+# comparative advantage makes sourcing less efficient, `P_r` rises, and the buyer spends
+# MORE of its euro upstream, not the same amount redistributed. Switching distance off runs
+# the other way. So the amplification counterfactual comes from the re-solved economy
+# (`simulate_economy`), and the fixed-spend reallocation is one CHANNEL of the answer.
 #
 # The three channels are EXACT, not an approximation, because the model factorises:
 #
@@ -401,35 +354,9 @@ def _regime_profile(data, geometry, mix, radii):
     return profile
 
 
-# --- Averaging over realisations, and what granularity costs ----------------
-#
-# With N_s finite the network is a RANDOM object, so no single realisation is a result.
-# Two different things follow, and they must not be run together.
-#
-# (1) The AVERAGE network. `build_diffusion_frame` divides the pooled euros by the
-#     number of realisations, so every downstream object is built on E[X_lr]. D_r is
-#     linear in those euros, so the averaged frame gives E[D_r] exactly.
-#
-# (2) The DISPERSION, which is content and not error. `L_r(d)` is a ratio, so its mean
-#     across realisations is not the ratio of the means; more to the point, the SUPPORT
-#     is what granularity moves — a buyer sources N_hat_s varieties per sector, so it
-#     reaches a few dozen origins, not every commuting zone.
-#
-# And granularity itself is the deviation from the N_s -> infinity economy, which is
-# `suppliers_continuum.parquet`: the SAME parameters solved on the estimation draws.
-# The two differ for a reason that is not sampling noise. The within-sector index
-# p_sr = [N_s^{-1} sum_rho p_rho^{1-nu}]^{1/(1-nu)} is nonlinear in the draws, so its
-# EXPECTATION moves with N_s; with lambda < 1 a higher intermediate price index raises
-# the intermediate share, hence D_r. That is the price-index channel.
-
-
 # ============================================================================
 # The figures
 # ============================================================================
-
-# The two Figure-6 panels (the second with every radius nested on one bar), the radius
-# sweep the fixed 100 km hides, the two together in one scatter, and the same shock
-# propagated with one force switched off.
 
 
 def plot_amplification_by_industry(summaries, named_zones=("Île-de-France", "Toulouse"), figsize=None,
@@ -470,12 +397,9 @@ def plot_amplification_by_industry(summaries, named_zones=("Île-de-France", "To
     ax.set_xlabel(r"Amplification coefficient $D_r - 1$")
     ax.grid(axis="x", linestyle="dashed", alpha=0.5)
     ax.set_axisbelow(True)
-    for side in ("top", "right", "left"):
-        ax.spines[side].set_visible(False)
+    ax.spines[["top", "right", "left"]].set_visible(False)
     fig.tight_layout()
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, bbox_inches="tight")
+    save_figure(fig, save_to)
     return ax
 
 
@@ -552,7 +476,7 @@ def import_share_distribution(data, quantiles=(0.025, 0.10, 0.50, 0.90, 0.975)):
     table["D_r"] = value["D_r"].mean(axis=0)
     table["D_no_leak"] = value["D_total_r"].mean(axis=0)
     table["overstatement"] = (intermediate_share * F_r).mean(axis=0)
-    names = _region_labels(data).set_index("index")["ze2010_name"].reindex(buyers).to_numpy()
+    names = zone_names(data, buyers)
     table.insert(0, "region", names)
     draws["region"] = np.tile(names, n_rep)
     table.attrs["f_rs"] = f_rs
@@ -577,24 +501,14 @@ def plot_import_share_distribution(data, table=None, draws=None, figsize=None, s
     ax.plot(order["F_q50"], y, "o", color=sim_color, ms=4, label="Median")
     ax.plot(order["F_closed"], y, "D", mfc="none", mec=toulouse_color, ms=6, mew=1.4,
             label=r"Closed form $\sum_s \sigma_{rs} f_{rs}$")
-    ax.set_yticks(y)
-    ax.set_yticklabels(order["region"].astype(str))
-    set_name_axis_fontsize(ax, len(order))
+    label_rows(ax, order["region"])
     ax.set_xlabel(r"Import share of the intermediate bill $F_r$")
     ax.grid(alpha=0.2, axis="x")
-    ax.set_title(f"{data['industry']}, " rf"$\hat\mu_{data['mu']}$"
-                 f"   mean $F_r$ = {table['F_mean'].mean():.3f}", fontsize=fs(11))
+    ax.set_title(f"{run_title(data)}   mean $F_r$ = {table['F_mean'].mean():.3f}", fontsize=fs(11))
     _despine(ax)
     fig.tight_layout()
-    # the legend just below the x-axis label, whatever the number of zones
-    fig.canvas.draw()
-    axis_box = ax.xaxis.get_tightbbox(fig.canvas.get_renderer())
-    axis_bottom = ax.transAxes.inverted().transform((0.0, axis_box.y0))[1]
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, axis_bottom - 0.01), ncol=3,
-              frameon=False, fontsize=fs(9), handletextpad=0.3, columnspacing=1.0)
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, bbox_inches="tight")
+    legend_below_xaxis(ax, pad=0.01, ncol=3, size_at_ref=9, columnspacing=1.0)
+    save_figure(fig, save_to)
     return ax
 
 
@@ -716,23 +630,14 @@ def plot_amplification_channels(data, channels=None, figsize=None, save_to=None)
             label=r"Leakage $1 - F_r$")
     ax.plot(total, y, "o", color="black", ms=4, label="Total")
     ax.axvline(0.0, color="grey", lw=0.8)
-    ax.set_yticks(y)
-    ax.set_yticklabels(order["region"].astype(str))
-    set_name_axis_fontsize(ax, len(order))
+    label_rows(ax, order["region"])
     ax.set_xlabel(r"Deviation of $D_r - 1$ from the mean across zones")
     ax.grid(alpha=0.2, axis="x")
-    ax.set_title(f"{data['industry']}, " rf"$\hat\mu_{data['mu']}$"
-                 f"   corr(channels) = {channels.attrs['corr_channels']:+.2f}", fontsize=fs(11))
+    ax.set_title(f"{run_title(data)}   corr(channels) = {channels.attrs['corr_channels']:+.2f}", fontsize=fs(11))
     _despine(ax)
     fig.tight_layout()
-    fig.canvas.draw()
-    axis_box = ax.xaxis.get_tightbbox(fig.canvas.get_renderer())
-    axis_bottom = ax.transAxes.inverted().transform((0.0, axis_box.y0))[1]
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, axis_bottom - 0.01), ncol=3,
-              frameon=False, fontsize=fs(9), handletextpad=0.3, columnspacing=1.0)
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, bbox_inches="tight")
+    legend_below_xaxis(ax, pad=0.01, ncol=3, size_at_ref=9, columnspacing=1.0)
+    save_figure(fig, save_to)
     return ax
 
 
@@ -794,9 +699,7 @@ def plot_local_share(data, radii=None, value_col="share", summary=None, radius_k
                else f"{radii[i-1]:g}–{radii[i]:g} km")
         handles.append(ax.barh(y, s[cols[i]].to_numpy(), height=0.75, color=colors[i],
                                alpha=1.0, label=legend_label, zorder=2 + (len(radii) - i)))
-    ax.set_yticks(y)
-    ax.set_yticklabels(s["region"].astype(str))
-    set_name_axis_fontsize(ax, len(s))
+    label_rows(ax, s["region"])
     ax.set_ylim(-0.7, len(s) - 0.3)
     # no bar comes near 1, and a mostly empty panel is harder to read, not more honest:
     # the axis tracks the widest bar unless `xmax` pins it
@@ -812,14 +715,10 @@ def plot_local_share(data, radii=None, value_col="share", summary=None, radius_k
     # inside the plot it can occupy without covering the regions it explains
     ax.legend(handles=handles[::-1], frameon=False, fontsize=fs(9), ncol=len(radii),
               loc="lower left", bbox_to_anchor=(0.0, 1.005))
-    ax.set_title(title or (f"{data['industry']}, " rf"$\hat\mu_{data['mu']}$"),
-                 fontsize=fs(10), loc="right")
-    for side in ("top", "right"):
-        ax.spines[side].set_visible(False)
+    ax.set_title(title or run_title(data), fontsize=fs(10), loc="right")
+    _despine(ax)
     ax.figure.tight_layout()
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        ax.figure.savefig(save_to, bbox_inches="tight")
+    save_figure(ax.figure, save_to)
     return ax
 
 
@@ -924,9 +823,7 @@ def plot_local_share_map(data, radius_km=None, value_col="share", summary=None,
         colorbar.ax.tick_params(labelsize=fs(8))
         colorbar.minorticks_off()
     ax.figure.tight_layout()
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        ax.figure.savefig(save_to, bbox_inches="tight")
+    save_figure(ax.figure, save_to)
     return ax
 
 
@@ -954,12 +851,10 @@ def plot_local_share_profile(data, radii=(25, 50, 75, 100, 150, 200, 300, 500),
     ax.set_xlabel("Radius around the shocked region (km)")
     ax.set_ylabel("Share of upstream sales within the radius")
     ax.legend(frameon=False, fontsize=fs(8), loc="upper left")
-    ax.set_title(f"{data['industry']}, " rf"$\hat\mu_{data['mu']}$", fontsize=fs(11))
+    ax.set_title(run_title(data), fontsize=fs(11))
     _despine(ax)
     fig.tight_layout()
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, bbox_inches="tight")
+    save_figure(fig, save_to)
     return ax
 
 
@@ -991,98 +886,50 @@ def plot_counterfactual_distance(data, regimes=CF_REGIMES, value_col="share",
     regime is exactly zero by construction and is drawn as the zero rule, not as a
     series.
     """
-    detail_table = (counterfactual_amplification(data, regimes=regimes, value_col=value_col,
-                                        frames=frames, diffusion=diffusion, verbose=False)
-           if detail is None else detail)
     if kind not in ("bar", "point"):
         raise ValueError(f"kind must be 'bar' or 'point', got {kind!r}.")
     if units not in ("pct", "km"):
         raise ValueError(f"units must be 'pct' or 'km', got {units!r}.")
+    detail_table = (counterfactual_amplification(data, regimes=regimes, value_col=value_col, frames=frames,
+                                                 diffusion=diffusion, verbose=False)
+                    if detail is None else detail)
 
     wide = detail_table["mean_upstream_distance"].unstack("regime")
     # ordered by the realised local share, so the panels line up with plot_local_share
-    share_cols = [column for column in detail_table.columns if column.startswith("share_within_")]
+    share_cols = sorted(column for column in detail_table.columns if column.startswith("share_within_"))
     if share_cols and baseline in wide.columns:
-        order = detail_table[sorted(share_cols)[0]].unstack("regime")[baseline].sort_values().index
+        order = detail_table[share_cols[0]].unstack("regime")[baseline].sort_values().index
     else:
         order = wide.iloc[:, 0].sort_values().index
-    labels = [r for r in regimes if r in wide.columns]
-    wide = wide[labels].reindex(order)
-    names = detail_table["region"].groupby(level="ze2010_downstream").first().reindex(wide.index)
+    wide = wide.loc[order, [regime for regime in regimes if regime in wide.columns]]
+    names = detail_table["region"].groupby(level="ze2010_downstream").first().reindex(order)
 
-    base_km = None
-    if units == "pct":
+    in_pct = units == "pct"
+    if in_pct:
         if baseline not in wide.columns:
             raise KeyError(f"baseline regime {baseline!r} not among {list(wide.columns)}.")
         base_km = wide[baseline].astype(float)
         wide = wide.drop(columns=[baseline]).apply(
             lambda column: 100.0 * (column.astype(float) - base_km) / base_km)
-        labels = [l for l in labels if l != baseline]
 
-    # A ROW must hold a buyer's NAME as well as its marks, so the per-row height is the
-    # larger of the two demands. Sizing it off the mark count alone leaves ~12pt a row
-    # once a regime is dropped, which no name fits into; 0.28 in is the row height the
-    # other per-buyer figures use.
-    fig, ax = plt.subplots(
-        figsize=figsize or (9, max(3.5, max(0.28, 0.085 * max(len(labels), 1))
-                                   * len(wide))))
-    y = np.arange(len(wide))
-    if kind == "bar":
-        height = 0.8 / max(len(labels), 1)
-        for k, regime in enumerate(labels):
-            offset = ((len(labels) - 1) / 2 - k) * height
-            ax.barh(y + offset, wide[regime].to_numpy(), height=height, alpha=1.0,
-                    color=CF_COLORS.get(regime, toulouse_color),
-                    edgecolor="white", linewidth=0.4, label=regime)
-        lo = (min(0.0, float(np.nanmin(wide.to_numpy()))) * 1.05 if units == "pct"
-              else 0.0) if xmin is None else xmin
-    else:
-        for row_position, (_, buyer_row) in enumerate(wide.iterrows()):
-            row_values = buyer_row.to_numpy(dtype=float)
-            if np.isfinite(row_values).any():
-                ax.plot([np.nanmin(row_values), np.nanmax(row_values)], [row_position, row_position], color="0.8",
-                        linewidth=1.0, zorder=1)
-        for regime in labels:
-            ax.plot(wide[regime].to_numpy(), y, linestyle="none", marker="o", markersize=5,
-                    color=CF_COLORS.get(regime, toulouse_color), label=regime, zorder=2)
-        span = float(np.nanmax(wide.to_numpy()) - np.nanmin(wide.to_numpy()))
-        lo = (np.nanmin(wide.to_numpy()) - 0.05 * span) if xmin is None else xmin
-    hi = (np.nanmax(wide.to_numpy()) * 1.02 if units == "km"
-          else float(np.nanmax(wide.to_numpy())) + 0.05 * (
-              float(np.nanmax(wide.to_numpy())) - float(np.nanmin(wide.to_numpy())) + 1e-9)
-          ) if xmax is None else xmax
-    if units == "pct":
-        ax.axvline(0.0, color="0.35", linewidth=1.0, zorder=3)
-    ax.set_yticks(y)
-    ax.set_yticklabels(names.astype(str))
-    set_name_axis_fontsize(ax, len(wide))
-    ax.set_ylim(-0.6, len(wide) - 0.4)
-    ax.set_xlim(lo, hi)
-    if units == "pct":
-        ax.set_xlabel(f"Change in the mean distance travelled by the upstream euro "
-                      f"({pct()} of {baseline})")
-    else:
-        ax.set_xlabel("Mean distance travelled by the upstream euro (km)")
-    ax.grid(alpha=0.2, axis="x")
+    ax = plot_zone_rows(wide, names,
+                        f"Change in the mean distance travelled by the upstream euro ({pct()} of {baseline})"
+                        if in_pct else "Mean distance travelled by the upstream euro (km)",
+                        kind=kind, zero_rule=in_pct, figsize=figsize)
+    lowest, highest = np.nanmin(wide.to_numpy()), np.nanmax(wide.to_numpy())
+    if xmin is None:
+        xmin = (lowest - 0.05 * (highest - lowest) if kind == "point" else min(0.0, lowest) * 1.05 if in_pct else 0.0)
+    if xmax is None:
+        xmax = highest + 0.05 * (highest - lowest + 1e-9) if in_pct else highest * 1.02
+    ax.set_xlim(xmin, xmax)
     # the level the percentages are taken against, so the figure never hides the km
-    if units == "pct" and annotate_km and base_km is not None:
-        # one entry per row, like the names on the left, so it takes the same cap
-        margin_size = name_axis_fontsize(ax, len(wide), size_at_ref=7.5)
-        for row_position, buyer in enumerate(wide.index):
-            ax.annotate(f"{base_km.loc[buyer]:.0f} km", xy=(1.005, row_position),
-                        xycoords=("axes fraction", "data"), va="center", ha="left",
-                        fontsize=margin_size, color="0.35", annotation_clip=False)
-        ax.annotate(f"{baseline}\n(km)", xy=(1.005, 1.005),
-                    xycoords="axes fraction", va="bottom", ha="left",
-                    fontsize=margin_size, color="0.35", annotation_clip=False)
-    ax.legend(frameon=False, fontsize=fs(9), ncol=min(3, max(len(labels), 1)),
+    if in_pct and annotate_km:
+        annotate_right_margin(ax, [f"{km:.0f} km" for km in base_km], f"{baseline}\n(km)")
+    ax.legend(frameon=False, fontsize=fs(9), ncol=min(3, max(wide.shape[1], 1)),
               loc="lower left", bbox_to_anchor=(0.0, 1.005))
-    for side in ("top", "right"):
-        ax.spines[side].set_visible(False)
-    fig.tight_layout()
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, bbox_inches="tight")
+    _despine(ax)
+    ax.figure.tight_layout()
+    save_figure(ax.figure, save_to)
     return ax
 
 
@@ -1123,9 +970,7 @@ def plot_counterfactual_profile(data, regimes=CF_REGIMES,
     ax.legend(frameon=False, fontsize=fs(8), loc="lower right")
     _despine(ax)
     fig.tight_layout()
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, bbox_inches="tight")
+    save_figure(fig, save_to)
     return ax
 
 
@@ -1181,9 +1026,7 @@ def plot_distance_distribution(data, regimes=CF_REGIMES, value_col="share", deta
     ax.legend(frameon=False, fontsize=fs(8), loc="lower right")
     _despine(ax)
     fig.tight_layout()
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, bbox_inches="tight")
+    save_figure(fig, save_to)
     return ax
 
 
@@ -1255,9 +1098,7 @@ def plot_distance_histogram(data, regimes=CF_REGIMES, value_col="share", detail=
         panel_axes[-1].set_xlabel("Mean distance travelled by the upstream euro (km)")
         axes = panel_axes
     fig.tight_layout()
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, bbox_inches="tight")
+    save_figure(fig, save_to)
     return axes
 
 
@@ -1305,17 +1146,15 @@ def distance_normalisation(data, regimes=CF_REGIMES, value_col="share", detail=N
 # The input-output benchmark for D_r
 # ============================================================================
 
-# The input-output benchmark for D_r: the composition and coverage of the downstream
-# industry's intermediate purchases, then the Leontief cascade. The caveat about the
-# intermediate share the TES block cannot supply is in the markdown above, and the
-# scalar path repeats it at runtime.
-
-IO_TABLE_KINDS = ("dom", "imp")     # TES_dom.csv = domestic flows, TES_imp.csv = imports
+# The composition and coverage of the downstream industry's intermediate purchases, then the
+# Leontief cascade. The TES block cannot supply the intermediate share; the scalar path says
+# so at runtime.
 
 
 def read_io_table(kind, folder):
     """
     One INSEE TES intermediate-flow block, long: (A129_1 supplying, A129_2 using, value).
+    `kind` is "dom" (domestic flows, TES_dom.csv) or "imp" (imports, TES_imp.csv).
 
     Same parsing as the pipeline that built `pi_s`: semicolon separated, no header,
     the first column being the row labels, and a comma decimal separator.
@@ -1413,7 +1252,7 @@ def leontief_multipliers(A, max_rounds=None):
     return pd.DataFrame(multipliers)
 
 
-def io_downstream_column(data, io_folder=None, summary=None):
+def io_downstream_column(data, io_folder=None):
     """
     Who supplies the downstream industry, in the IO table and in the model.
 
@@ -1474,10 +1313,10 @@ def io_amplification_benchmark(data, summary=None, intermediate_share=None,
         else intermediate_share
     scalar_m = np.isscalar(intermediate_share_used)
 
-    subset = [summary_table for summary_table in data["sector_names"] if summary_table in X.columns]
+    subset = [sector for sector in data["sector_names"] if sector in X.columns]
     if downstream_code not in subset:
         subset = subset + [downstream_code]
-    missing = [summary_table for summary_table in data["sector_names"] if summary_table not in X.columns]
+    missing = [sector for sector in data["sector_names"] if sector not in X.columns]
 
     rows, per_sector = [], {}
     for label, support_sectors in (("full", list(X.columns)), ("subset", subset)):
@@ -1496,7 +1335,7 @@ def io_amplification_benchmark(data, summary=None, intermediate_share=None,
 
     # --- coverage: what fraction of the true first round the model can represent,
     # from shares alone, with no output data and no assumption
-    column_table = io_downstream_column(data, io_folder=io_folder, summary=summary)
+    column_table = io_downstream_column(data, io_folder=io_folder)
     cov_dom = float(column_table.loc[column_table["modelled"], "dom"].sum() / column_table["dom"].sum())
     cov_tot = float(column_table.loc[column_table["modelled"], "total"].sum() / column_table["total"].sum())
     dom_share = float(column_table["dom"].sum() / column_table["total"].sum())
@@ -1583,15 +1422,12 @@ def plot_io_benchmark(data, benchmark=None, figsize=None, save_to=None, **kw):
     percentile_rank = float((mult <= amplification_mean).mean())
     ax.set_xlabel("Upstream output per euro of final demand")
     ax.set_ylabel("Share of sectors below")
-    ax.set_title(f"{data['industry']}, " rf"$\hat\mu_{data['mu']}$"
-                 f"   model $D_r - 1$ at the {100 * percentile_rank:.0f}th percentile of sectors",
+    ax.set_title(f"{run_title(data)}   model $D_r - 1$ at the {100 * percentile_rank:.0f}th percentile of sectors",
                  fontsize=fs(11))
     ax.legend(frameon=False, fontsize=fs(8), loc="lower right")
     _despine(ax)
     fig.tight_layout()
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, bbox_inches="tight")
+    save_figure(fig, save_to)
     return ax
 
 
@@ -1696,8 +1532,7 @@ def local_share_lever_table(data, radius_km=AMPLIFICATION_RADIUS_KM, levers=LOCA
         local_lower = local_upper = np.full(shares.shape[1], np.nan)
         lower = upper = worlds_mean = np.full((len(levers), shares.shape[1]), np.nan)
 
-    names = _region_labels(data).set_index("index").loc[_downstream_ze_index(data), "ze2010_name"].astype(str)
-    zones = [*names, AVERAGE_ZONE]
+    zones = [*map(str, zone_names(data, _downstream_ze_index(data))), AVERAGE_ZONE]
     table = pd.concat([pd.DataFrame({"lever": lever, "zone": zones, "local": shares[0],
                                      "local_lower": local_lower, "local_upper": local_upper,
                                      "change": shares[k + 1] - shares[0], "lower": lower[k], "upper": upper[k],
@@ -1733,8 +1568,7 @@ def plot_local_share_levers(tables, figsize=None, save_to=None):
             ax.set_ylim(-0.6, rows[-1] + 0.5)
             ax.set_yticks([])
             ax.grid(axis="x", linestyle="dashed", alpha=0.4)
-            for side in ("top", "right", "left"):
-                ax.spines[side].set_visible(False)
+            ax.spines[["top", "right", "left"]].set_visible(False)
 
         def draw(ax, values, filled, color):
             for selected, marker, size in ((~is_average, "o", 14), (is_average, "D", 24)):
@@ -1768,7 +1602,5 @@ def plot_local_share_levers(tables, figsize=None, save_to=None):
     for ax in axes[-1]:
         ax.tick_params(axis="x", labelsize=fs(8))
     fig.tight_layout(h_pad=1.0, w_pad=0.5)
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, bbox_inches="tight")
+    save_figure(fig, save_to)
     return axes

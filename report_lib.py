@@ -1,16 +1,13 @@
 """
 The fit of the structural model to its targets -- the library behind `model_report.ipynb`.
 
-Moment tables, the extensive margin and the zero-supplier share with their bands, the count
-curve, the search over (alpha, kappa) and the over-identification test, the untargeted
-distribution of purchases by distance, the Jacobian and what it
-says about identification, the moment covariance matrices, and the untargeted distance
-elasticity of spatial comovement.
+Moment and parameter tables, the extensive margin and the zero-supplier share with their
+bands, the count curve, the search over (alpha, kappa) and the over-identification test, the
+untargeted purchases and purchases per supplier by distance, the identification profiles of
+(alpha, kappa), the fake-world weighting of block 5, and the truth test.
 """
 
-import os
 import re
-import math
 import warnings
 from pathlib import Path
 from statistics import NormalDist
@@ -19,16 +16,13 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import matplotlib as mpl
-import statsmodels.api as sm
 from scipy.stats import gaussian_kde
 import pyfixest as pf          # PPML with absorbed fixed effects (ppmlhdfe)
 
 from utils import (
-    CF_COLORS, THETA_DEFAULT,
-    _despine, _downstream_ze_index, _ze_key, fs, get_figsize,
-    load_granular_data, model_theta, pct, reference_color, set_name_axis_fontsize, sim_color,
-    toulouse_color, reg_cell_sample,
-    reporting_folder, sourcing_geometry, simulate_economy, extended_parameters, distance_category,
+    CF_COLORS, COUNT_CURVE_K_MAX, _despine, distance_category, extended_parameters, fs, get_figsize,
+    legend_below_xaxis, load_granular_data, pct, reference_color, reg_cell_sample, reporting_folder,
+    save_figure, sim_color, simulate_economy, sourcing_geometry, toulouse_color,
 )
 
 
@@ -36,9 +30,34 @@ from utils import (
 WORLD_Q = (0.025, 0.975)
 
 
+def _moment_pair(data, block):
+    """One block of the moment vector, (empirical, simulated)."""
+    return tuple(np.asarray(data[f"{side}_moments_dict"][block], float) for side in ("empirical", "simulated"))
+
+
 # ============================================================================
-# Moment table
+# The two LaTeX tables: one pair of columns per industry
 # ============================================================================
+
+STEP_LABELS = {1: r"$\hat{\mu}_1$ (Step~1)", 2: r"$\hat{\mu}_2$ (Step~3)"}
+
+
+def _industry_header(industries_config, column_pair):
+    """Header of a table with one pair of columns per industry: their names, the rules under them, the pairs."""
+    names = " & ".join(rf"\multicolumn{{2}}{{c}}{{{config['display_name']}}}" for config in industries_config)
+    rules = " ".join(rf"\cmidrule(lr){{{2 + 2 * i}-{3 + 2 * i}}}" for i in range(len(industries_config)))
+    pairs = " & ".join([column_pair] * len(industries_config))
+    return f" & {names} \\\\\n{rules}\n & {pairs} \\\\\n"
+
+
+def _save_table(latex, output_file, description):
+    """Write a LaTeX table, unless `output_file` is None, and return it."""
+    if output_file is not None:
+        Path(output_file).parent.mkdir(parents=True, exist_ok=True)
+        Path(output_file).write_text(latex)
+        print(f"{description} saved to: {output_file}")
+    return latex
+
 
 def generate_combined_table(industries_config, output_file="moments_comparison_combined.tex",
                             mu=2, name_A129_path="../external/A129_name_fr_eng.csv", **load_kwargs):
@@ -48,11 +67,12 @@ def generate_combined_table(industries_config, output_file="moments_comparison_c
     Panel A: aggregate labor share.  Panel B: aggregate industry shares.
     Panel C: block 5 = [beta_d ; beta_kappa] -- the cell-level Poisson regression of the
     number of suppliers (or the cloglog of their presence, `regression="cloglog"`) on the
-    distance regressor(s) and on ln n_ls. Under each simulated
-    coefficient, in brackets, its 95% confidence interval: the quantiles of the coefficients
-    predicted by the model re-estimated on each network of Step 4 (`moment_intervals.npz`). Under each EMPIRICAL coefficient, in brackets, its 95% sampling
-    interval (cluster-robust by ZE, `data_reg_coef_interval`; for the cloglog, when
-    `beta_cov_<n>.npy` is in the input folder). beta_kappa is reported here only (`plot_reg_coef` draws beta_d).
+    distance regressor(s) and on ln n_ls. Under each simulated coefficient, in brackets, its
+    95% confidence interval: the quantiles of the coefficients predicted by the model
+    re-estimated on each network of Step 4 (`moment_intervals.npz`). Under each EMPIRICAL
+    coefficient, in brackets, its 95% sampling interval (cluster-robust by ZE,
+    `data_reg_coef_interval`; for the cloglog, when `beta_cov_<n>.npy` is in the input folder).
+    beta_kappa is reported here only (`plot_reg_coef` draws beta_d).
     Panel D: the import share of each upstream sector, f_s = 1 - domestic_share, the
     foreign row of the sourcing-share block. It is a PROFILED moment: Phi^F_s is set so
     the closed-form share equals the target exactly, so the simulated share differs from
@@ -62,184 +82,90 @@ def generate_combined_table(industries_config, output_file="moments_comparison_c
     industries_config : [{'industry': 'aero', 'display_name': 'Aerospace'}, ...]
     mu                : 1 (step1 best parameters) or 2 (step3 best parameters)
     """
-    all_data = {industry_config["industry"]: load_granular_data(industry_config["industry"], mu=mu, **load_kwargs)
-                for industry_config in industries_config}
-
+    industries = [load_granular_data(config["industry"], mu=mu, **load_kwargs) for config in industries_config]
+    # The English names of the sectors, their codes when the file is absent.
     try:
-        name_A129 = pd.read_csv(name_A129_path)
+        sector_names = pd.read_csv(name_A129_path, dtype={"A129": str}).drop_duplicates("A129").set_index("A129")["name"]
     except Exception:
-        name_A129 = None
+        sector_names = {}
 
-    n_ind = len(industries_config)
-    col_spec = "l " + " ".join(["S[table-format=-1.4] S[table-format=-1.4]"] * n_ind)
-    header_row1 = " & " + " & ".join(
-        [f"\\multicolumn{{2}}{{c}}{{{industry_config['display_name']}}}" for industry_config in industries_config]) + r" \\"
-    cmidrules = " ".join([f"\\cmidrule(lr){{{2 + 2 * i}-{3 + 2 * i}}}" for i in range(n_ind)])
-    header_row2 = " & " + " & ".join(["{Emp.} & {Sim.}"] * n_ind) + r" \\"
+    def row(label, pairs):
+        """One line: a label, then the (empirical, simulated) pair of each industry, dashes when it has none."""
+        values = [value for pair in pairs for value in (pair or (np.nan, np.nan))]
+        return " & ".join([str(label)] + ["{---}" if np.isnan(value) else f"{value:.4f}" for value in values]) + " \\\\\n"
 
-    # --- Panel A -------------------------------------------------------------
-    row_A = ["Aggregate Labor Share"]
-    for industry_config in industries_config:
-        industry_data = all_data[industry_config["industry"]]
-        row_A += [float(industry_data["empirical_moments_dict"]["agg_labor_share"][0]),
-                  float(industry_data["simulated_moments_dict"]["agg_labor_share"][0])]
+    def panel(title, rows):
+        return (f"\\midrule\n\\multicolumn{{{1 + 2 * len(industries)}}}{{l}}{{\\textbf{{{title}}}}} \\\\\n\\midrule\n"
+                + "".join(rows))
 
-    # --- Panel B -------------------------------------------------------------
-    all_codes = sorted({code for industry_data in all_data.values() for code in industry_data["sector_names"]})
-    shares = {}
-    for industry_config in industries_config:
-        industry_data = all_data[industry_config["industry"]]
-        shares[industry_config["industry"]] = pd.DataFrame({
-            "A129": industry_data["sector_names"],
-            "Empirical": industry_data["empirical_moments_dict"]["agg_industry_share"],
-            "Simulated": industry_data["simulated_moments_dict"]["agg_industry_share"],
-        })
+    def sector_rows(pairs_by_industry):
+        """One line per sector of at least one industry, from one dictionary {code: pair} per industry."""
+        return [row(sector_names.get(code, code), [pairs.get(code) for pairs in pairs_by_industry])
+                for code in sorted(set().union(*pairs_by_industry))]
 
-    def _label(code):
-        if name_A129 is not None and "A129" in name_A129.columns:
-            name_match = name_A129.loc[name_A129["A129"].astype(str) == str(code), "name"].values
-            if len(name_match):
-                return name_match[0]
-        return code
+    labor_shares = [tuple(share[0] for share in _moment_pair(data, "agg_labor_share")) for data in industries]
+    industry_shares = [dict(zip(data["sector_names"], zip(*_moment_pair(data, "agg_industry_share"))))
+                       for data in industries]
+    # Import shares of the importing sectors, the foreign row of the gamma block.
+    import_shares = [{code: (data["foreign_share"][s], data["simulated_moments_dict"]["foreign_share"][s])
+                      for s, code in enumerate(data["sector_names"]) if data["FOREIGN_ACTIVE"][s]} for data in industries]
 
-    # --- Panel D: import shares (the foreign row of the gamma block) ----------
-    imports = {}
-    for industry_config in industries_config:
-        industry_data = all_data[industry_config["industry"]]
-        foreign_active = np.asarray(industry_data.get("FOREIGN_ACTIVE", np.zeros(len(industry_data["sector_names"]), bool)))
-        sim_f = industry_data["simulated_moments_dict"].get("foreign_share")
-        imports[industry_config["industry"]] = {
-            str(code): (float(industry_data["foreign_share"][s]),
-                        np.nan if sim_f is None else float(sim_f[s]))
-            for s, code in enumerate(industry_data["sector_names"]) if foreign_active[s]}
-    import_codes = sorted({code for value in imports.values() for code in value})
-    panel_D_rows = [[_label(code)] + [x for industry_config in industries_config
-                                      for x in imports[industry_config["industry"]].get(code, ("---", "---"))]
-                    for code in import_codes]
-
-    panel_B_rows = []
-    for code in all_codes:
-        label = code
-        if name_A129 is not None and "A129" in name_A129.columns:
-            name_match = name_A129.loc[name_A129["A129"].astype(str) == str(code), "name"].values
-            if len(name_match):
-                label = name_match[0]
-        row = [label]
-        for industry_config in industries_config:
-            df = shares[industry_config["industry"]]
-            m = df[df["A129"].astype(str) == str(code)]
-            row += ([float(m.iloc[0]["Empirical"]), float(m.iloc[0]["Simulated"])]
-                    if len(m) else ["---", "---"])
-        panel_B_rows.append(row)
-
-    # --- Panel C: block 5 -----------------------------------------------------
-    # Rows are keyed on the coefficient LABEL (bins or ln d, then ln n), so two industries
+    # Panel C is keyed on the coefficient LABEL (bins or ln d, then ln n), so two industries
     # estimated with the same n_coef line up; a label absent from one industry is `---`.
-    all_coef_labels, coef_values, sim_cis, coef_cis = [], {}, {}, {}
-    for industry_config in industries_config:
-        industry_data = all_data[industry_config["industry"]]
-        coef_labels = reg_bin_labels(industry_data["n_coef"], with_kappa=True)
-        for l in coef_labels:
-            if l not in all_coef_labels:
-                all_coef_labels.append(l)
-        is_ppml = industry_data["regression"] == "ppml"
-        emp_coef = industry_data["empirical_moments_dict"]["reg_coef"]
-        sim_coef = industry_data["simulated_moments_dict"]["reg_coef"]
-        intervals = industry_data.get("moment_intervals")
-        coef_values[industry_config["industry"]] = {l: (float(e), float(m)) for l, e, m in zip(coef_labels, emp_coef, sim_coef)}
-        sim_cis[industry_config["industry"]] = ({} if intervals is None else
-                                dict(zip(coef_labels, np.quantile(intervals["beta_predicted"], WORLD_Q, axis=0).T)))
-        data_interval = data_reg_coef_interval(industry_data)
-        coef_cis[industry_config["industry"]] = ({} if data_interval is None else
-                                                 dict(zip(coef_labels, zip(data_interval[1], data_interval[2]))))
+    coefficients, predicted_intervals, sampling_intervals = [], [], []
+    for data in industries:
+        labels = reg_bin_labels(data["n_coef"], with_kappa=True)
+        coefficients.append(dict(zip(labels, zip(*_moment_pair(data, "reg_coef")))))
+        intervals, data_interval = data.get("moment_intervals"), data_reg_coef_interval(data)
+        predicted_intervals.append({} if intervals is None else dict(
+            zip(labels, np.quantile(intervals["beta_predicted"], WORLD_Q, axis=0).T)))
+        sampling_intervals.append({} if data_interval is None else {
+            label: interval for label, interval in zip(labels, zip(*data_interval[1:])) if np.isfinite(interval).all()})
+    coefficient_rows = []
     # ln n last, whatever the order the industries listed the bins in
-    all_coef_labels = [l for l in all_coef_labels if "n_{ls}" not in l] + [l for l in all_coef_labels if "n_{ls}" in l]
+    for label in sorted(dict.fromkeys(label for pairs in coefficients for label in pairs), key=lambda l: "n_{ls}" in l):
+        name = (r"Density, $\beta_\kappa$ on " if "n_{ls}" in label else r"Distance, $\beta_d$ ") + label
+        coefficient_rows.append(row(name, [pairs.get(label) for pairs in coefficients]))
+        brackets = [f"{{[{by_label[label][0]:.4f}, {by_label[label][1]:.4f}]}}" if label in by_label else "{}"
+                    for pair in zip(sampling_intervals, predicted_intervals) for by_label in pair]
+        if set(brackets) != {"{}"}:
+            coefficient_rows.append(" & ".join(["", *brackets]) + " \\\\\n")
 
-    def fmt(value, decimals=4):
-        if isinstance(value, str) or (isinstance(value, float) and np.isnan(value)):
-            return "{---}"
-        return f"{value:.{decimals}f}"
-
-    mu_label = r"$\hat{\mu}_1$ (Step~1)" if mu == 1 else r"$\hat{\mu}_2$ (Step~3)"
+    is_ppml = industries[-1]["regression"] == "ppml"
     latex = (r"\begin{table}[H]" "\n" r"\centering" "\n"
-           r"\caption{Empirical and Simulated Moments: Comparison Across Industries}" "\n"
-           r"\label{tab:moments_comparison_combined}" "\n"
-           r"\renewcommand{\arraystretch}{1.2}" "\n" r"\small" "\n"
-           r"\begin{tabular}{" + col_spec + "}\n" r"\toprule" "\n"
-           + header_row1 + "\n" + cmidrules + "\n" + header_row2 + "\n")
-
-    latex += "\\midrule\n"
-    latex += f"\\multicolumn{{{1 + 2 * n_ind}}}{{l}}{{\\textbf{{Panel A: Aggregate Labor Share}}}} \\\\\n"
-    latex += "\\midrule\n"
-    latex += row_A[0] + " & " + " & ".join(fmt(value) for value in row_A[1:]) + " \\\\\n"
-
-    latex += "\\midrule\n"
-    latex += f"\\multicolumn{{{1 + 2 * n_ind}}}{{l}}{{\\textbf{{Panel B: Aggregate Industry Shares}}}} \\\\\n"
-    latex += "\\midrule\n"
-    for row in panel_B_rows:
-        latex += str(row[0]) + " & " + " & ".join(fmt(value) for value in row[1:]) + " \\\\\n"
-
-    latex += "\\midrule\n"
-    latex += (f"\\multicolumn{{{1 + 2 * n_ind}}}{{l}}{{\\textbf{{Panel C: "
-              f"{'Number of Suppliers (Poisson)' if is_ppml else 'Extensive Margin (cell cloglog)'}}}}} \\\\\n")
-    latex += "\\midrule\n"
-    any_sim_ci = any_ci = False
-    for l in all_coef_labels:
-        name = (r"Density, $\beta_\kappa$ on " + l if "n_{ls}" in l
-                else r"Distance, $\beta_d$ " + l)
-        row, interval_cells = [name], [""]
-        for industry_config in industries_config:
-            value = coef_values[industry_config["industry"]].get(l)
-            row += ["---", "---"] if value is None else list(value)
-            sim_ci = sim_cis[industry_config["industry"]].get(l)
-            ci = coef_cis[industry_config["industry"]].get(l)
-            ok_ci = ci is not None and np.isfinite(ci).all()
-            interval_cells += [f"{{[{ci[0]:.4f}, {ci[1]:.4f}]}}" if ok_ci else "{}",
-                               "{}" if sim_ci is None else f"{{[{sim_ci[0]:.4f}, {sim_ci[1]:.4f}]}}"]
-            any_sim_ci |= sim_ci is not None
-            any_ci |= ok_ci
-        latex += str(row[0]) + " & " + " & ".join(fmt(value) for value in row[1:]) + " \\\\\n"
-        if any(x not in ("", "{}") for x in interval_cells):
-            latex += " & ".join(interval_cells) + " \\\\\n"
-
-    if panel_D_rows:
-        latex += "\\midrule\n"
-        latex += (f"\\multicolumn{{{1 + 2 * n_ind}}}{{l}}{{\\textbf{{Panel D: Import Shares "
-                f"(profiled)}}}} \\\\\n")
-        latex += "\\midrule\n"
-        for row in panel_D_rows:
-            latex += str(row[0]) + " & " + " & ".join(fmt(value) for value in row[1:]) + " \\\\\n"
-
-    latex += "\\bottomrule\n" + r"\end{tabular}" + "\n\n"
-    latex += (r"\vspace{0.3cm}" "\n"
-            r"\caption*{\footnotesize \emph{Notes}: Empirical moments against moments simulated "
-            r"from the model calibrated on each industry, evaluated at " + mu_label + r". "
-            r"``Emp.'' = Empirical, ``Sim.'' = Simulated. Panel~A reports the aggregate labor "
-            r"share, Panel~B the sectoral industry shares. ``---'' indicates the sector is not "
-            r"present in that industry's sample. Panel~C reports the cell-level "
-            + ("Poisson regression of the number of suppliers" if is_ppml else "cloglog of the supplier indicator")
-            + r" on distance and on the log number of establishments $n_{ls}$, "
-            r"with a sector $\times$ attraction-area fixed effect; the model counterpart is "
-            r"averaged over 100 networks of $\hat N_s$ varieties."
-            + (r" In brackets under Emp.: the 95\% confidence interval of the empirical "
-               r"coefficient, standard errors clustered by commuting zone." if any_ci else "")
-            + (r" In brackets under Sim.: the 95\% confidence interval of the simulated "
-               r"coefficient, i.e. the 2.5\% and 97.5\% quantiles of the coefficients predicted by "
-               r"the model re-estimated on each network drawn at the estimate." if any_sim_ci else "")
-            + (r" Panel~D reports each upstream sector's import share $f_s = 1 - $ domestic "
-               r"share (Emp.) against the simulated share of the buyers' spending on that "
-               r"sector won by its foreign competitor (Sim.). It is matched exactly by the "
-               r"foreign Fr\'echet scale $\Phi^F_s$ in closed form, so the gap is simulation "
-               r"error only." if panel_D_rows else "")
-            + r" The zero-supplier shares $\bar{G}_s(0)$ are reported in a separate figure.}"
-            "\n" r"\end{table}" "\n")
-
-    if output_file is not None:
-        os.makedirs(os.path.dirname(output_file) or ".", exist_ok=True)
-        with open(output_file, "w") as f:
-            f.write(latex)
-        print(f"Combined table saved to: {output_file}")
-    return latex
+             r"\caption{Empirical and Simulated Moments: Comparison Across Industries}" "\n"
+             r"\label{tab:moments_comparison_combined}" "\n"
+             r"\renewcommand{\arraystretch}{1.2}" "\n" r"\small" "\n"
+             r"\begin{tabular}{l " + " ".join(["S[table-format=-1.4]"] * (2 * len(industries))) + "}\n" r"\toprule" "\n"
+             + _industry_header(industries_config, "{Emp.} & {Sim.}")
+             + panel("Panel A: Aggregate Labor Share", [row("Aggregate Labor Share", labor_shares)])
+             + panel("Panel B: Aggregate Industry Shares", sector_rows(industry_shares))
+             + panel("Panel C: " + ("Number of Suppliers (Poisson)" if is_ppml else "Extensive Margin (cell cloglog)"),
+                     coefficient_rows)
+             + (panel("Panel D: Import Shares (profiled)", sector_rows(import_shares)) if any(import_shares) else "")
+             + r"\bottomrule" "\n" r"\end{tabular}" "\n\n" r"\vspace{0.3cm}" "\n"
+             r"\caption*{\footnotesize \emph{Notes}: Empirical moments against moments simulated "
+             r"from the model calibrated on each industry, evaluated at " + STEP_LABELS[mu] + r". "
+             r"``Emp.'' = Empirical, ``Sim.'' = Simulated. Panel~A reports the aggregate labor "
+             r"share, Panel~B the sectoral industry shares. ``---'' indicates the sector is not "
+             r"present in that industry's sample. Panel~C reports the cell-level "
+             + ("Poisson regression of the number of suppliers" if is_ppml else "cloglog of the supplier indicator")
+             + r" on distance and on the log number of establishments $n_{ls}$, "
+             r"with a sector $\times$ attraction-area fixed effect; the model counterpart is "
+             r"averaged over 100 networks of $\hat N_s$ varieties."
+             + (r" In brackets under Emp.: the 95\% confidence interval of the empirical "
+                r"coefficient, standard errors clustered by commuting zone." if any(sampling_intervals) else "")
+             + (r" In brackets under Sim.: the 95\% confidence interval of the simulated "
+                r"coefficient, i.e. the 2.5\% and 97.5\% quantiles of the coefficients predicted by "
+                r"the model re-estimated on each network drawn at the estimate." if any(predicted_intervals) else "")
+             + (r" Panel~D reports each upstream sector's import share $f_s = 1 - $ domestic "
+                r"share (Emp.) against the simulated share of the buyers' spending on that "
+                r"sector won by its foreign competitor (Sim.). It is matched exactly by the "
+                r"foreign Fr\'echet scale $\Phi^F_s$ in closed form, so the gap is simulation "
+                r"error only." if any(import_shares) else "")
+             + r" The zero-supplier shares $\bar{G}_s(0)$ are reported in a separate figure.}"
+             "\n" r"\end{table}" "\n")
+    return _save_table(latex, output_file, "Combined table")
 
 
 def generate_parameter_table(industries_config, output_file="parameters_combined.tex",
@@ -253,164 +179,94 @@ def generate_parameter_table(industries_config, output_file="parameters_combined
     (`<inf_step>/inference_world/`): Step 2 at theta_hat_1 (mu = 1), Step 4 at
     theta_hat_2 (mu = 2). Below each estimate, in parentheses, the sd across worlds.
     """
-    all_data = {industry_config["industry"]: load_granular_data(industry_config["industry"], mu=mu, **load_kwargs)
-                for industry_config in industries_config}
-    tabs = {k: world_param_table(industry_data, quantiles=quantiles) for k, industry_data in all_data.items()}
-    n_ind = len(industries_config)
+    industries = [load_granular_data(config["industry"], mu=mu, **load_kwargs) for config in industries_config]
+    tables = [world_param_table(data, quantiles=quantiles) for data in industries]
+    # One row per parameter name, with the estimates of each industry (by position) that has it.
+    rows = {}
+    for i, (data, table) in enumerate(zip(industries, tables)):
+        for label in () if table is None else table.index:
+            if _is_trade_param(label) or label.startswith("N_s["):
+                rows.setdefault(_param_tex(label, data["n_tau"]), {})[i] = table.loc[label]
 
-    def _key_label(l, industry_data):
-        if l.startswith("alpha"):
-            return r"$\alpha$" if industry_data["n_tau"] == 1 else rf"$\alpha_{{{l[6:-1]}}}$"
-        if l == "kappa":
-            return r"$\kappa$"
-        return rf"$\hat N_s$, {l[4:-1]}"
+    body, above_is_count = "", True
+    for name, by_industry in rows.items():
+        is_count = name.startswith(r"$\hat N_s$")
+        if is_count and not above_is_count:
+            body += "\\midrule\n"
+        above_is_count = is_count
+        level, spread = (".0f", ".1f") if is_count else (".3f", ".3f")
+        cells, sd_cells = [name], [""]
+        for i in range(len(industries)):
+            if i in by_industry:
+                estimate, sd, lower, upper = by_industry[i][["estimate", "sd", "q_lo", "q_hi"]]
+                cells += [f"{estimate:{level}}", f"[{lower:{level}}, {upper:{level}}]"]
+                sd_cells += [f"({sd:{spread}})", ""]
+            else:
+                cells += ["---", "---"]
+                sd_cells += ["", ""]
+        body += " & ".join(cells) + " \\\\\n" + " & ".join(sd_cells) + " \\\\\n"
 
-    rows = []                                   # (label, {industry: (est, sd, lo, hi)})
-    for industry_config in industries_config:
-        world_table, industry_data = tabs[industry_config["industry"]], all_data[industry_config["industry"]]
-        if world_table is None:
-            continue
-        for l in world_table.index:
-            if not (_is_trade_param(l) or l.startswith("N_s[")):
-                continue
-            key = _key_label(l, industry_data)
-            row_entry = next((param_row for param_row in rows if param_row[0] == key), None)
-            if row_entry is None:
-                row_entry = (key, {})
-                rows.append(row_entry)
-            param_row = world_table.loc[l]
-            row_entry[1][industry_config["industry"]] = (param_row["estimate"], param_row["sd"], param_row["q_lo"], param_row["q_hi"])
-
-    col_spec = "l " + " ".join(["c c"] * n_ind)
-    head1 = " & " + " & ".join(rf"\multicolumn{{2}}{{c}}{{{industry_config['display_name']}}}"
-                               for industry_config in industries_config) + r" \\"
-    cmid = " ".join(rf"\cmidrule(lr){{{2 + 2 * i}-{3 + 2 * i}}}" for i in range(n_ind))
-    head2 = " & " + " & ".join([r"Estimate & 95\% interval"] * n_ind) + r" \\"
-    mu_label = r"$\hat{\mu}_1$ (Step~1)" if mu == 1 else r"$\hat{\mu}_2$ (Step~3)"
+    usable = ", ".join(f"{config['display_name']} {0 if table is None else table.attrs['n_worlds']}"
+                       for config, table in zip(industries_config, tables))
     latex = (r"\begin{table}[H]" "\n" r"\centering" "\n"
-           r"\caption{Parameter Estimates and Confidence Intervals}" "\n"
-           r"\label{tab:parameters_combined}" "\n" r"\small" "\n"
-           r"\begin{tabular}{" + col_spec + "}\n" r"\toprule" "\n"
-           + head1 + "\n" + cmid + "\n" + head2 + "\n" r"\midrule" "\n")
-    for i, (key, values_by_industry) in enumerate(rows):
-        if i and key.startswith(r"$\hat N_s$") and not rows[i - 1][0].startswith(r"$\hat N_s$"):
-            latex += r"\midrule" "\n"
-        is_N = key.startswith(r"$\hat N_s$")
-        cells, sd_cells = [key], [""]
-        for industry_config in industries_config:
-            estimates = values_by_industry.get(industry_config["industry"])
-            if estimates is None:
-                cells += ["---", "---"]; sd_cells += ["", ""]
-                continue
-            e, sd, lo, hi = estimates
-            formatter = (lambda x: f"{x:.0f}") if is_N else (lambda x: f"{x:.3f}")
-            cells += [formatter(e), f"[{formatter(lo)}, {formatter(hi)}]"]
-            sd_cells += [f"({sd:.1f})" if is_N else f"({sd:.3f})", ""]
-        latex += " & ".join(cells) + r" \\" "\n" + " & ".join(sd_cells) + r" \\" "\n"
-    n_worlds_by_industry = {k: (world_table.attrs["n_worlds"] if world_table is not None else 0) for k, world_table in tabs.items()}
-    latex += (r"\bottomrule" "\n" r"\end{tabular}" "\n\n" r"\vspace{0.3cm}" "\n"
-            r"\caption*{\footnotesize \emph{Notes}: Estimates at " + mu_label + r". "
-            r"Inference from economies simulated from the model at the estimate: in each one, "
-            r"one network of $\hat N_s$ varieties with independent draws gives its own data "
-            r"moments, on which the whole estimator is re-run (T and A re-inverted, "
-            r"$N_s$ re-calibrated, $(\alpha,\kappa)$ re-estimated). 95\% interval: "
-            r"2.5--97.5\% quantiles across simulations; standard deviation in parentheses. "
-            r"Usable simulations: " + ", ".join(f"{industry_config['display_name']} {n_worlds_by_industry[industry_config['industry']]}"
-                                           for industry_config in industries_config) + r".}" "\n"
-            r"\end{table}" "\n")
-    if output_file is not None:
-        os.makedirs(os.path.dirname(output_file) or ".", exist_ok=True)
-        with open(output_file, "w") as formatter:
-            formatter.write(latex)
-        print(f"Parameter table saved to: {output_file}")
-    return latex
+             r"\caption{Parameter Estimates and Confidence Intervals}" "\n"
+             r"\label{tab:parameters_combined}" "\n" r"\small" "\n"
+             r"\begin{tabular}{l " + " ".join(["c"] * (2 * len(industries))) + "}\n" r"\toprule" "\n"
+             + _industry_header(industries_config, r"Estimate & 95\% interval") + r"\midrule" "\n" + body
+             + r"\bottomrule" "\n" r"\end{tabular}" "\n\n" r"\vspace{0.3cm}" "\n"
+             r"\caption*{\footnotesize \emph{Notes}: Estimates at " + STEP_LABELS[mu] + r". "
+             r"Inference from economies simulated from the model at the estimate: in each one, "
+             r"one network of $\hat N_s$ varieties with independent draws gives its own data "
+             r"moments, on which the whole estimator is re-run (T and A re-inverted, "
+             r"$N_s$ re-calibrated, $(\alpha,\kappa)$ re-estimated). 95\% interval: "
+             r"2.5--97.5\% quantiles across simulations; standard deviation in parentheses. "
+             r"Usable simulations: " + usable + r".}" "\n" r"\end{table}" "\n")
+    return _save_table(latex, output_file, "Parameter table")
 
-
-# ============================================================================
-# Fit: sourcing shares and downstream sales
-# ============================================================================
 
 # ============================================================================
 # Fit with standard errors: extensive margin, zero-supplier share, count curve
 # ============================================================================
 
-def _paired_errorbar(ax, labels, emp, sim, se_emp=None, se_sim=None, z_critical=1.96,
-                     ylabel="", xlabel="", title=None, rotate=0,
-                     band_emp=None, band_sim=None, sim_label="Simulated", legend=True,
-                     emp_label="Empirical"):
+def _paired_errorbar(ax, labels, emp, sim, band_emp=None, band_sim=None, sim_interval="CI",
+                     ylabel="", xlabel="", rotate=0):
     """
-    Empirical (left) against simulated (right) at each tick, with +/- ci*SE bars.
+    Empirical (left) against simulated (right) at each tick, each with its interval.
 
-    `band_emp` / `band_sim` = (lo, hi) arrays draw an ASYMMETRIC interval in data units
-    instead (a fake-world quantile band is not symmetric about the point) and take
-    precedence over the corresponding SE.
-
-    A point whose SE is zero, missing or NaN keeps its MARKER and simply gets no bar.
-    Drawing it through `errorbar` with a zero yerr would put a bare cap on the marker,
-    which reads as a measurement of zero precision rather than as an absent one; and a
-    NaN yerr silently drops the point altogether, which is worse — the value is known,
-    only its uncertainty is not.
+    `band_emp`, `band_sim`: (lower, upper) in data units, or None. The legend names the interval
+    of the series that has one; `sim_interval` is "CI", or "band" when the networks behind it are
+    drawn at fixed parameters. A point whose interval is missing or empty keeps its MARKER and
+    gets no bar: the value is known, only its uncertainty is not.
     """
     x = np.arange(len(labels), dtype=float)
-    off = 0.12
 
-    def _series(xs, vals, se, band=None, **kw):
-        vals = np.asarray(vals, float)
-        if band is not None:
-            lo, hi = (np.asarray(b, float) for b in band)
-            has = np.isfinite(lo) & np.isfinite(hi) & (hi > lo)
-            if has.any():
-                yerr = np.vstack([np.maximum(vals[has] - lo[has], 0.0),
-                                  np.maximum(hi[has] - vals[has], 0.0)])
-                ax.errorbar(xs[has], vals[has], yerr=yerr, **kw)
-                kw = {**kw, "label": None}
-            if (~has).any():
-                ax.errorbar(xs[~has], vals[~has], yerr=None, **kw)
-            return
-        if se is None:
-            ax.errorbar(xs, vals, yerr=None, **kw)
-            return
-        se = np.asarray(se, float)
-        has = np.isfinite(se) & (se > 0)
-        # With bars, then without — one legend entry, taken from whichever is non-empty.
-        if has.any():
-            ax.errorbar(xs[has], vals[has], yerr=z_critical * se[has], **kw)
-            kw = {**kw, "label": None}
-        if (~has).any():
-            ax.errorbar(xs[~has], vals[~has], yerr=None, **kw)
+    def _series(positions, values, band, name, interval, **marker):
+        values = np.asarray(values, float)
+        label = name if band is None else f"{name} (95{pct()} {interval})"
+        lower, upper = np.full((2, x.size), np.nan) if band is None else np.asarray(band, float)
+        has_bar = np.isfinite(lower) & np.isfinite(upper) & (upper > lower)
+        bars = np.maximum([values - lower, upper - values], 0.0)
+        for shown, yerr in ((has_bar, bars[:, has_bar]), (~has_bar, None)):
+            if shown.any():
+                ax.errorbar(positions[shown], values[shown], yerr=yerr, label=label, capsize=3,
+                            markeredgecolor="black", markeredgewidth=0.5, linestyle="none", **marker)
+                label = None                                              # one legend entry per series
 
-    _series(x - off, emp, se_emp, band_emp,
-            fmt="o", color=toulouse_color, capsize=3, markersize=7,
-            markeredgecolor="black", markeredgewidth=0.5, linestyle="none",
-            label=emp_label)
-    _series(x + off, sim, se_sim, band_sim,
-            fmt="D", color=sim_color, capsize=3, markersize=6,
-            markeredgecolor="black", markeredgewidth=0.5, linestyle="none",
-            label=sim_label)
-    #ax.axhline(0, color="black", linewidth=0.6, alpha=0.5)
+    _series(x - 0.12, emp, band_emp, "Empirical", "CI", fmt="o", color=toulouse_color, markersize=7)
+    _series(x + 0.12, sim, band_sim, "Simulated", sim_interval, fmt="D", color=sim_color, markersize=6)
     ax.set_xticks(x)
     ax.set_xticklabels(labels, rotation=rotate, ha="right" if rotate else "center")
     ax.set_xlim(-0.6, len(labels) - 0.4)
     ax.set_ylabel(ylabel)
     ax.set_xlabel(xlabel)
-    if title:
-        ax.set_title(title)
     ax.grid(axis="y", linestyle="dashed", alpha=0.5)
-    if legend:
-        ax.legend(frameon=False)
     _despine(ax)
     return ax
 
 
-def _legend_below_xaxis(ax, pad=0.02, ncol=2, size_at_ref=11):
-    """One-row legend centred under the x-axis, just clear of its (rotated) tick labels."""
-    fig = ax.figure
-    fig.canvas.draw()
-    axis_bbox = ax.xaxis.get_tightbbox(fig.canvas.get_renderer())
-    axis_bottom = ax.transAxes.inverted().transform((0.0, axis_bbox.y0))[1] if axis_bbox is not None else -0.15
-    return ax.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, axis_bottom - pad),
-                     ncol=ncol, fontsize=fs(size_at_ref), handletextpad=0.3,
-                     columnspacing=1.2)
+def _interval(table, prefix):
+    """The columns `<prefix>_lo`, `<prefix>_hi` of a table as an interval, None when it has none."""
+    return (table[f"{prefix}_lo"].to_numpy(), table[f"{prefix}_hi"].to_numpy()) if f"{prefix}_lo" in table else None
 
 
 def reg_bin_labels(n_coef, with_kappa=False):
@@ -425,22 +281,12 @@ def reg_bin_labels(n_coef, with_kappa=False):
 # Fake-world confidence bands (inference.jl). Nothing is re-estimated here.
 # ---------------------------------------------------------------------------
 
-def _sim_regression(data):
-    return np.asarray(data["simulated_moments_dict"]["reg_coef"], float)
-
-
-def _ci_label(base, has_interval, what):
-    """Legend entry, e.g. 'Empirical (95% CI)', with the percent sign escaped under usetex."""
-    if not has_interval:
-        return base
-    return f"{base} (95\\% {what})" if mpl.rcParams.get("text.usetex") else f"{base} (95% {what})"
-
-
 def data_reg_coef_interval(data, quantiles=WORLD_Q):
     """
     Sampling interval of the DATA block 5, [beta_d ; beta_kappa]: beta_hat -/+ z se, se
     from the cluster-robust covariance (by ZE): estimated by the loader for the Poisson
-    regression, read from `beta_cov_<n_coef>.npy` for the cloglog. `z` is the normal quantile at `quantiles[1]` (1.96 for the 95% interval).
+    regression, read from `beta_cov_<n_coef>.npy` for the cloglog. `z` is the normal quantile
+    at `quantiles[1]` (1.96 for the 95% interval).
     Returns (se, lo, hi), each of length n_coef + 1, or None when that file is absent.
 
     It measures the precision of the reduced-form estimator on the observed cells (cells
@@ -452,7 +298,7 @@ def data_reg_coef_interval(data, quantiles=WORLD_Q):
     cov = data.get("reg_coef_cov")
     if cov is None:
         return None
-    emp_coef = np.asarray(data["empirical_moments_dict"]["reg_coef"], float)
+    emp_coef = _moment_pair(data, "reg_coef")[0]
     se = np.sqrt(np.clip(np.diag(cov), 0.0, None))
     z = NormalDist().inv_cdf(quantiles[1])
     return se, emp_coef - z * se, emp_coef + z * se
@@ -479,11 +325,11 @@ def moment_interval(predicted, world, gap, quantiles=WORLD_Q):
             "gap_ok": (gap >= gap_lo - tolerance) & (gap <= gap_hi + tolerance)}
 
 
-def _print_gaps(caller, data, names):
+def _print_gaps(caller, data, table):
     """Names the moments whose gap is larger than the noise of one network explains."""
-    if len(names):
+    if "gap_ok" in table and not table["gap_ok"].all():
         print(f"[{caller}] {data['industry']}: observed - simulated is outside the 95% interval of the "
-              f"simulated networks for {list(names)}.")
+              f"simulated networks for {list(table.index[~table['gap_ok'].astype(bool)])}.")
 
 
 def reg_coef_world_table(data, quantiles=WORLD_Q):
@@ -514,9 +360,8 @@ def reg_coef_world_table(data, quantiles=WORLD_Q):
     if world_residuals is None:
         return None
     residual_draws = np.asarray(world_residuals["e"], float)
-    emp_coef = np.asarray(data["empirical_moments_dict"]["reg_coef"], float)
-    sim_coef = _sim_regression(data)
-    lo_e, hi_e = np.nanquantile(residual_draws, quantiles[0], axis=0), np.nanquantile(residual_draws, quantiles[1], axis=0)
+    emp_coef, sim_coef = _moment_pair(data, "reg_coef")
+    lo_e, hi_e = np.nanquantile(residual_draws, quantiles, axis=0)
     mu_e, sd_e = np.nanmean(residual_draws, axis=0), np.nanstd(residual_draws, axis=0, ddof=1)
     labels = [f"beta_d[{l}]" for l in data["reg_coef_labels"][:-1]] + ["beta_kappa"]
     df = pd.DataFrame({
@@ -599,36 +444,28 @@ def plot_reg_coef(data, ax=None, save_to=None, quantiles=WORLD_Q):
     beta_kappa (ln n_ls) is not drawn: it is on another scale and identifies another
     parameter, and is reported with its fake-world sd in Panel C of
     `generate_combined_table`. The data point carries its 95% sampling interval when
-    `data_reg_coef_interval` has one. The Julia estimator does not use that covariance (W comes from the worlds).
+    `data_reg_coef_interval` has one. The Julia estimator does not use that covariance (W
+    comes from the worlds).
     """
     n_distance = data["n_coef"]
-    emp_coef = np.asarray(data["empirical_moments_dict"]["reg_coef"], float)[:n_distance]
-    sim_coef = _sim_regression(data)[:n_distance]
+    emp_coef, sim_coef = _moment_pair(data, "reg_coef")
     world_table = reg_coef_world_table(data, quantiles=quantiles)
-    band = None if world_table is None else (world_table["band_lo"].values[:n_distance], world_table["band_hi"].values[:n_distance])
+    distance_rows = None if world_table is None else world_table.iloc[:n_distance]
     data_interval = data_reg_coef_interval(data, quantiles=quantiles)
-    band_emp = None if data_interval is None else (data_interval[1][:n_distance], data_interval[2][:n_distance])
     if ax is None:
-        fig, ax = plt.subplots(figsize=get_figsize(height_fraction=0.62))
-    else:
-        fig = ax.figure
-    _paired_errorbar(ax, reg_bin_labels(n_distance), emp_coef, sim_coef, band_emp=band_emp, band_sim=band,
+        _, ax = plt.subplots(figsize=get_figsize(height_fraction=0.62))
+    _paired_errorbar(ax, reg_bin_labels(n_distance), emp_coef[:n_distance], sim_coef[:n_distance],
+                     band_emp=None if data_interval is None else [bound[:n_distance] for bound in data_interval[1:]],
+                     band_sim=None if distance_rows is None else _interval(distance_rows, "band"), sim_interval="band",
                      ylabel=("Poisson" if data["regression"] == "ppml" else "Cloglog") + " coefficient on distance",
-                     xlabel="Distance bin (km)" if n_distance > 1 else "",
-                     sim_label=_ci_label("Simulated", band is not None, "band"),
-                     emp_label=_ci_label("Empirical", band_emp is not None, "CI"), legend=False)
+                     xlabel="Distance bin (km)" if n_distance > 1 else "")
     # legend above the axes: inside, it sits on the bands of the far bins
     ax.legend(frameon=False, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=2)
-    fig.tight_layout()
-    if world_table is not None:
-        outside = world_table.iloc[:n_distance]
-        outside = list(outside.index[~outside["inside_band"]])
-        if outside:
-            print(f"[plot_reg_coef] {data['industry']}: data outside the 95% simulation band "
-                  f"for {outside}.")
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, format="pdf", bbox_inches="tight")
+    ax.figure.tight_layout()
+    if distance_rows is not None and not distance_rows["inside_band"].all():
+        print(f"[plot_reg_coef] {data['industry']}: data outside the 95% simulation band "
+              f"for {list(distance_rows.index[~distance_rows['inside_band']])}.")
+    save_figure(ax.figure, save_to)
     return ax
 
 
@@ -740,40 +577,31 @@ def extensive_ame_table(data, quantiles=WORLD_Q, sample=None, n_data_draws=1000,
     """
     sample_cells = reg_cell_sample(data) if sample is None else sample
     n_distance = int(data["n_coef"])
-    emp_beta = np.asarray(data["empirical_moments_dict"]["reg_coef"], float)
-    sim_beta = _sim_regression(data)
     regression = data["regression"]
-    emp_ame_d, emp_ame_kappa = extensive_ame(sample_cells, emp_beta, n_distance, regression)
-    sim_ame_d, sim_ame_kappa = extensive_ame(sample_cells, sim_beta, n_distance, regression)
-    emp_ame = 100 * np.append(emp_ame_d, emp_ame_kappa)
-    sim_ame = 100 * np.append(sim_ame_d, sim_ame_kappa)
-    labels = _ame_labels(n_distance)
-    df = pd.DataFrame({"data": emp_ame, "simulated": sim_ame},
-                      index=pd.Index(labels, name="effect (%)" if regression == "ppml" else "AME (pp)"))
+
+    def _effects(coefficients):
+        """One row of effects, in percent or in points, per vector of coefficients."""
+        return np.array([100 * np.append(*extensive_ame(sample_cells, beta, n_distance, regression))
+                         for beta in coefficients])
+
+    emp_beta, sim_beta = _moment_pair(data, "reg_coef")
+    df = pd.DataFrame(_effects([emp_beta, sim_beta]).T, columns=["data", "simulated"],
+                      index=pd.Index(_ame_labels(n_distance),
+                                     name="effect (%)" if regression == "ppml" else "AME (pp)"))
     intervals = data.get("moment_intervals")
-    n_worlds = 0
     if intervals is not None:
-        n_worlds = len(intervals["beta_predicted"])
-
-        def _effects(coefficients):
-            return np.array([100 * np.append(*extensive_ame(sample_cells, beta, n_distance, regression))
-                             for beta in coefficients])
-
-        for column, values in moment_interval(_effects(intervals["beta_predicted"]), _effects(intervals["beta_world"]),
-                                              df["data"] - df["simulated"], quantiles).items():
-            df[column] = values
+        df = df.assign(**moment_interval(_effects(intervals["beta_predicted"]), _effects(intervals["beta_world"]),
+                                         df["data"] - df["simulated"], quantiles))
     reg_coef_cov = data.get("reg_coef_cov")
-    n_data_used = 0
-    if reg_coef_cov is not None and n_data_draws > 0:
+    has_data_draws = reg_coef_cov is not None and n_data_draws > 0
+    if has_data_draws:
         beta_draws = np.random.default_rng(seed).multivariate_normal(emp_beta, reg_coef_cov, size=n_data_draws)
-        data_draws = np.array([100 * np.append(*extensive_ame(sample_cells, beta_draw, n_distance, regression)) for beta_draw in beta_draws])
-        df["data_lo"] = np.quantile(data_draws, quantiles[0], axis=0)
-        df["data_hi"] = np.quantile(data_draws, quantiles[1], axis=0)
-        n_data_used = n_data_draws
-    reference_rate = (sample_cells.loc[sample_cells["bin"] == 0, "y"].mean() if n_distance > 1 else np.nan)
+        df["data_lo"], df["data_hi"] = np.quantile(_effects(beta_draws), quantiles, axis=0)
+    reference_rate = sample_cells.loc[sample_cells["bin"] == 0, "y"].mean() if n_distance > 1 else np.nan
     df.attrs.update(ref_rate=float(reference_rate), n_cells=len(sample_cells),
-                    n_groups=int(sample_cells["group"].nunique()), n_worlds=n_worlds,
-                    n_data_draws=n_data_used, q=quantiles)
+                    n_groups=int(sample_cells["group"].nunique()),
+                    n_worlds=0 if intervals is None else len(intervals["beta_predicted"]),
+                    n_data_draws=n_data_draws if has_data_draws else 0, q=quantiles)
     return df
 
 
@@ -787,60 +615,36 @@ def plot_extensive_ame(data, table=None, density=False, save_to=None, quantiles=
     """
     Block 5 as Fig. 4, Panel A reads it: the effect of each distance bin RELATIVE TO the
     reference bin, on the number of suppliers of a cell in percent (Poisson) or on the
-    probability that it hosts one in percentage points (cloglog), which stays on the axis at zero (dashed line). Empirical (red) against
-    simulated (blue) with its 95% confidence interval (`moment_interval`); the empirical point carries its 95%
-    sampling interval when the data covariance is loaded. The default is the distance panel
-    alone, as in the paper's Fig. 5; `density=True` adds a narrow panel with the AME of
-    ln n_ls (pp per unit of ln n). The reference-bin supply rate of the
-    data is in `table.attrs["ref_rate"]` and belongs in the caption.
+    probability that it hosts one in percentage points (cloglog); the reference stays on the
+    axis at zero (dashed line). Empirical (red) against simulated (blue) with its 95%
+    confidence interval (`moment_interval`); the empirical point carries its 95% sampling
+    interval when the data covariance is loaded. The default is the distance panel alone, as
+    in the paper's Fig. 5; `density=True` adds a narrow panel with the effect of ln n_ls (per
+    unit of ln n). The reference-bin supply rate of the data is in `table.attrs["ref_rate"]`
+    and belongs in the caption.
     """
     ame_table = extensive_ame_table(data, quantiles=quantiles) if table is None else table
     n_distance = int(data["n_coef"])
-    labels = list(ame_table.index)
-    has_interval = "ci_lo" in ame_table
-    band = (ame_table["ci_lo"].to_numpy(), ame_table["ci_hi"].to_numpy()) if has_interval else None
-    has_data_interval = "data_lo" in ame_table
-    band_emp = (ame_table["data_lo"].to_numpy(), ame_table["data_hi"].to_numpy()) if has_data_interval else None
-    sim_label = _ci_label("Simulated", has_interval, "CI")
-    emp_label = _ci_label("Empirical", has_data_interval, "CI")
-    n_distance_ticks = n_distance + (1 if n_distance > 1 else 0)
-    if density:
-        fig, panel_axes = plt.subplots(1, 2, figsize=get_figsize(height_fraction=0.62),
-                                gridspec_kw={"width_ratios": [n_distance_ticks + 0.6, 1.6]})
-    else:
-        fig, single_ax = plt.subplots(figsize=get_figsize(height_fraction=0.62))
-        panel_axes = [single_ax]
-    percent = r"\%" if mpl.rcParams.get("text.usetex") else "%"
+    n_categories = n_distance + (n_distance > 1)                                   # the reference included
     if data["regression"] == "ppml":
-        effect_label, density_label = f"Number of suppliers\ndifference (in {percent})", f"{percent} per unit of ln n"
+        ylabels = f"Number of suppliers\ndifference (in {pct()})", f"{pct()} per unit of ln n"
     else:
-        effect_label, density_label = "Supply probability\ndifference (in pp)", "pp per unit of ln n"
-    panel_slices = [slice(0, n_distance_ticks), slice(n_distance_ticks, n_distance_ticks + 1)]
-    for k, panel_ax in enumerate(panel_axes):
-        panel_slice = panel_slices[k]
-        _paired_errorbar(panel_ax, labels[panel_slice], ame_table["data"].to_numpy()[panel_slice],
-                         ame_table["simulated"].to_numpy()[panel_slice],
-                         band_sim=None if band is None else (band[0][panel_slice], band[1][panel_slice]),
-                         band_emp=None if band_emp is None else (band_emp[0][panel_slice], band_emp[1][panel_slice]),
-                         emp_label=emp_label,
-                         ylabel=effect_label if k == 0 else density_label,
-                         xlabel=("Distance" if n_distance > 1 else "") if k == 0 else "Density",
-                         sim_label=sim_label, legend=False)
-        panel_ax.axhline(0, color="black", ls="dashed", lw=0.8, zorder=0)
-        if k == 0 and n_distance_ticks >= 5:
-            # five bin labels plus the reference do not fit at the default size
-            panel_ax.tick_params(axis="x", labelsize=0.75 * mpl.rcParams["xtick.labelsize"]
-                          if isinstance(mpl.rcParams["xtick.labelsize"], (int, float))
-                          else "small")
+        ylabels = "Supply probability\ndifference (in pp)", "pp per unit of ln n"
+    panels = [(ame_table.iloc[:n_categories], "Distance" if n_distance > 1 else ""),
+              (ame_table.iloc[n_categories:], "Density")][:1 + density]
+    fig, axes = plt.subplots(1, len(panels), figsize=get_figsize(height_fraction=0.62), squeeze=False,
+                             gridspec_kw={"width_ratios": [n_categories + 0.6, 1.6][:len(panels)]})
+    for ax, (effects, xlabel), ylabel in zip(axes[0], panels, ylabels):
+        _paired_errorbar(ax, list(effects.index), effects["data"], effects["simulated"],
+                         band_emp=_interval(effects, "data"), band_sim=_interval(effects, "ci"),
+                         ylabel=ylabel, xlabel=xlabel)
+        ax.axhline(0, color="black", ls="dashed", lw=0.8, zorder=0)
     fig.tight_layout()
     # Legend below the x-axis of the distance panel, as in plot_G0.
-    _legend_below_xaxis(panel_axes[0])
-    if has_interval:
-        _print_gaps("plot_extensive_ame", data, ame_table.index[~ame_table["gap_ok"]])
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, format="pdf", bbox_inches="tight")
-    return panel_axes
+    legend_below_xaxis(axes[0, 0])
+    _print_gaps("plot_extensive_ame", data, ame_table)
+    save_figure(fig, save_to)
+    return axes[0]
 
 
 def count_curve_interval(data, K_values=(0,), gap=None, quantiles=WORLD_Q):
@@ -864,29 +668,25 @@ def count_curve_interval(data, K_values=(0,), gap=None, quantiles=WORLD_Q):
         return moment_interval(predicted, world, np.zeros((S, len(K_values))) if gap is None else gap, quantiles)
 
 
-def plot_G0(data, ax=None, save_to=None, z_critical=1.96, annotate_N=True, quantiles=WORLD_Q):
+def plot_G0(data, ax=None, save_to=None, annotate_N=True, quantiles=WORLD_Q):
     """
     Empirical vs simulated Gbar_s(0) -- the share of French regions with no supplier
     (block 6: both points).
 
-    The simulated point carries its 95% confidence interval (`count_curve_interval`); each sector is annotated with N_hat_s and, when the fake worlds are on
-    disk, its 95% interval across worlds.
+    The simulated point carries its 95% confidence interval (`count_curve_interval`); each
+    sector is annotated with N_hat_s and, when the fake worlds are on disk, its 95% interval
+    across worlds.
     """
     if not data["granular"]:
         raise ValueError("Gbar_s(0) only exists under --granular=true")
-    emp_G0 = np.asarray(data["empirical_moments_dict"]["G0"], float)
-    sim_G0 = np.asarray(data["simulated_moments_dict"]["G0"], float)
     interval = count_curve_interval(data, K_values=(0,), quantiles=quantiles)
-    band = None if interval is None else (interval["ci_lo"][:, 0], interval["ci_hi"][:, 0])
-
-    fig, ax = (plt.subplots(figsize=get_figsize(height_fraction=0.62)) if ax is None else (ax.figure, ax))
-    _paired_errorbar(ax, data["sector_names"], emp_G0, sim_G0, z_critical=z_critical, band_sim=band,
-                     ylabel=r"$\bar{G}_s(0)$", rotate=45,
-                     sim_label=_ci_label("Simulated", band is not None, "CI"), legend=False)
-    # Legend OUTSIDE the axes, below the rotated tick labels, one row, small: inside the
-    # axes it sits on the low-G sectors. Anchored to the measured bottom of the x-axis
-    # (ticks + labels) rather than a fixed offset, so it clears the labels at any font.
-    _legend_below_xaxis(ax)
+    if ax is None:
+        _, ax = plt.subplots(figsize=get_figsize(height_fraction=0.62))
+    _paired_errorbar(ax, data["sector_names"], *_moment_pair(data, "G0"),
+                     band_sim=None if interval is None else (interval["ci_lo"][:, 0], interval["ci_hi"][:, 0]),
+                     ylabel=r"$\bar{G}_s(0)$", rotate=45)
+    # Below the rotated sector names: inside the axes the legend sits on the low-G sectors.
+    legend_below_xaxis(ax)
 
     # The profiled variety count is what the model moves to hit this moment, so
     # print it next to each sector — a clamped sector cannot close its own residual.
@@ -906,9 +706,7 @@ def plot_G0(data, ax=None, save_to=None, z_critical=1.96, annotate_N=True, quant
             ax.annotate(annotation, xy=(i, y_top), xytext=(0, 5), textcoords="offset points",
                         ha="left", va="center", rotation=45, rotation_mode="anchor",
                         fontsize=fs(12), annotation_clip=False)
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        ax.figure.savefig(save_to, format="pdf", bbox_inches="tight")
+    save_figure(ax.figure, save_to)
 
     # The same two numbers are printed by Julia's own reporting; a gap between the
     # figure and that report is a wiring fault, not a modelling result, so say so
@@ -958,16 +756,11 @@ def plot_parameter_ci(data, save_to=None, quantiles=WORLD_Q):
         a.grid(axis="y", linestyle="dashed", alpha=0.5)
         _despine(a)
 
-    head_labels = [(r"$\alpha$" if l == "alpha[1]" and data["n_tau"] == 1 else
-           rf"$\alpha_{{{l[6:-1]}}}$" if l.startswith("alpha") else r"$\kappa$")
-          for l in head.index]
-    _draw(panel_axes[0], head, head_labels, "Estimate")
+    _draw(panel_axes[0], head, [_param_tex(label, data["n_tau"]) for label in head.index], "Estimate")
     panel_axes[0].axhline(0, color="black", linewidth=0.6, alpha=0.5)
     _draw(panel_axes[1], N_table, data["sector_names"], r"$\hat N_s$")
     fig.tight_layout()
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, format="pdf", bbox_inches="tight")
+    save_figure(fig, save_to)
     return panel_axes
 
 
@@ -1016,13 +809,12 @@ def g0_consistency(data, tol=None, verbose=True):
                   f"{data['folder'].name}/{data['inference_step']}/ — nothing to check against.")
         return None
 
-    target = np.asarray(data["empirical_moments_dict"]["G0"], float)
-    fit = np.asarray(data["simulated_moments_dict"]["G0"], float)
-    nanlike = np.full_like(target, np.nan)
-    target_diag = np.asarray(diag["G0_target"], float).ravel() if "G0_target" in diag else nanlike
-    fit_diag = np.asarray(diag["G0_fit"], float).ravel() if "G0_fit" in diag else nanlike
-    N_hat = np.asarray(diag["N_hat"], float).ravel() if "N_hat" in diag else nanlike
-    clamp = np.asarray(diag["clamped"], float).ravel() if "clamped" in diag else np.zeros_like(target)
+    def _from_diagnostics(name, default=np.nan):
+        return np.asarray(diag[name], float).ravel() if name in diag else np.full(data["S"], default)
+
+    target, fit = _moment_pair(data, "G0")
+    target_diag, fit_diag, N_hat = (_from_diagnostics(name) for name in ("G0_target", "G0_fit", "N_hat"))
+    clamp = _from_diagnostics("clamped", 0.0)
 
     df = pd.DataFrame({
         "target (G_K.csv)": target,
@@ -1064,7 +856,7 @@ def g0_consistency(data, tol=None, verbose=True):
 # ---------------------------------------------------------------------------
 # The K to show is a free parameter: the run cells pass `COUNT_CURVE_K` from the
 # Constants cell, and this is the fallback when a function is called on its own.
-_DEFAULT_COUNT_K = tuple(range(int(globals().get("COUNT_CURVE_K_MAX", 3)) + 1))
+_DEFAULT_COUNT_K = tuple(range(COUNT_CURVE_K_MAX + 1))
 
 
 def _logfact(m):
@@ -1271,7 +1063,7 @@ def count_curve(data, K_values=None, tol=1e-9):
     return df
 
 
-def plot_count_curve(data, K_values=None, save_to=None, z_critical=1.96, df=None):
+def plot_count_curve(data, K_values=None, save_to=None, df=None):
     """
     One INDEPENDENT figure per K: empirical against simulated `Gbar_s(K)` across sectors.
 
@@ -1287,8 +1079,7 @@ def plot_count_curve(data, K_values=None, save_to=None, z_critical=1.96, df=None
 
     One interval, on the SIMULATED point only: the 2.5/97.5% quantiles of the curves predicted by
     the models re-estimated on the networks of Step 4 (`count_curve_interval`). The empirical
-    points carry NO interval (the data side has no model-based error). `z_critical` is unused
-    and kept so existing calls parse.
+    points carry NO interval (the data side has no model-based error).
 
     `save_to` is a STEM, not a file: K is appended before the extension, so
     `.../count_curve_auto_mu2.pdf` writes `..._K0.pdf`, `..._K1.pdf`, ... One call still
@@ -1306,29 +1097,17 @@ def plot_count_curve(data, K_values=None, save_to=None, z_critical=1.96, df=None
         raise KeyError(f"K = {absent} is not in the count curve passed here "
                        f"(it carries K = {available}) — rebuild it with "
                        f"`count_curve(data, K_values={K_list})`.")
-    sectors = data["sector_names"]
-
-    stem, ext = os.path.splitext(save_to) if save_to else (None, ".pdf")
     axes = {}
     for K in K_list:
-        curve_K = df.xs(K, level="K").reindex(sectors)
-        _, ax = plt.subplots(figsize=get_figsize(height_fraction=0.62))
-        band = ((curve_K["sim_lo"].values, curve_K["sim_hi"].values)
-                if np.isfinite(curve_K["sim_lo"].values).any() else None)
-        _paired_errorbar(
-            ax, sectors, curve_K["empirical"].values, curve_K["simulated"].values,
-            None, None, z_critical=z_critical, band_sim=band,          # no interval on the data point
-            ylabel=rf"$\bar{{G}}_s({K})$", rotate=45,
-            sim_label=_ci_label("Simulated", band is not None, "CI"), legend=False)
-        if "gap_ok" in curve_K:
-            _print_gaps(f"plot_count_curve, K = {K}", data, curve_K.index[~curve_K["gap_ok"].astype(bool)])
-        ax.figure.tight_layout()
-        # Legend below the rotated tick labels, as in plot_G0.
-        _legend_below_xaxis(ax)
-        if stem:
-            path = f"{stem}_K{K}{ext or '.pdf'}"
-            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            ax.figure.savefig(path, format="pdf", bbox_inches="tight")
+        curve_K = df.xs(K, level="K").reindex(data["sector_names"])
+        fig, ax = plt.subplots(figsize=get_figsize(height_fraction=0.62))
+        _paired_errorbar(ax, data["sector_names"], curve_K["empirical"], curve_K["simulated"],
+                         band_sim=_interval(curve_K, "sim") if curve_K["sim_lo"].notna().any() else None,
+                         ylabel=rf"$\bar{{G}}_s({K})$", rotate=45)
+        _print_gaps(f"plot_count_curve, K = {K}", data, curve_K)
+        fig.tight_layout()
+        legend_below_xaxis(ax)
+        save_figure(fig, save_to, suffix=f"K{K}")
         axes[K] = ax
     return axes
 
@@ -1417,9 +1196,7 @@ def plot_search(data, save_to=None):
     for ax in axes[0]:
         ax.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.25), ncol=2,
                   fontsize=fs(11), handletextpad=0.2, columnspacing=1.0)
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, format="pdf", bbox_inches="tight")
+    save_figure(fig, save_to)
     return axes[0]
 
 
@@ -1460,9 +1237,7 @@ def plot_overidentification(data, save_to=None):
     ax.set_ylabel("Number of worlds")
     ax.legend(frameon=False)
     _despine(ax)
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, format="pdf", bbox_inches="tight")
+    save_figure(fig, save_to)
     return ax
 
 
@@ -1521,8 +1296,7 @@ def purchases_by_distance(data, n_rep=1, seed=20261227, quantiles=WORLD_Q):
             print(f"[purchases_by_distance] {data['industry']}: Julia and Python differ by {julia_gap:.1e} at the estimate.")
         predicted, world = (np.array([_shares(purchases) for purchases in intervals[name]])
                             for name in ("purchases_predicted", "purchases_world"))
-        for column, values in moment_interval(predicted, world, table["data"] - table["simulated"], quantiles).items():
-            table[column] = values
+        table = table.assign(**moment_interval(predicted, world, table["data"] - table["simulated"], quantiles))
     table.attrs.update(n_rep=n_rep, draws=np.array(draws))
     return table
 
@@ -1531,19 +1305,13 @@ def plot_purchases_by_distance(data, table=None, save_to=None):
     """`purchases_by_distance`: data against the model with its 95% confidence interval, in percent."""
     table = purchases_by_distance(data) if table is None else table
     fig, ax = plt.subplots(figsize=get_figsize(height_fraction=0.62))
-    percent = r"\%" if mpl.rcParams.get("text.usetex") else "%"
-    has_interval = "ci_lo" in table
-    _paired_errorbar(ax, list(table.index), 100 * table["data"], 100 * table["simulated"],
-                     band_sim=(100 * table["ci_lo"], 100 * table["ci_hi"]) if has_interval else None,
-                     ylabel=f"Domestic purchases (in {percent})", xlabel="Distance",
-                     sim_label=_ci_label("Simulated", has_interval, "CI"), legend=False)
-    if has_interval:
-        _print_gaps("plot_purchases_by_distance", data, table.index[~table["gap_ok"]])
+    percent = 100 * table
+    _paired_errorbar(ax, list(table.index), percent["data"], percent["simulated"], band_sim=_interval(percent, "ci"),
+                     ylabel=f"Domestic purchases (in {pct()})", xlabel="Distance")
+    _print_gaps("plot_purchases_by_distance", data, table)
     ax.set_ylim(bottom=0)
-    _legend_below_xaxis(ax)
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, format="pdf", bbox_inches="tight")
+    legend_below_xaxis(ax)
+    save_figure(fig, save_to)
     return ax
 
 
@@ -1654,18 +1422,11 @@ def plot_supplier_size(data, table=None, save_to=None):
     if n_coef > 1:                                             # the reference category, zero by construction
         size = pd.concat([pd.DataFrame(0.0, index=_ame_labels(n_coef)[:1], columns=size.columns), size])
     fig, ax = plt.subplots(figsize=get_figsize(height_fraction=0.62))
-    percent = r"\%" if mpl.rcParams.get("text.usetex") else "%"
-    has_data_interval = "data_lo" in size
-    _paired_errorbar(ax, list(size.index), size["data"].to_numpy(), size["simulated"].to_numpy(),
-                     band_emp=(size["data_lo"].to_numpy(), size["data_hi"].to_numpy()) if has_data_interval else None,
-                     band_sim=(size["net_lo"].to_numpy(), size["net_hi"].to_numpy()),
-                     ylabel=f"Purchases per supplier\ndifference (in {percent})", xlabel="Distance" if n_coef > 1 else "",
-                     emp_label=_ci_label("Empirical", has_data_interval, "CI"),
-                     sim_label=_ci_label("Simulated", True, "band"), legend=False)
-    _legend_below_xaxis(ax)
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, format="pdf", bbox_inches="tight")
+    _paired_errorbar(ax, list(size.index), size["data"], size["simulated"],
+                     band_emp=_interval(size, "data"), band_sim=_interval(size, "net"), sim_interval="band",
+                     ylabel=f"Purchases per supplier\ndifference (in {pct()})", xlabel="Distance" if n_coef > 1 else "")
+    legend_below_xaxis(ax)
+    save_figure(fig, save_to)
     return ax
 
 
@@ -1692,15 +1453,16 @@ def _moment_tex(label):
     return label.replace("_", r"\_")
 
 
-def _param_tex(label):
-    if label == "alpha":
+def _param_tex(label, n_tau=None):
+    """Name of a parameter: `alpha`, `alpha_k` or `alpha[k]` (segment k, no index when `n_tau` is 1), `kappa`, `N_s[sector]`."""
+    if label == "alpha" or label.startswith("alpha") and n_tau == 1:
         return r"$\alpha$"
     if label.startswith("alpha"):
-        return rf"$\alpha_{{{label.split('_')[-1]}}}$"
+        return rf"$\alpha_{{{label[6:].rstrip(']')}}}$"
     if label == "kappa":
         return r"$\kappa$"
     if label.startswith("N_s["):
-        return rf"$N_s$, {label[4:-1]}"
+        return rf"$\hat N_s$, {label[4:-1]}"
     return label.replace("_", r"\_")
 
 
@@ -1828,7 +1590,6 @@ def plot_identification_profiles(data, save_to=None, quantiles=WORLD_Q):
     """
     identification = _identification(data)
     labels = data["moment_labels"]
-    stem, ext = os.path.splitext(save_to) if save_to else (None, ".pdf")
     axes = {}
     for label, profile in identification.items():
         grid = np.asarray(profile["grid"], float)
@@ -1853,12 +1614,9 @@ def plot_identification_profiles(data, save_to=None, quantiles=WORLD_Q):
             ax.set_ylabel(_moment_tex(labels[i]))
             ax.grid(axis="y", linestyle="dashed", alpha=0.4)
             _despine(ax)
-            _legend_below_xaxis(ax, ncol=2)
-            if stem:
-                tag = "_".join(re.sub(r"[^A-Za-z0-9]+", "_", part).strip("_") for part in (label, labels[i]))
-                path = f"{stem}_{tag}{ext or '.pdf'}"
-                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-                fig.savefig(path, format="pdf", bbox_inches="tight")
+            legend_below_xaxis(ax)
+            save_figure(fig, save_to, suffix="_".join(re.sub(r"[^A-Za-z0-9]+", "_", part).strip("_")
+                                                      for part in (label, labels[i])))
             axes[(label, labels[i])] = ax
     return axes
 
@@ -1894,9 +1652,7 @@ def plot_world_covariance(data, figsize=None, save_to=None):
     panel_axes[0].set_xlabel(r"$\tilde\Omega$ (covariance)")
     panel_axes[1].set_xlabel("correlation")
     fig.tight_layout()
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, format="pdf", bbox_inches="tight")
+    save_figure(fig, save_to)
     return panel_axes
 
 
@@ -1993,9 +1749,8 @@ def plot_truth_test(truth_test, data=None, save_to=None):
         ax.set_ylabel(r"$p$-value")
         ax.grid(axis="y", linestyle="dashed", alpha=0.5)
         _despine(ax)
-        _legend_below_xaxis(ax)
-        if save_to:
-            _save_truth_figure(fig, save_to.format(parameter=interval.Index))
+        legend_below_xaxis(ax)
+        save_figure(fig, save_to and save_to.format(parameter=interval.Index))
         axes_by_parameter[interval.Index] = ax
     return axes_by_parameter
 
@@ -2079,8 +1834,7 @@ def plot_truth_test_networks(truth_test, industry, base="..", relax_n_lo=True, r
         ax_p.axhline(interval.level, color="grey", linewidth=0.9, linestyle="dashed")
         ax_p.set(xlabel=f"True value $v$ of {symbol}", ylabel="$p(v)$", ylim=(0, 1.08))
         fig.align_ylabels()
-        if save_to:
-            _save_truth_figure(fig, save_to.format(parameter=interval.parameter))
+        save_figure(fig, save_to and save_to.format(parameter=interval.parameter))
         axes_by_parameter[interval.parameter] = (ax, ax_p)
     return axes_by_parameter
 
@@ -2115,12 +1869,6 @@ def outcome_range_over_truths(truth_test):
     ranges.columns = [f"{column}_{bound}" for column, bound in ranges.columns]
     at_estimate = kept[kept["parameter"] == "estimate"].set_index(keys)[["value", "change"]]
     return at_estimate.join(ranges)[["value", "value_min", "value_max", "change", "change_min", "change_max"]]
-
-
-def _save_truth_figure(fig, save_to):
-    if save_to:
-        os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
-        fig.savefig(save_to, bbox_inches="tight")
 
 
 def plot_outcome_curves(truth_test, outcomes=("amplification", "distance_km", "local_share_200km"),
@@ -2162,7 +1910,7 @@ def plot_outcome_curves(truth_test, outcomes=("amplification", "distance_km", "l
     for panel_ax in panel_axes[-1]:
         panel_ax.set_xlabel(f"Deviation ({pct()})")
     fig.tight_layout()
-    _save_truth_figure(fig, save_to)
+    save_figure(fig, save_to)
     return panel_axes
 
 
@@ -2200,5 +1948,5 @@ def plot_outcome_by_zone(truth_test, outcome="local_share_200km", save_to=None):
     panel_axes[0, 0].set_yticklabels([str(zone).replace("&", escape) for zone in order[:-1]] + ["Average"])
     fig.suptitle(TRUTH_OUTCOME_NAMES[outcome].replace("%", pct()), fontsize=fs(12))
     fig.tight_layout()
-    _save_truth_figure(fig, save_to)
+    save_figure(fig, save_to)
     return panel_axes[0]

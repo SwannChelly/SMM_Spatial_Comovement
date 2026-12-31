@@ -24,7 +24,6 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import matplotlib as mpl
-import matplotlib.patheffects as pe
 import pyfixest as pf
 
 try:
@@ -83,9 +82,9 @@ def fs(size_at_ref):
     A figure-local font size, given at the REFERENCE base and rescaled to the current
     body size: `fs(8)` is 8pt at the default and 10.7pt once the body size is 20.
 
-    It resolves `font_size` from this module at CALL time, so `set_paper_style` moves
-    every call site at once -- including the ones in the other libraries, which import
-    this function rather than the number.
+    It resolves `font_size` from this module at CALL time, so setting `utils.font_size`
+    moves every call site at once -- including the ones in the other libraries, which
+    import this function rather than the number.
     """
     return float(size_at_ref) * float(font_size) / FONT_SIZE_REF
 
@@ -173,6 +172,49 @@ def _despine(ax=None):
     else:
         for side in ("top", "right"):
             (ax or plt.gca()).spines[side].set_visible(False)
+
+
+def save_figure(figure, save_to, suffix=None):
+    """Save a figure and create its folder; nothing is written when `save_to` is empty.
+    `suffix` goes before the extension, for a set of figures written one file each."""
+    if not save_to:
+        return
+    if suffix is not None:
+        stem, extension = os.path.splitext(save_to)
+        save_to = f"{stem}_{suffix}{extension or '.pdf'}"
+    os.makedirs(os.path.dirname(save_to) or ".", exist_ok=True)
+    figure.savefig(save_to, bbox_inches="tight")
+
+
+def run_title(data):
+    """The industry and the estimate a figure is drawn at."""
+    return f"{data['industry']}, " rf"$\hat\mu_{data['mu']}$"
+
+
+def label_rows(ax, names):
+    """One named row per commuting zone on the y-axis, the size capped by the room of a row."""
+    ax.set_yticks(np.arange(len(names)))
+    ax.set_yticklabels([str(name) for name in names])
+    set_name_axis_fontsize(ax, len(names))
+
+
+def annotate_right_margin(ax, entries, header):
+    """One entry per row in the right margin, under a header, at the size of the row names."""
+    style = dict(ha="left", fontsize=name_axis_fontsize(ax, len(entries), size_at_ref=7.5), color="0.35",
+                 annotation_clip=False)
+    for row, entry in enumerate(entries):
+        ax.annotate(entry, xy=(1.005, row), xycoords=("axes fraction", "data"), va="center", **style)
+    ax.annotate(header, xy=(1.005, 1.005), xycoords="axes fraction", va="bottom", **style)
+
+
+def legend_below_xaxis(ax, pad=0.02, ncol=2, size_at_ref=11, columnspacing=1.2):
+    """One-row legend centred under the x-axis, just clear of its (rotated) tick labels."""
+    figure = ax.figure
+    figure.canvas.draw()
+    axis_bbox = ax.xaxis.get_tightbbox(figure.canvas.get_renderer())
+    axis_bottom = ax.transAxes.inverted().transform((0.0, axis_bbox.y0))[1] if axis_bbox is not None else -0.15
+    return ax.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, axis_bottom - pad), ncol=ncol,
+                     fontsize=fs(size_at_ref), handletextpad=0.3, columnspacing=columnspacing)
 
 
 # ============================================================================
@@ -290,16 +332,50 @@ CF_COLORS[UNIFORM_REGIME] = (0.72, 0.72, 0.72)
 # The N_s -> infinity limit of the estimated economy: the structural column with
 # granularity taken out, which is what isolates granularity buyer by buyer.
 INFINITE_REGIME = "Infinite varieties"
+CF_COLORS[INFINITE_REGIME] = (0.55, 0.45, 0.65)
+
+
+def plot_zone_rows(wide, names, x_label, kind="bar", zero_rule=False, log_scale=False, figsize=None):
+    """
+    One row per downstream commuting zone (the rows of `wide`, named by `names`) and one
+    mark per regime (its columns): bars from the origin, or points joined by a rule. The
+    caller sets the x limits, the legend and the margin of the axes returned.
+    """
+    regimes, y = list(wide.columns), np.arange(len(wide))
+    # A row must hold a zone's NAME as well as its marks: 0.28 inch at least.
+    row_height = max(0.28, 0.085 * max(len(regimes), 1))
+    _, ax = plt.subplots(figsize=figsize or (9, max(3.5, row_height * len(wide))))
+    if kind == "bar":
+        height = 0.8 / max(len(regimes), 1)
+        for k, regime in enumerate(regimes):
+            offset = ((len(regimes) - 1) / 2 - k) * height
+            ax.barh(y + offset, wide[regime].to_numpy(), height=height, alpha=1.0,
+                    color=CF_COLORS.get(regime, toulouse_color), edgecolor="white", linewidth=0.4, label=regime)
+    else:
+        for row, values in enumerate(wide.to_numpy(dtype=float)):
+            if np.isfinite(values).any():
+                ax.plot([np.nanmin(values), np.nanmax(values)], [row, row], color="0.8", linewidth=1.0, zorder=1)
+        for regime in regimes:
+            ax.plot(wide[regime].to_numpy(), y, linestyle="none", marker="o", markersize=5,
+                    color=CF_COLORS.get(regime, toulouse_color), label=regime, zorder=2)
+    if log_scale:
+        ax.set_xscale("log")
+    if zero_rule:
+        ax.axvline(0.0, color="0.35", linewidth=1.0, zorder=3)
+    label_rows(ax, names)
+    ax.set_ylim(-0.6, len(wide) - 0.4)
+    ax.set_xlabel(x_label)
+    ax.grid(alpha=0.2, axis="x")
+    return ax
 
 
 # ============================================================================
 # The run tree: paths, labels and the loader
 # ============================================================================
 
-# Rebuilds, on the Python side, the moment layout `load_parameters.jl` builds under
-# `--granular=true --ca_level=aa`, and reads back everything the reporting needs.
-# The block layout, the mask and the meaning of `mu` are documented in the markdown
-# cell above.
+# Rebuilds, on the Python side, the moment layout that `load_parameters.jl` builds, and reads
+# back everything the reporting needs. The block layout and the mask are documented in
+# `CLAUDE.md` (Model objects).
 
 # mu -> (folder holding the moments, folder holding the inference)
 MU_DIRS = {1: ("step1", "step2"), 2: ("step3", "step3")}
@@ -349,6 +425,12 @@ def _read_named_value(coefs, name):
     return None
 
 
+def read_npz(path):
+    """Every array of an .npz file, by name."""
+    with np.load(path) as archive:
+        return {name: archive[name] for name in archive.files}
+
+
 def _ze_key(x):
     """ZE code as load_parameters.jl keys it: 4-character, zero-padded when numeric."""
     t = str(x).strip()
@@ -380,8 +462,7 @@ def load_sensitivity(sens_dir):
             if not line.strip():
                 continue
             label, file_name = line.split("\t")
-            with np.load(sens_dir / file_name) as archive:
-                profile = {k: archive[k] for k in archive.files}
+            profile = read_npz(sens_dir / file_name)
             profile["targets"] = np.rint(profile["targets"]).astype(int) - 1      # 0-based
             profile["other_kind"] = SENS_KINDS[int(np.ravel(profile["other_kind"])[0])]
             profile["estimate"] = float(np.ravel(profile["estimate"])[0])
@@ -457,6 +538,11 @@ def _region_labels(data):
     return labels
 
 
+def zone_names(data, zones):
+    """Display names of a list of commuting zones given by their model index (1-based)."""
+    return _region_labels(data).set_index("index")["ze2010_name"].reindex(zones).to_numpy()
+
+
 PARTS_ALL = ("counts", "moments", "inference", "sensitivity", "geography", "firm")
 
 # Requesting a part pulls in what it is built from. `moments` needs the count target to
@@ -487,6 +573,27 @@ def resolve_parts(parts):
             break
         wanted = grown
     return wanted
+
+
+# The files of the part `firm`, in the step's folder, by key of the loaded dict.
+FIRM_FILES = {
+    # The linkages of the economies of N_hat_s varieties that Julia solves at the estimate.
+    "suppliers": "suppliers.parquet",
+    # The INFINITE-VARIETY benchmark: the same economy solved on the estimation draws (`N_rho`
+    # per sector, one to two orders of magnitude above the calibrated `N_hat_s`), i.e. the
+    # `N_s -> infinity` limit of the same model.
+    "suppliers_continuum": "suppliers_continuum.parquet",
+    # The draws behind `suppliers.parquet`, stacked (N_max, n_good, n_rep), and the (sector,
+    # cell) identity of each draw COLUMN. Julia's MersenneTwister generates Float64 through
+    # dSFMT, which no numpy generator reproduces, so these two files are what let
+    # `simulate_economy` rebuild THAT economy rather than a statistically equivalent one --
+    # i.e. what turns the comparison between the two implementations into a test.
+    "post_hoc_u": "post_hoc_u.npy", "post_hoc_good_sr": "post_hoc_good_sr.npy",
+    # The foreign suppliers' draws, (N_max, n_F, n_rep): one bid per (variety, supplier),
+    # suppliers in `foreign_supplier_sector` order.
+    "post_hoc_u_foreign": "post_hoc_u_foreign.npy",
+    "w_srd_r": "w_srd_r.npy",
+}
 
 
 def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
@@ -531,13 +638,12 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
                             `model_report.ipynb` asks for everything but `firm`;
                             `tests_counterfactuals.ipynb` asks for
                             `("core", "geography")` and therefore opens a tree that
-                            carries no moment, inference or Jacobian artefacts at all.
+                            carries no moment or inference artefact at all.
 
-    Returns a flat dict meant to be splatted into the namespace, exactly like
-    `load_industry_data` in analysis.ipynb:
+    Returns a flat dict, which a script or a notebook cell can splat into its namespace:
 
         data = load_granular_data(industry, mu=2)
-        globals().update(data)        # in a script / notebook cell
+        globals().update(data)
 
     which binds `input_folder`, `folder`, `coefs`, `agg_labor_share`, `epsilon`,
     `agg_industry_share`, `emp_pi_r`, `reg_coef`, `emp_gamma_ls`, `X_dr`,
@@ -551,12 +657,12 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     ATTRACTION-AREA level and keyed `gamma_aa`, not `emp_gamma_ls`. `G_target` (block 6)
     is G_K.csv at K = 0: the share of French regions without a supplier.
     """
-    if mu not in MU_DIRS: # Load the best parameter index, either one or two. 
+    if mu not in MU_DIRS:
         raise ValueError(f"mu must be 1 (step1) or 2 (step3), got {mu}")
     parts = resolve_parts(parts)
     # Highest K kept from the count-curve inputs. Defaults to the notebook constant, so
     # raising COUNT_CURVE_K_MAX in the Constants cell widens everything at once.
-    k_max = int(globals().get("COUNT_CURVE_K_MAX", 3)) if k_max is None else int(k_max)
+    k_max = COUNT_CURVE_K_MAX if k_max is None else int(k_max)
     step_dir, inf_step = MU_DIRS[mu]
 
     input_folder = Path(base) / f"baseline_{industry}"
@@ -570,6 +676,8 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
         raise FileNotFoundError(f"run folder {folder} not found — {hint}. Set relax_n_lo "
                                 "(_nlo1) and regression (_ppml) to the flags the run was "
                                 "launched with; a tree without _kappa is pre-kappa and not readable.")
+    # The estimate and what is computed at it, against the inference on it.
+    step_folder, inference_folder = folder / step_dir, folder / inf_step
 
     # n_reg_coef.npy holds the block-5 SPECIFICATION, which also names the cloglog's input
     # files (beta_d_<coef_spec>.npy): 1 = ln d, 4 = the distance categories against the downstream
@@ -816,28 +924,15 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
 
     # ------------------------------------------- n_ls: the density term of T_ls
     # T_ls = T_{a(l)s} * n_ls^kappa (load_parameters.jl SECTION 10), so the cell-level
-    # comparative advantage needs ln n_ls on every simulated cell. Keyed exactly as the
-    # Julia loader keys it: sectors by the sorted A129 strings of filter_N_upstream.csv,
-    # ZE by the sorted 4-character codes.
+    # comparative advantage needs ln n_ls on every simulated cell.
     log_n_ls = None
     cells_path = input_folder / "cells_ls.csv"
     if cells_path.exists() and filter_N_upstream_df is not None:
-        cells_df = pd.read_csv(cells_path)
-        sector_keys = sorted(filter_N_upstream_df["A129"].astype(str).unique())
-        ze_keys = sorted(filter_N_upstream_df["ze2010"].map(_ze_key).unique())
-        if len(sector_keys) == S and len(ze_keys) == R:
-            sector_index_of = {k: i for i, k in enumerate(sector_keys)}
-            ze_index_of = {k: i for i, k in enumerate(ze_keys)}
-            log_n_ls = np.zeros((S, R))
-            sector_index = cells_df["A129"].astype(str).map(sector_index_of)
-            ze_index = cells_df["ze2010"].map(_ze_key).map(ze_index_of)
-            ok = sector_index.notna() & ze_index.notna()
-            sector_index, ze_index = sector_index[ok].astype(int).values, ze_index[ok].astype(int).values
-            n_firms = cells_df.loc[ok, "n_ls"].astype(float).values
-            keep = CELL_MASK[sector_index, ze_index]
-            log_n_ls[sector_index[keep], ze_index[keep]] = np.log(np.maximum(n_firms[keep], 1.0))
-            has_n_ls = np.zeros((S, R), dtype=bool)
-            has_n_ls[sector_index[keep], ze_index[keep]] = True
+        cells = _simulated_cells(input_folder, CELL_MASK)
+        if cells is not None:
+            log_n_ls, has_n_ls = np.zeros((S, R)), np.zeros((S, R), dtype=bool)
+            log_n_ls[cells["s"], cells["ze"]] = np.log(np.maximum(cells["n_ls"].astype(float), 1.0))
+            has_n_ls[cells["s"], cells["ze"]] = True
             if (CELL_MASK & ~has_n_ls).any():
                 print(f"[load] cells_ls.csv has no n_ls for {int((CELL_MASK & ~has_n_ls).sum())} "
                       "simulated cells; ln n_ls set to 0 there (Julia refuses such a tree).")
@@ -856,6 +951,12 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     block_sizes = [b.size for b in blocks_emp]
     empirical_moments_full = np.concatenate(blocks_emp)
 
+    # The free entries of gamma and T: every active source but the sector's reference area.
+    free_sources = T_ACTIVE.copy()
+    for s in range(S):
+        if T_REF_AA[s] >= 0:
+            free_sources[s, T_REF_AA[s]] = False
+
     # MOMENT_MASK, exactly as load_parameters.jl builds it
     mask = np.ones(empirical_moments_full.size, dtype=bool)
     # Indices at where each moment starts.
@@ -863,10 +964,7 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     off_gam = off_pi + emp_pi_r.size
     mask[off_ind] = False                              # first industry share
     mask[off_pi] = False                               # first pi_r
-    mask[off_gam:off_gam + S * n_Tcol] = T_ACTIVE.ravel()
-    for s in range(S):
-        if T_REF_AA[s] >= 0:
-            mask[off_gam + s * n_Tcol + T_REF_AA[s]] = False
+    mask[off_gam:off_gam + S * n_Tcol] = free_sources.ravel()
 
     # ------------------------------------------------------- simulated moments
     # Read only when asked for: a notebook that reports no moment fit does not need
@@ -876,56 +974,49 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     keys = ["agg_labor_share", "agg_industry_share", "emp_pi_r", "gamma_aa", "reg_coef"]
     if granular:
         keys.append("G0")
-    if "moments" not in parts:
-        sim_vec = None
-    else:
-      sim_path = folder / step_dir / "best_simulated_moments.npy"
-      if not sim_path.exists():
-          raise FileNotFoundError(
-            f"{sim_path} not found. main.jl writes it via run_reporting(<run>/{step_dir}); "
-            "for mu = 2 the step-3 reporting call must have run.")
-      # The number of moments does not depend on the order of the blocks, so a size check
-      # would not catch a run written in another order.
-      blocks_path = sim_path.with_name("moment_blocks.txt")
-      if not blocks_path.exists() or tuple(blocks_path.read_text().split()) != MOMENT_BLOCKS:
-          raise ValueError(
-            f"{blocks_path} is missing or does not list {MOMENT_BLOCKS}: this run stacks the "
-            "moments in another order (gamma after the regression until 27 December 2026). "
-            "Re-run it, or read it with the code of commit 9df377a.")
-      best_simulated_moments = np.load(sim_path)
-      if best_simulated_moments.ndim == 1:
-        best_simulated_moments = best_simulated_moments[:, None]
-      if best_simulated_moments.shape[0] != empirical_moments_full.size:
-        raise ValueError(
-            f"simulated moment vector has {best_simulated_moments.shape[0]} rows but the "
-            f"empirical layout has {empirical_moments_full.size}. The run's "
-            "granular/ca_level flags and the ones passed here disagree.")
-      sim_vec = best_simulated_moments[:, K]
+    if "moments" in parts:
+        sim_path = step_folder / "best_simulated_moments.npy"
+        if not sim_path.exists():
+            raise FileNotFoundError(
+                f"{sim_path} not found. main.jl writes it via run_reporting(<run>/{step_dir}); "
+                "for mu = 2 the step-3 reporting call must have run.")
+        # The number of moments does not depend on the order of the blocks, so a size check
+        # would not catch a run written in another order.
+        blocks_path = sim_path.with_name("moment_blocks.txt")
+        if not blocks_path.exists() or tuple(blocks_path.read_text().split()) != MOMENT_BLOCKS:
+            raise ValueError(
+                f"{blocks_path} is missing or does not list {MOMENT_BLOCKS}: this run stacks the "
+                "moments in another order (gamma after the regression until 27 December 2026). "
+                "Re-run it, or read it with the code of commit 9df377a.")
+        best_simulated_moments = np.load(sim_path)
+        if best_simulated_moments.ndim == 1:
+            best_simulated_moments = best_simulated_moments[:, None]
+        if best_simulated_moments.shape[0] != empirical_moments_full.size:
+            raise ValueError(
+                f"simulated moment vector has {best_simulated_moments.shape[0]} rows but the "
+                f"empirical layout has {empirical_moments_full.size}. The run's "
+                "granular/ca_level flags and the ones passed here disagree.")
 
-      edges = np.cumsum(block_sizes)[:-1]
-      emp_blocks = dict(zip(keys, np.split(empirical_moments_full, edges)))
-      sim_blocks = dict(zip(keys, np.split(sim_vec, edges)))
-      # The gamma block is (S, n_Tcol): the areas, the global supplier, then the countries.
-      # `foreign_share` is the sector's import share (sum of the foreign columns),
-      # `gamma_foreign` (S, 1 + P) the foreign columns themselves.
-      for blocks in (emp_blocks, sim_blocks):
-          gamma_block = blocks["gamma_aa"].reshape(S, n_Tcol)
-          blocks["gamma_aa"], blocks["gamma_foreign"] = gamma_block[:, :n_AA], gamma_block[:, n_AA:]
-          blocks["foreign_share"] = gamma_block[:, n_AA:].sum(axis=1)
+        edges = np.cumsum(block_sizes)[:-1]
+        emp_blocks = dict(zip(keys, np.split(empirical_moments_full, edges)))
+        sim_blocks = dict(zip(keys, np.split(best_simulated_moments[:, K], edges)))
+        # The gamma block is (S, n_Tcol): the areas, the global supplier, then the countries.
+        # `foreign_share` is the sector's import share (sum of the foreign columns),
+        # `gamma_foreign` (S, 1 + P) the foreign columns themselves.
+        for blocks in (emp_blocks, sim_blocks):
+            gamma_block = blocks["gamma_aa"].reshape(S, n_Tcol)
+            blocks["gamma_aa"], blocks["gamma_foreign"] = gamma_block[:, :n_AA], gamma_block[:, n_AA:]
+            blocks["foreign_share"] = gamma_block[:, n_AA:].sum(axis=1)
 
-      # All stages, block by block, with the STAGE axis last — the layout
-      # analysis.ipynb's `best_simulated_moments_dict[key][..., K]` expects.
-      stage_blocks = {}
-      for k, b in zip(keys, np.split(best_simulated_moments, edges, axis=0)):
-        if k == "gamma_aa":
-          gamma_block = b.reshape(S, n_Tcol, b.shape[1])
-          stage_blocks["gamma_aa"], stage_blocks["foreign_share"] = gamma_block[:, :n_AA], gamma_block[:, n_AA]
-        else:
-          stage_blocks[k] = b
+        # All stages, block by block, with the STAGE axis last — the layout
+        # analysis.ipynb's `best_simulated_moments_dict[key][..., K]` expects.
+        stage_blocks = dict(zip(keys, np.split(best_simulated_moments, edges, axis=0)))
+        gamma_block = stage_blocks["gamma_aa"].reshape(S, n_Tcol, -1)
+        stage_blocks["gamma_aa"], stage_blocks["foreign_share"] = gamma_block[:, :n_AA], gamma_block[:, n_AA]
 
     # `best_params` is CORE: it carries theta+'s head, so the economy needs it whatever
     # else is being reported.
-    bp_path = folder / step_dir / "best_parameters_list.npy"
+    bp_path = step_folder / "best_parameters_list.npy"
     if bp_path.exists():
         best_parameters_list = np.load(bp_path)
         best_params = best_parameters_list[:, K] if best_parameters_list.ndim > 1 \
@@ -944,34 +1035,25 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     #       re-estimated in each world (step2 at theta_hat_1 with W = I, step3 at
     #       theta_hat_2 with W_world): one row of `params` per usable world, labelled by
     #       world_inference_labels.txt (alpha, kappa, N_s, T, A, chi_L, chi_s).
-    n_gamma_kept = int(mask[off_gam:off_gam + S * n_Tcol].sum())
     #   <inf_step>/inference_world/moment_intervals.npz  each world's moments: observed on it
     #       (`*_world`) and predicted at its own estimate (`*_predicted`), moment_intervals.jl.
     world_residuals = Omega_world = W_world = world_inference = moment_intervals = None
     if "inference" in parts:
         file_path = folder / "step2" / "world_residuals.npz"
         if file_path.exists():
-            with np.load(file_path) as archive:
-                world_residuals = {k: archive[k] for k in archive.files}
+            world_residuals = read_npz(file_path)
             for k in ("e", "beta_world", "beta_sim", "N_hat_world"):
                 if k in world_residuals and world_residuals[k].ndim == 1:
                     world_residuals[k] = world_residuals[k][:, None]
             if world_residuals["e"].shape[1] != reg_coef.size:
                 raise ValueError(f"{file_path} carries {world_residuals['e'].shape[1]} block-5 "
                                  f"entries, the layout rebuilt here has {reg_coef.size}.")
-        for name in ("Omega_world", "W_world"):
-            artefact_path = folder / "step2" / f"{name}.npy"
-            if artefact_path.exists():
-                matrix = np.atleast_2d(np.load(artefact_path))
-                if name == "Omega_world":
-                    Omega_world = matrix
-                else:
-                    W_world = matrix
-        artefact_path = folder / inf_step / "inference_world" / "world_inference_draws.npz"
+        Omega_world, W_world = (np.atleast_2d(np.load(file_path)) if file_path.exists() else None
+                                for file_path in (folder / "step2" / "Omega_world.npy", folder / "step2" / "W_world.npy"))
+        artefact_path = inference_folder / "inference_world" / "world_inference_draws.npz"
         labels_path = artefact_path.parent / "world_inference_labels.txt"
         if artefact_path.exists() and labels_path.exists():
-            with np.load(artefact_path) as archive:
-                world_inference = {k: archive[k] for k in archive.files}
+            world_inference = read_npz(artefact_path)
             world_inference["labels"] = [l for l in labels_path.read_text().splitlines() if l.strip()]
             param_draws = np.atleast_2d(world_inference["params"])
             if param_draws.shape[1] != len(world_inference["labels"]):
@@ -989,10 +1071,9 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
                     np.ravel(best_params)[first_alpha:first_alpha + len(searched)], rtol=1e-6):
                 print(f"[loader] {artefact_path} was drawn at another estimate than {step_dir}: ignored.")
                 world_inference = None
-        artefact_path = folder / inf_step / "inference_world" / "moment_intervals.npz"
+        artefact_path = inference_folder / "inference_world" / "moment_intervals.npz"
         if artefact_path.exists() and world_inference is not None:
-            with np.load(artefact_path) as archive:
-                moment_intervals = {k: archive[k] for k in archive.files}
+            moment_intervals = read_npz(artefact_path)
             if best_params is not None and not np.allclose(moment_intervals["theta_hat"], np.ravel(best_params), rtol=1e-6):
                 print(f"[loader] {artefact_path} was computed at another estimate than {step_dir}: ignored.")
                 moment_intervals = None
@@ -1001,11 +1082,8 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
                   "(the simulated moments are drawn without interval).")
     # The search of the step (optimizer.jl): the pre-test points and the end of every local
     # search, coordinates [alpha ; kappa], with the criterion of the step.
-    search_history = None
-    search_path = folder / step_dir / "search_history.npz"
-    if "inference" in parts and search_path.exists():
-        with np.load(search_path) as archive:
-            search_history = {k: archive[k] for k in archive.files}
+    search_path = step_folder / "search_history.npz"
+    search_history = read_npz(search_path) if "inference" in parts and search_path.exists() else None
 
     # ----------------------------------------- moment and parameter labels ----
     # The moment and parameter axes, rebuilt exactly as load_parameters.jl SECTION 13 does.
@@ -1015,55 +1093,31 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     #             moments they match (the parameter VECTOR puts T last), minus the S+2 directions
     #             the internal normalisations kill (chi_s[1], A[1], each sector's
     #             reference T).
-    moment_labels, moment_block_sizes = [], []
-    moment_labels.append("labor")
-    moment_block_sizes.append(1)
-    moment_labels += [f"chi_s[{sector_names[s]}]" for s in range(1, S)]
-    moment_block_sizes.append(S - 1)
-    moment_labels += [f"pi_r[{a}]" for a in aa_names[1:]]
-    moment_block_sizes.append(len(aa_names) - 1)
-    gamma_free = T_ACTIVE.copy()
-    for s in range(S):
-        if T_REF_AA[s] >= 0:
-            gamma_free[s, T_REF_AA[s]] = False
-    moment_labels += [(f"f_foreign[{sector_names[s]}]" if a == n_AA else
-                       f"gamma_F[{sector_names[s]}-{country_names[a - n_AA - 1]}]" if a > n_AA else
-                       f"gamma[{sector_names[s]}-AA{aa_names[a]}]")
-                      for s in range(S) for a in range(n_Tcol) if gamma_free[s, a]]
-    moment_block_sizes.append(int(gamma_free.sum()))
-    moment_labels += [f"beta_d[{label}]" for label in reg_coef_labels[:-1]] + ["beta_kappa"]
-    moment_block_sizes.append(reg_coef.size)
+    def _source_labels(area, global_supplier, country):
+        """One label per free (sector, source) pair, s-major, by kind of source."""
+        return [f"{global_supplier}[{sector_names[s]}]" if a == n_AA else
+                f"{country}[{sector_names[s]}-{country_names[a - n_AA - 1]}]" if a > n_AA else
+                f"{area}[{sector_names[s]}-AA{aa_names[a]}]" for s, a in np.argwhere(free_sources)]
+
+    sector_share_labels = [f"chi_s[{name}]" for name in sector_names[1:]]
+    moment_blocks = {"Labor share": ["labor"],
+                     "Industry shares": sector_share_labels,
+                     "Downstream sales": [f"pi_r[{a}]" for a in aa_names[1:]],
+                     "Regional sourcing shares": _source_labels("gamma", "f_foreign", "gamma_F"),
+                     "Extensive margin": [f"beta_d[{label}]" for label in reg_coef_labels[:-1]] + ["beta_kappa"]}
     if granular:
-        moment_labels += [f"G0[{sector_names[s]}]" for s in range(S)]
-        moment_block_sizes.append(S)
-
-    param_labels, param_block_sizes = [], []
-    param_labels.append("chi_L")
-    param_block_sizes.append(1)
-    param_labels += [f"chi_s[{sector_names[s]}]" for s in range(1, S)]   # chi_s[1] normalised out
-    param_block_sizes.append(S - 1)
-    param_labels += [f"A[{a}]" for a in aa_names[1:]]                      # A[1] normalised out
-    param_block_sizes.append(len(aa_names) - 1)
-    param_labels += [(f"PhiF[{sector_names[s]}]" if a == n_AA else
-                      f"TF[{sector_names[s]}-{country_names[a - n_AA - 1]}]" if a > n_AA else
-                      f"T[{sector_names[s]}-AA{aa_names[a]}]")
-                     for s in range(S) for a in range(n_Tcol) if gamma_free[s, a]]
-    param_block_sizes.append(int(gamma_free.sum()))
-    param_labels += (["alpha"] if n_tau == 1 else [f"alpha_{b + 1}" for b in range(n_tau)])
-    param_labels += ["kappa"]
-    param_block_sizes.append(n_tau + 1)
-
-    moment_block_names = ["Labor share", "Industry shares", "Downstream sales",
-                          "Regional sourcing shares", "Extensive margin"] \
-        + (["Zero-supplier share"] if granular else [])
-    param_block_names = ["chi_L", "Industry shares", "Productivity",
-                         "Comparative advantage", "Trade cost"]
+        moment_blocks["Zero-supplier share"] = [f"G0[{name}]" for name in sector_names]
+    param_blocks = {"chi_L": ["chi_L"],
+                    "Industry shares": sector_share_labels,
+                    "Productivity": [f"A[{a}]" for a in aa_names[1:]],
+                    "Comparative advantage": _source_labels("T", "PhiF", "TF"),
+                    "Trade cost": (["alpha"] if n_tau == 1 else [f"alpha_{b + 1}" for b in range(n_tau)]) + ["kappa"]}
 
     # ------------------------------------------------ identification profiles ---
     # Written by sensitivity.jl under <inf_step>/sensitivity/ after Step 4 (see
     # `load_sensitivity`). Profiles computed at another estimate are ignored.
     sensitivity = None
-    sens_dir = folder / inf_step / "sensitivity"
+    sens_dir = inference_folder / "sensitivity"
     if "sensitivity" in parts and sens_dir.exists():
         sensitivity = load_sensitivity(sens_dir)
         stale = [label for label, profile in sensitivity["identification"].items()
@@ -1073,11 +1127,8 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
             sensitivity["identification"] = {}
 
     # ------------------------------------------------- granular diagnostics
-    granular_diag = None
-    diag_path = folder / inf_step / "granular_diagnostics.npz"
-    if granular and diag_path.exists():
-        with np.load(diag_path) as archive:
-            granular_diag = {k: archive[k] for k in archive.files}
+    diag_path = inference_folder / "granular_diagnostics.npz"
+    granular_diag = read_npz(diag_path) if granular and diag_path.exists() else None
 
     # ------------------------------- optional artefacts (geography, panels) -----
     # Everything below is best-effort: it is what the DOWNSTREAM cells of the old
@@ -1104,40 +1155,9 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
     # selects the simulated economy exactly as it selects the moments and the inference.
     # `post_hoc_N_hat` is CORE, not `firm`: the variety count is a coordinate of theta+,
     # so the economy needs it whether or not Julia's own realisation is on disk.
-    n_hat_path = folder / step_dir / "post_hoc_N_hat.npy"
-    post_hoc_N_hat = _opt(np.load, n_hat_path) if n_hat_path.exists() else None
-
-    suppliers = suppliers_continuum = post_hoc_u = post_hoc_good_sr = w_srd_r = None
-    post_hoc_u_foreign = None
-    suppliers_path = folder / step_dir / "suppliers.parquet"
-    if "firm" in parts:
-      suppliers = _opt(pd.read_parquet, suppliers_path) if suppliers_path.exists() else None
-    # The INFINITE-VARIETY benchmark, written beside it under GRANULAR: the same
-    # economy solved on the estimation draws (`N_rho` per sector, one to two orders of
-    # magnitude above the calibrated `N_hat_s`), i.e. the `N_s -> infinity` limit of the
-    # same model. It is what `granularity_report` measures the finite-variety economy
-    # against. Absent from a tree written before the post-hoc block drew varieties, in
-    # which case `suppliers.parquet` IS that benchmark and carries no `replication`
-    # column -- which is exactly how `supplier_count_check` diagnoses such a tree.
-      continuum_path = folder / step_dir / "suppliers_continuum.parquet"
-      suppliers_continuum = (_opt(pd.read_parquet, continuum_path)
-                           if continuum_path.exists() else None)
-    # The draws behind `suppliers.parquet`, stacked (N_max, n_good, n_rep), and the
-    # (sector, cell) identity of each draw COLUMN. Julia's MersenneTwister generates
-    # Float64 through dSFMT, which no numpy generator reproduces, so these two files are
-    # what let `simulate_economy` rebuild THAT economy rather than a statistically
-    # equivalent one -- i.e. what turns the comparison between the two implementations
-    # into a test. Absent from a tree written before they were added.
-      u_path = folder / step_dir / "post_hoc_u.npy"
-      post_hoc_u = _opt(np.load, u_path) if u_path.exists() else None
-      # the foreign suppliers' draws, (N_max, n_F, n_rep): one bid per (variety, supplier),
-      # suppliers in `foreign_supplier_sector` order
-      uf_path = folder / step_dir / "post_hoc_u_foreign.npy"
-      post_hoc_u_foreign = _opt(np.load, uf_path) if uf_path.exists() else None
-      gsr_path = folder / step_dir / "post_hoc_good_sr.npy"
-      post_hoc_good_sr = _opt(np.load, gsr_path) if gsr_path.exists() else None
-      w_srd_r_path = folder / step_dir / "w_srd_r.npy"
-      w_srd_r = _opt(np.load, w_srd_r_path) if w_srd_r_path.exists() else None
+    post_hoc_N_hat = _opt(np.load, step_folder / "post_hoc_N_hat.npy")
+    firm_panels = {key: _opt(pd.read_parquet if file_name.endswith(".parquet") else np.load, step_folder / file_name)
+                   if "firm" in parts else None for key, file_name in FIRM_FILES.items()}
 
     return {
         # identity / paths
@@ -1146,8 +1166,6 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
         "input_folder": input_folder, "folder": folder,
         "step_dir": step_dir, "inference_step": inf_step,
         "granular": granular, "ca_level": ca_level,
-        "post_hoc_u": post_hoc_u, "post_hoc_good_sr": post_hoc_good_sr,
-        "post_hoc_u_foreign": post_hoc_u_foreign,
         # dimensions
         "S": S, "R": R, "n_AA": n_AA, "n_coef": n_coef, "coef_spec": coef_spec, "n_tau": n_tau,
         "sector_names": sector_names, "sector_codes": sector_codes, "aa_names": aa_names,
@@ -1193,13 +1211,13 @@ def load_granular_data(industry, mu=2, base="..", profile_T=True, ca_level="aa",
         # geography / panels (None when the file is absent)
         "idf_ze": idf_ze, "france": france,
         "regional_wage": regional_wage, "N_downstream": N_downstream,
-        "suppliers": suppliers, "suppliers_path": suppliers_path, "w_srd_r": w_srd_r,
-        "suppliers_continuum": suppliers_continuum, "post_hoc_N_hat": post_hoc_N_hat,
-        # labels / block layout (both Jacobian axes)
-        "moment_labels": moment_labels, "moment_block_sizes": moment_block_sizes,
-        "moment_block_names": moment_block_names,
-        "param_labels": param_labels, "param_block_sizes": param_block_sizes,
-        "param_block_names": param_block_names,
+        "suppliers_path": step_folder / FIRM_FILES["suppliers"], **firm_panels,
+        "post_hoc_N_hat": post_hoc_N_hat,
+        # labels and block layout of the moments and of the parameters
+        "moment_labels": sum(moment_blocks.values(), []), "moment_block_names": list(moment_blocks),
+        "moment_block_sizes": [len(labels) for labels in moment_blocks.values()],
+        "param_labels": sum(param_blocks.values(), []), "param_block_names": list(param_blocks),
+        "param_block_sizes": [len(labels) for labels in param_blocks.values()],
         # identification profiles of (alpha, kappa) (None when not read)
         "sensitivity": sensitivity,
         # inference: fake worlds (None when the step has not run)
@@ -1239,7 +1257,6 @@ def _theta_from_julia(root=None):
     silent divergence — a notebook constant drifting from the estimator's — rather than
     leaving it to be noticed. Returns None when the file is not reachable.
     """
-    import re
     for candidate in ([Path(root)] if root is not None else []) + [Path("."), Path(".."),
                                                               Path(__file__).parent
                                                               if "__file__" in globals()
@@ -1428,6 +1445,24 @@ def distance_category(distance, is_area_downstream_ze):
     return np.where(np.asarray(is_area_downstream_ze, bool), 0, category)
 
 
+def _simulated_cells(input_folder, cell_mask):
+    """
+    The rows of cells_ls.csv that are simulated cells, with their position on the model's grid
+    (`s`, `ze`, 0-based). Keyed as load_parameters.jl keys them: sectors by the sorted A129
+    strings of filter_N_upstream.csv, ZE by the sorted 4-character codes. None when that file
+    does not have the run's S x R entries.
+    """
+    cells = pd.read_csv(input_folder / "cells_ls.csv")
+    filter_df = pd.read_csv(input_folder / "filter_N_upstream.csv")
+    sector_position = {k: i for i, k in enumerate(sorted(filter_df["A129"].astype(str).unique()))}
+    ze_position = {k: i for i, k in enumerate(sorted(filter_df["ze2010"].map(_ze_key).unique()))}
+    if (len(sector_position), len(ze_position)) != cell_mask.shape:
+        return None
+    cells = cells.assign(s=cells["A129"].astype(str).map(sector_position), ze=cells["ze2010"].map(_ze_key).map(ze_position))
+    cells = cells.dropna(subset=["s", "ze"]).astype({"s": int, "ze": int})
+    return cells[cell_mask[cells["s"], cells["ze"]]]
+
+
 def reg_cell_sample(data, drop_uninformative_groups=True):
     """
     The regression set A of block 5, rebuilt as `load_parameters.jl` SECTION 6 builds
@@ -1444,29 +1479,16 @@ def reg_cell_sample(data, drop_uninformative_groups=True):
     input_folder = data["input_folder"]
     S, R = data["S"], data["R"]
     CELL_MASK = np.asarray(data["CELL_MASK"], bool)
-    cells_df = pd.read_csv(input_folder / "cells_ls.csv")
-    filter_df = pd.read_csv(input_folder / "filter_N_upstream.csv")
-    sector_keys = sorted(filter_df["A129"].astype(str).unique())
-    ze_keys = sorted(filter_df["ze2010"].map(_ze_key).unique())
-    if len(sector_keys) != S or len(ze_keys) != R:
+    cells = _simulated_cells(input_folder, CELL_MASK)
+    if cells is None:
         raise ValueError("filter_N_upstream.csv does not match the run's S x R.")
-    sector_index_of = {k: i for i, k in enumerate(sector_keys)}
-    ze_index_of = {k: i for i, k in enumerate(ze_keys)}
-    y = np.full((S, R), np.nan)
-    n_suppliers = np.full((S, R), np.nan)
-    log_n = np.zeros((S, R))
-    if data["regression"] == "ppml" and "K_ls" not in cells_df:
+    if data["regression"] == "ppml" and "K_ls" not in cells:
         raise ValueError("cells_ls.csv has no K_ls column: the Poisson regression needs the number of suppliers.")
-    sector_index = cells_df["A129"].astype(str).map(sector_index_of)
-    ze_index = cells_df["ze2010"].map(_ze_key).map(ze_index_of)
-    ok = sector_index.notna() & ze_index.notna()
-    sector_index, ze_index = sector_index[ok].astype(int).to_numpy(), ze_index[ok].astype(int).to_numpy()
-    keep = CELL_MASK[sector_index, ze_index]
-    sector_index, ze_index = sector_index[keep], ze_index[keep]
-    y[sector_index, ze_index] = cells_df.loc[ok, "has_sup"].to_numpy(float)[keep]
-    if "K_ls" in cells_df:
-        n_suppliers[sector_index, ze_index] = cells_df.loc[ok, "K_ls"].to_numpy(float)[keep]
-    log_n[sector_index, ze_index] = np.log(cells_df.loc[ok, "n_ls"].to_numpy(float)[keep])
+    y, n_suppliers, log_n = np.full((S, R), np.nan), np.full((S, R), np.nan), np.zeros((S, R))
+    y[cells["s"], cells["ze"]] = cells["has_sup"].astype(float)
+    if "K_ls" in cells:
+        n_suppliers[cells["s"], cells["ze"]] = cells["K_ls"].astype(float)
+    log_n[cells["s"], cells["ze"]] = np.log(cells["n_ls"].astype(float))
 
     distances = np.load(input_folder / "distances.npy")[:R, :R]
     downstream_ze = _downstream_ze_index(data) - 1                                        # (R_d,) 0-based
@@ -1739,6 +1761,39 @@ def _n_hat_from_diagnostics(data):
     return None
 
 
+def variety_counts(data):
+    """`N_hat_s`, one entry per sector: the post-hoc file, else the granular diagnostics,
+    else None."""
+    n_hat = data.get("post_hoc_N_hat")
+    if n_hat is None:
+        n_hat = _n_hat_from_diagnostics(data)
+    return None if n_hat is None else np.asarray(n_hat, dtype=float).ravel()
+
+
+def sector_spending(data, value_col="share"):
+    """Spending of each downstream zone on each sector in the economy at hand, a Series over
+    (`ze2010_downstream`, `_s`), averaged over the realisations that `suppliers` pools."""
+    suppliers = data.get("suppliers")
+    if suppliers is None:
+        raise FileNotFoundError(
+            f"no suppliers.parquet under {data['folder']}/{data.get('step_dir','<step>')}/ "
+            "— the sector split of a buyer's euro is read off the realised economy.")
+    spend = (suppliers.assign(_s=_parquet_sector_index(data, suppliers))
+             .groupby(["ze2010_downstream", "_s"])[value_col].sum())
+    if "replication" in suppliers.columns:
+        spend = spend / float(suppliers["replication"].nunique())
+    return spend
+
+
+def buyer_positions(buyers, zones):
+    """Position of each buyer (1-based zone) in a list of downstream zones, all required."""
+    positions = pd.Index(np.asarray(zones).astype(int)).get_indexer(np.asarray(buyers).astype(int))
+    if (positions < 0).any():
+        raise KeyError(f"buyers {np.unique(np.asarray(buyers)[positions < 0]).tolist()} are not among the "
+                       f"downstream zones {np.asarray(zones).tolist()}.")
+    return positions
+
+
 # ============================================================================
 # THE ECONOMY
 # ============================================================================
@@ -1805,22 +1860,9 @@ def extended_parameters(data, n_hat=None, theta=None, verbose=True):
     The source is therefore RECORDED and announced, and the gate requires it to be the
     run's own.
     """
-    best_params = data.get("best_params")
-    if best_params is None:
-        raise FileNotFoundError(
-            f"no best_params in {data['folder']}/{data['step_dir']}/ — "
-            "best_parameters_list.npy is written by run_reporting.")
-    best_params = np.asarray(best_params, dtype=float).ravel()
-    S, n_AA, n_tau = data["S"], data["n_AA"], data["n_tau"]
-    R_d = len(data["aa_names"])
-    n_T = int(data["T_ACTIVE"].sum())               # areas + the foreign scales of importing sectors
-    expected = 1 + S + R_d + n_tau + 1 + n_T
-    if best_params.size != expected:
-        raise ValueError(
-            f"best_params has {best_params.size} entries but the layout rebuilt here is "
-            f"{expected} = 1 + {S} + {R_d} + {n_tau} + 1 (kappa) + {n_T} (T).")
-
-    estimate = unpack_estimated_T(data)                 # T, gauge-fixed, plus alpha and theta
+    estimate = unpack_estimated_T(data)     # T, gauge-fixed, plus alpha and theta; checks the layout
+    best_params = np.asarray(data["best_params"], dtype=float).ravel()
+    S, R_d = data["S"], len(data["aa_names"])
     if theta is None:
         # ONE route to theta, `model_theta`, which prefers `load_parameters.jl` — the
         # value the economy on disk was solved at. A second reading here would be a
@@ -1840,9 +1882,7 @@ def extended_parameters(data, n_hat=None, theta=None, verbose=True):
               "on the value the economy was solved at.")
 
     if n_hat is None:
-        n_hat = data.get("post_hoc_N_hat")
-        if n_hat is None:
-            n_hat = _n_hat_from_diagnostics(data)
+        n_hat = variety_counts(data)
     if n_hat is None:
         raise ValueError("no N_hat_s available — the variety count is what sets the size "
                          "of a realised economy, so it is part of theta+.")
@@ -1998,7 +2038,7 @@ def simulate_economy(data, theta_plus=None, *, alpha=None, equalise_T=False, kap
     n_foreign = len(foreign_suppliers(data)[0])
     if u_draws is None:
         if n_rep is None:
-            n_rep = globals().get("ECONOMY_REPLICATIONS") or 1000
+            n_rep = ECONOMY_REPLICATIONS
         rng, u_list = np.random.default_rng(seed), None
         # the foreign bids from their own stream: the domestic draws are untouched
         rng_foreign = np.random.default_rng([seed, 1]) if imports.any() else None
@@ -2144,15 +2184,8 @@ def simulate_economy(data, theta_plus=None, *, alpha=None, equalise_T=False, kap
                          "theta_total_rs": theta_total_rs})
 
     all_buyers = down.astype(int)
-    if buyers is None:
-        keep, kept = slice(None), all_buyers
-    else:
-        kept = np.asarray(buyers).astype(int)
-        buyer_position = {int(b): cheapest_cell for cheapest_cell, b in enumerate(all_buyers)}
-        missing_buyers = [int(b) for b in kept if int(b) not in buyer_position]
-        if missing_buyers:
-            raise KeyError(f"buyers {missing_buyers} are not downstream regions of this economy.")
-        keep = np.array([buyer_position[int(b)] for b in kept])
+    kept = all_buyers if buyers is None else np.asarray(buyers).astype(int)
+    keep = slice(None) if buyers is None else buyer_positions(kept, all_buyers)
     for s in range(S):
         economy[int(s)] = {"winner": np.vstack(accumulated[s]["W"])[:, keep],
                        "v": np.vstack(accumulated[s]["v"])[:, keep],
@@ -2195,7 +2228,7 @@ def economy_identities(econ, theta_plus, tol=1e-12, verbose=True):
     # before any per-buyer identity is checked.
     all_buyers = np.asarray(econ.meta.get("value_buyers", econ.meta["buyers"])).astype(int)
     kept = np.asarray(econ.meta["buyers"]).astype(int)
-    buyer_columns = np.array([int(np.flatnonzero(all_buyers == b)[0]) for b in kept])
+    buyer_columns = buyer_positions(kept, all_buyers)
     value_block = {k: (v[..., buyer_columns] if getattr(v, "ndim", 0) >= 2 else v)
            for k, v in econ.value.items()}
     sectors = sorted(econ)
@@ -2299,7 +2332,6 @@ def check_against_julia(data, theta_plus=None, econ=None, tol=1e-10, verbose=Tru
     buyer_zone = suppliers["ze2010_downstream"].to_numpy().astype(int)
     winner_zone = suppliers["ze2010"].to_numpy().astype(int)
     share = suppliers["share"].to_numpy(dtype=float)
-    position_of_buyer = {int(b): buyer_position for buyer_position, b in enumerate(np.asarray(econ.meta["buyers"]).astype(int))}
 
     rows = []
     for s in sorted(econ):
@@ -2309,7 +2341,7 @@ def check_against_julia(data, theta_plus=None, econ=None, tol=1e-10, verbose=Tru
             rows.append({"sector": s, "rows": 0, "missing_rows": np.nan, "winner_mismatch": np.nan,
                          "max_abs_exp": np.nan, "max_rel_exp": np.nan})
             continue
-        buyer_position = np.array([position_of_buyer[b] for b in buyer_zone[row_mask]])
+        buyer_position = buyer_positions(buyer_zone[row_mask], econ.meta["buyers"])
         r = replication0[row_mask] * N + variety[row_mask]
         winner_python = econ[s]["winner"].astype(int)[r, buyer_position]
         exp_val_python = econ[s]["exp_val"][r, buyer_position]
@@ -2360,7 +2392,7 @@ def economy_frame(econ, theta_plus, drop_zero=False):
     mu = theta_plus["epsilon"] / (theta_plus["epsilon"] - 1.0)
     all_buyers = np.asarray(econ.meta.get("value_buyers", econ.meta["buyers"])).astype(int)
     kept = np.asarray(econ.meta["buyers"]).astype(int)
-    buyer_columns = np.array([int(np.flatnonzero(all_buyers == b)[0]) for b in kept])
+    buyer_columns = buyer_positions(kept, all_buyers)
     Y_r_buyers = econ.value["Y_r"][:, buyer_columns]                 # (n_rep, n_buyer)
     # Julia's `intermediate_derivative` divides by the TOTAL intermediate share (the
     # labour-substitution factor), imports included
